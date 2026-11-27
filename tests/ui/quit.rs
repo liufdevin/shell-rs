@@ -2,7 +2,7 @@
 //! there is otherwise (退出前确认, issue #152), unless that is turned off.
 
 use crate::support::*;
-use shellrs::app::Quit;
+use shellrs::app::{CenterTab, DetachTab, Quit};
 
 /// Quit as ⌘Q does: from the app, wherever focus is.
 fn quit(cx: &mut TestAppContext) {
@@ -110,4 +110,26 @@ async fn quitting_asks_nothing_once_turned_off(cx: &mut TestAppContext) {
     open_local_terminal(cx, handle);
     quit(cx);
     assert_eq!(confirmation(cx, handle), None);
+}
+
+#[gpui_kit::test]
+async fn a_detached_tab_asks_before_quitting(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_start_page(cx);
+    open_local_terminal(cx, handle);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(DetachTab(CenterTab::LocalTerminal(LocalTerminalId(1)))),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        workspace
+            .read(cx)
+            .dock_area()
+            .read(cx)
+            .is_empty(gpui_kit::component::dock::DockPlacement::Center, cx)
+    })
+    .await;
+    quit(cx);
+    assert_eq!(confirmation(cx, handle).as_deref(), Some("退出"));
 }

@@ -40,6 +40,13 @@ impl LineTimestamp {
     }
 }
 
+pub(super) struct KeptTimestamps {
+    enabled: bool,
+    origin: Instant,
+    next: u64,
+    paragraphs: HashMap<u64, VecDeque<Option<LineTimestamp>>>,
+}
+
 pub(super) struct Timestamps {
     unknown_rows: std::collections::HashSet<usize>,
     pub enabled: bool,
@@ -110,6 +117,42 @@ impl Timestamps {
             .collect();
         self.rows.retain(|key, _| keys.contains(key));
         self.unknown_rows.retain(|key| keys.contains(key));
+    }
+    pub fn snapshot<T>(&self, term: &Term<T>) -> KeptTimestamps {
+        let mut paragraphs: HashMap<u64, VecDeque<Option<LineTimestamp>>> = HashMap::new();
+        if !self.rows.is_empty() && !term.mode().contains(TermMode::ALT_SCREEN) {
+            for (hash, _, stamp) in self.paragraphs(term) {
+                paragraphs.entry(hash).or_default().push_back(stamp);
+            }
+        }
+        KeptTimestamps {
+            enabled: self.enabled,
+            origin: self.origin,
+            next: self.next,
+            paragraphs,
+        }
+    }
+    pub fn restore<T>(&mut self, term: &Term<T>, mut kept: KeptTimestamps) {
+        self.enabled = kept.enabled;
+        self.origin = kept.origin;
+        self.next = kept.next;
+        self.rows.clear();
+        self.unknown_rows.clear();
+        if kept.paragraphs.is_empty() || term.mode().contains(TermMode::ALT_SCREEN) {
+            return;
+        }
+        for (hash, keys, _) in self.paragraphs(term).into_iter().rev() {
+            if let Some(stamp) = kept
+                .paragraphs
+                .get_mut(&hash)
+                .and_then(VecDeque::pop_back)
+                .flatten()
+            {
+                for key in keys {
+                    self.rows.insert(key, stamp);
+                }
+            }
+        }
     }
     pub fn resize<T: EventListener>(&mut self, term: &mut Term<T>, size: super::TerminalSize) {
         if self.rows.is_empty() || term.mode().contains(TermMode::ALT_SCREEN) {

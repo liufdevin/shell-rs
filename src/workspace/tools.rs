@@ -75,6 +75,9 @@ impl ToolTarget {
 /// the monitor's and the connections' cards are laid out for this width.
 pub(super) const TOOL_SIDEBAR_WIDTH: Pixels = px(320.);
 
+/// The narrowest the right sidebar can be while AI 助手 is showing.
+const ASSISTANT_SIDEBAR_MIN_WIDTH: Pixels = px(420.);
+
 #[derive(Clone, Copy)]
 pub(super) struct LogSplit {
     pub terminal: RemoteTerminalId,
@@ -566,20 +569,34 @@ impl Workspace {
             }
             return;
         }
-        let minimum = if self.tools.read(cx).tool() == ToolKind::Assistant {
-            px(420.)
+        let assistant_open = self.dock_area.read(cx).is_dock_open(DockPlacement::Right)
+            && self.tools.read(cx).tool() == ToolKind::Assistant;
+        let minimum = if assistant_open {
+            ASSISTANT_SIDEBAR_MIN_WIDTH
         } else {
             TOOL_SIDEBAR_WIDTH
         };
-        let narrower = self
-            .dock_area
-            .read(cx)
-            .dock_size(DockPlacement::Right)
-            .is_some_and(|width| width < minimum);
-        if narrower {
+        let current = self.dock_area.read(cx).dock_size(DockPlacement::Right);
+        if let Some(width) = current
+            && width < minimum
+        {
+            if assistant_open {
+                self.assistant_previous_width.get_or_insert(width);
+            }
             self.dock_area.update(cx, |area, cx| {
                 area.set_dock_size(DockPlacement::Right, minimum, window, cx);
             });
+        }
+    }
+
+    fn restore_assistant_width(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(previous) = self.assistant_previous_width.take() {
+            let current = self.dock_area.read(cx).dock_size(DockPlacement::Right);
+            if current.is_some_and(|width| (width - ASSISTANT_SIDEBAR_MIN_WIDTH).abs() <= px(0.5)) {
+                self.dock_area.update(cx, |area, cx| {
+                    area.set_dock_size(DockPlacement::Right, previous, window, cx)
+                });
+            }
         }
     }
 
@@ -1124,11 +1141,13 @@ impl Workspace {
         {
             self.restore_log_split(window, cx);
         }
+        if tool != Some(ToolKind::Assistant) {
+            self.restore_assistant_width(window, cx);
+        }
         if let Some(tool) = tool {
             self.tools
                 .update(cx, |tools, cx| tools.show(tool, window, cx));
         }
-        self.hold_tool_sidebar_width(window, cx);
         let open = tool.is_some();
         let serial_probe = target.as_ref().and_then(|target| {
             let SidebarTarget::Remote(terminal) = target else {
@@ -1188,6 +1207,7 @@ impl Workspace {
                 self.focus_center(window, cx);
             }
         }
+        self.hold_tool_sidebar_width(window, cx);
         // 撰写窗格 sends to the same terminal.
         self.sync_compose(window, cx);
         if let Some((id, generation)) = serial_probe {

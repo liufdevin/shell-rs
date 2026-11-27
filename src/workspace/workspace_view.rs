@@ -266,6 +266,7 @@ pub struct Workspace {
     /// of a split leaves it be.
     pub(super) tool_target_choice: Option<super::tools::ToolTarget>,
     pub(super) log_split: Option<super::tools::LogSplit>,
+    pub(super) assistant_previous_width: Option<Pixels>,
     /// The right sidebar's tool for the terminals of a host deleted while
     /// they are open: the store no longer has the host to keep it on.
     pub(super) deleted_host_tools: HashMap<HostId, ToolKind>,
@@ -984,6 +985,7 @@ impl Workspace {
             compose_height: COMPOSE_HEIGHT,
             tool_target_choice: None,
             log_split: None,
+            assistant_previous_width: None,
             deleted_host_tools: HashMap::new(),
             prompt_queue: VecDeque::new(),
             active_prompt: None,

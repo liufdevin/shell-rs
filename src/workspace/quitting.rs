@@ -28,24 +28,36 @@ impl Workspace {
                 t!("flashing.quit_unsaved", files = describe_files(&unsaved))
             };
             if !window.has_active_dialog(cx) {
+                let this = cx.weak_entity();
                 confirm_danger(
                     t!("flashing.stop_title"),
                     Some(description),
                     t!("flashing.quit"),
-                    Rc::new(|_, cx| cx.quit()),
+                    Rc::new(move |_, cx| {
+                        let held = this
+                            .update(cx, |this, cx| this.sync_before_quit(cx))
+                            .unwrap_or(false);
+                        if !held {
+                            cx.quit();
+                        }
+                    }),
                     window,
                     cx,
                 );
             }
             return true;
         }
-        let tabs_open = !self.dock_area.read(cx).is_empty(DockPlacement::Center, cx);
+        let tabs_open = !self.dock_area.read(cx).is_empty(DockPlacement::Center, cx)
+            || !self.detached_windows.is_empty();
         let confirm = self.settings().read(cx).settings().window.confirm_quit;
         if unsaved.is_empty() && !(confirm && tabs_open) {
             return self.sync_before_quit(cx);
         }
         // A hidden window (closed on macOS) would ask where nobody sees it.
         crate::app::bring_forward(window, cx);
+        if window.has_active_dialog(cx) {
+            return true;
+        }
         let (note, verb) = if unsaved.is_empty() {
             (t!("workspace.quit_note"), t!("workspace.quit"))
         } else {

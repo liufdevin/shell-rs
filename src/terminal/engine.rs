@@ -586,6 +586,7 @@ impl TerminalEngine {
                 interaction: TerminalInteraction::current(cx),
                 io: io.clone(),
                 replay: None,
+                kept_timestamps: None,
             },
         );
         let channels = TerminalChannels::default();
@@ -874,7 +875,7 @@ impl TerminalEngine {
                         TerminalLifecycle::Exited { .. } | TerminalLifecycle::Failed(_)
                     )
                 {
-                    this.restart(cx);
+                    this.start_again(true, cx);
                 }
             })
             .ok();
@@ -947,9 +948,16 @@ impl TerminalEngine {
         self.output_revision = self.output_revision.wrapping_add(1);
         self.generation = self.generation.saturating_add(1);
         self.runtime.shutdown();
-        let replay = keep_output
-            .then(|| super::kept_output::output_for_reconnect(&mut self.runtime.term.lock()))
-            .flatten();
+        let (replay, kept_timestamps) = if keep_output {
+            let mut old_term = self.runtime.term.lock();
+            let replay = super::kept_output::output_for_reconnect(&mut old_term);
+            let kept = replay
+                .as_ref()
+                .map(|_| self.runtime.timestamps.lock().unwrap().snapshot(&old_term));
+            (replay, kept)
+        } else {
+            (None, None)
+        };
         self.lifecycle = TerminalLifecycle::Starting;
         self.title = None;
         self.latency = None;
@@ -968,6 +976,7 @@ impl TerminalEngine {
                 interaction: TerminalInteraction::current(cx),
                 io: self.io.clone(),
                 replay,
+                kept_timestamps,
             },
         );
         self.channels.attach(self.runtime.commands.clone());
@@ -1819,6 +1828,8 @@ struct RuntimeOptions {
     /// Drawn in the new emulator before anything the transport sends,
     /// and before it is first shown.
     replay: Option<Vec<u8>>,
+    /// Row timestamps captured from the old emulator alongside `replay`.
+    kept_timestamps: Option<super::timestamps::KeptTimestamps>,
 }
 
 impl TerminalRuntime {
@@ -1836,6 +1847,7 @@ impl TerminalRuntime {
             interaction,
             io,
             replay,
+            kept_timestamps,
         } = options;
         transport.set_encoding(encoding);
         let (commands, command_receiver) = mpsc::channel();
@@ -1896,7 +1908,11 @@ impl TerminalRuntime {
         // Here, not on the parser thread: no frame shows the new emulator
         // empty.
         if let Some(replay) = replay {
-            parser.processor.advance(&mut *term.lock(), &replay);
+            let mut guard = term.lock();
+            parser.processor.advance(&mut *guard, &replay);
+            if let Some(kept) = kept_timestamps {
+                timestamps.lock().unwrap().restore(&guard, kept);
+            }
         }
         thread::Builder::new()
             .name("shellrs-terminal-parser".into())
@@ -2116,14 +2132,28 @@ impl TerminalRuntime {
                             parser.proxy.wakeup();
                         }
                         TerminalTransportEvent::Lost(reason) => {
+                            parser_command_group
+                                .lock()
+                                .unwrap()
+                                .stop(super::CommandGroupStatus::Unavailable);
+                            if let Some(state) = parser_serial_tool.lock().unwrap().as_mut() {
+                                state.stop();
+                            }
+                            tracing::warn!(%reason, "Terminal connection lost");
                             let fed = parser.zmodem.disconnected();
                             parser.transfer(fed);
+                            parser.finish_output();
                             append_message_with_processor(
                                 &parser.term,
                                 &mut parser.processor,
                                 &t!("terminal.notice.lost", reason = reason),
                             );
                             parser.proxy.send(TerminalUiEventKind::Failed(reason));
+                            parser
+                                .proxy
+                                .synchronized_output
+                                .store(false, Ordering::Release);
+                            parser.proxy.received_output.fetch_add(1, Ordering::Release);
                             parser.proxy.wakeup();
                         }
                     }
@@ -4205,6 +4235,7 @@ mod tests {
                 interaction: TerminalInteraction::default(),
                 io,
                 replay: None,
+                kept_timestamps: None,
             },
         )
     }
@@ -4318,6 +4349,7 @@ mod tests {
                 interaction: TerminalInteraction::default(),
                 io: Arc::default(),
                 replay: Some(b"old$ ls\r\nsrc\r\n".to_vec()),
+                kept_timestamps: None,
             },
         );
         assert_eq!(line_text(&runtime.term.lock(), 1), "src");
@@ -4425,6 +4457,7 @@ mod tests {
                 interaction: TerminalInteraction::default(),
                 io: Arc::default(),
                 replay: None,
+                kept_timestamps: None,
             },
         );
         events.send(TerminalTransportEvent::Started).unwrap();
@@ -4581,6 +4614,19 @@ mod tests {
             || screen_text(&runtime).contains("连接已断开：连接被重置")
         ));
         assert!(!screen_text(&runtime).contains("退出码"));
+    }
+
+    #[test]
+    fn a_lost_connection_flushes_pending_sync_frame_and_resets_sync_state() {
+        let runtime = run_script(vec![
+            TerminalTransportEvent::Started,
+            TerminalTransportEvent::Output(b"\x1b[?2026hframe".to_vec()),
+            TerminalTransportEvent::Lost("连接被重置".into()),
+        ]);
+        let screen = screen_once_it_shows(&runtime, "连接已断开：连接被重置");
+        assert!(screen.contains("frame"), "{screen}");
+        assert!(screen.contains("连接已断开：连接被重置"), "{screen}");
+        assert!(!runtime.synchronized_output.load(Ordering::Acquire));
     }
 
     #[test]

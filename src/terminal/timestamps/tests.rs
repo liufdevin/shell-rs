@@ -173,3 +173,25 @@ fn synchronized_output_flush_keeps_timestamps_separate_from_escape_sequences() {
         screen.times.at(&screen.term, Line(1)).unwrap().id
     );
 }
+
+#[test]
+fn reconnect_snapshot_restores_line_timestamps_and_continues_ids() {
+    let mut old = Screen::new(40, 5);
+    old.feed(b"booting kernel\r\n");
+    let first = old.times.at(&old.term, Line(0)).unwrap();
+    old.feed(b"network ready\r\n");
+    let second = old.times.at(&old.term, Line(1)).unwrap();
+
+    let replay = crate::terminal::kept_output::output_for_reconnect(&mut old.term).unwrap();
+    let kept = old.times.snapshot(&old.term);
+
+    let mut next = Screen::new(40, 5);
+    next.parser.advance(&mut next.term, &replay);
+    next.times.restore(&next.term, kept);
+    assert_eq!(next.times.at(&next.term, Line(0)), Some(first));
+    assert_eq!(next.times.at(&next.term, Line(1)), Some(second));
+
+    next.feed(b"reconnected\r\n");
+    let third = next.times.at(&next.term, Line(2)).unwrap();
+    assert!(third.id > second.id);
+}

@@ -717,3 +717,25 @@ async fn calls_of_the_same_reply_and_kind_run_along(cx: &mut TestAppContext) {
         ["systemctl restart nginx", "systemctl restart php-fpm"]
     );
 }
+
+#[gpui_kit::test]
+async fn leaving_assistant_restores_the_right_sidebar_width(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let transport = ScriptedTransport::new();
+    let (handle, workspace) = open(cx, factory, transport);
+    let right_width = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .dock_area()
+                .read(cx)
+                .dock_size(gpui_kit::component::dock::DockPlacement::Right)
+        })
+    };
+    in_frame(cx, handle, |window, cx| window.click("tool-utilities", cx));
+    assert_eq!(right_width(cx), Some(gpui_kit::px(320.)));
+    in_frame(cx, handle, |window, cx| window.click("tool-assistant", cx));
+    assert_eq!(right_width(cx), Some(gpui_kit::px(420.)));
+    in_frame(cx, handle, |window, cx| window.click("tool-utilities", cx));
+    assert_eq!(right_width(cx), Some(gpui_kit::px(320.)));
+}
