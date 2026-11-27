@@ -1324,6 +1324,114 @@ async fn serial_assistant_filters_and_saves_timestamped_logs_without_dropping_ot
     assert!(full.contains("\tERROR sensor disconnected\n"));
 }
 
+async fn export_assistant_log(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    path: &std::path::Path,
+) -> String {
+    in_frame(cx, handle, |window, cx| {
+        window.click("serial-assistant-save-log", cx)
+    });
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| Some(path.to_owned()));
+    cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+        window
+            .try_find("serial-assistant-log-status")
+            .is_some_and(|status| status.label() == Some("日志已导出。"))
+    })
+    .await;
+    std::fs::read_to_string(path).unwrap()
+}
+
+#[gpui_kit::test]
+async fn serial_assistant_keeps_received_logs_and_timestamps_across_disconnects(
+    cx: &mut TestAppContext,
+) {
+    let factory = Arc::new(SerialToolFactory::default());
+    let (handle, workspace) = open_workspace_with_terminals(
+        cx,
+        HostStore::empty(),
+        Arc::new(FakeTerminalFactory::default()),
+        Arc::new(FixedSerialTerminalTransportProvider::new(factory.clone())),
+    );
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("reconnected.log");
+    open_assistant(cx, handle, &workspace).await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("serial-assistant-timestamps", cx);
+        window.click("serial-assistant-connect", cx);
+    });
+    let mut kept_lines = Vec::new();
+    for (index, failure) in [
+        TerminalTransportEvent::Failed("USB serial device unplugged".into()),
+        TerminalTransportEvent::Lost("Serial connection interrupted".into()),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+            window.find("serial-assistant-connection-status").label() == Some("已连接")
+        })
+        .await;
+        let message = format!("received before interruption {index}");
+        factory.output(format!("{message}\r\n").as_bytes());
+        factory
+            .events
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .send_blocking(failure)
+            .unwrap();
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+            window.find("serial-assistant-connection-status").label() == Some("连接失败")
+        })
+        .await;
+        let disconnected = export_assistant_log(cx, handle, &path).await;
+        let stamped = disconnected
+            .lines()
+            .find(|line| line.ends_with(&format!("\t{message}")))
+            .unwrap_or_else(|| panic!("Missing timestamped log: {disconnected:?}"))
+            .to_owned();
+        assert!(!stamped.starts_with('\t'), "{stamped:?}");
+        kept_lines.push(stamped);
+        in_frame(cx, handle, |window, cx| {
+            window.click("serial-assistant-connect", cx)
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+            window.find("serial-assistant-connection-status").label() == Some("已连接")
+        })
+        .await;
+        let reconnected = export_assistant_log(cx, handle, &path).await;
+        for line in &kept_lines {
+            assert!(
+                reconnected.lines().any(|kept| kept == line),
+                "{reconnected:?}"
+            );
+        }
+    }
+    in_frame(cx, handle, |window, cx| {
+        window.click("serial-assistant-connect", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("serial-assistant-connection-status").label(),
+            Some("未连接")
+        );
+        window.click("serial-assistant-connect", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
+        window.find("serial-assistant-connection-status").label() == Some("已连接")
+    })
+    .await;
+    let reopened = export_assistant_log(cx, handle, &path).await;
+    for line in kept_lines {
+        assert!(reopened.lines().any(|kept| kept == line), "{reopened:?}");
+    }
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 4);
+    assert!(factory.writes.lock().unwrap().is_empty());
+}
+
 #[gpui_kit::test]
 async fn serial_assistant_opens_the_selected_port_and_custom_baud(cx: &mut TestAppContext) {
     use shellrs::app::CenterTab;

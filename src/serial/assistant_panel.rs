@@ -531,7 +531,7 @@ impl SerialAssistantPanel {
             terminal.update(cx, |terminal, cx| {
                 terminal.set_connection_encoding(encoding, cx);
                 terminal.set_serial_modes(modes, cx);
-                terminal.restart_with_factory(factory, cx);
+                terminal.reconnect_with_factory(factory, cx);
             });
             terminal.clone()
         } else {

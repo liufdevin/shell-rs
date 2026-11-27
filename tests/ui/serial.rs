@@ -917,6 +917,10 @@ async fn serial_reconnects_after_the_configured_delay_and_manual_disconnect_stop
         cx.update(|cx| serial_text(&workspace, id, cx))
             .contains("console connected successfully")
     );
+    assert!(
+        cx.update(|cx| serial_text(&workspace, id, cx))
+            .contains("run:1$ alpha.txt 会议纪要.md")
+    );
     assert!(line.written_text().is_empty());
     in_frame(cx, handle, |window, cx| {
         window.dispatch_action(Box::new(DisconnectTerminal(RemoteTerminalId(1))), cx)
