@@ -702,6 +702,9 @@ host.store.not_saved.recent:
 host.store.not_saved.host_os:
   zh-CN: 记录主机系统未能保存到本地数据库：%{error}
   en: "Couldn’t save the host’s operating system to the local database: %{error}"
+host.store.not_saved.sync_browsing:
+  zh-CN: 无法保存同步浏览设置：%{error}
+  en: "Couldn’t save sync browsing: %{error}"
 host.store.not_saved.sidebar_tool:
   zh-CN: 记录主机的右侧栏未能保存到本地数据库：%{error}
   en: "Couldn’t save the host’s right sidebar to the local database: %{error}"

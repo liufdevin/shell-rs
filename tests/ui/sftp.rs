@@ -2,6 +2,267 @@
 //! commands, selection and the connection.
 
 use crate::support::*;
+
+async fn wait_for_sync_paths(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    local: &str,
+    remote: &str,
+) {
+    let (local, remote) = (local.to_string(), remote.to_string());
+    cx.wait_for(handle.into(), Duration::from_secs(3), move |window, cx| {
+        window.render_frame(cx);
+        window
+            .find("local-path")
+            .value()
+            .is_some_and(|path| std::path::Path::new(path) == std::path::Path::new(&local))
+            && window.find("remote-path").value() == Some(remote.as_str())
+    })
+    .await;
+}
+
+fn sync_command(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    command: shellrs::app::ExplorerCommand,
+) {
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(shellrs::app::ExplorerAction::new(
+                ExplorerId(SFTP_TAB),
+                command,
+            )),
+            cx,
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn sftp_sync_browsing_follows_moves_but_not_jumps(cx: &mut TestAppContext) {
+    use shellrs::app::{ExplorerCommand, ToggleFrontSyncBrowsing};
+    use shellrs::explorer::child_path;
+    let (handle, workspace) = open_workspace_with_sftp(cx, Arc::new(FakeSftpProvider::default()));
+    open_test_explorer(cx, handle).await;
+    let local_child = child_path("/local/tester", "目录", false);
+    let host_on = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .store()
+                .read(cx)
+                .host(HostId(DB_01))
+                .unwrap()
+                .sync_browsing
+        })
+    };
+    assert!(!host_on(cx));
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .double_click("name:目录", cx);
+    });
+    wait_for_sync_paths(cx, handle, "/local/tester", "/home/tester/目录").await;
+    sync_command(cx, handle, ExplorerCommand::Up { remote: true });
+    wait_for_sync_paths(cx, handle, "/local/tester", "/home/tester").await;
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("local-pane", SFTP_TAB))
+            .click("sync-browsing", cx);
+    });
+    assert!(host_on(cx));
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .double_click("name:目录", cx);
+    });
+    wait_for_sync_paths(cx, handle, &local_child, "/home/tester/目录").await;
+    sync_command(cx, handle, ExplorerCommand::Up { remote: false });
+    wait_for_sync_paths(cx, handle, "/local/tester", "/home/tester").await;
+    sync_command(cx, handle, ExplorerCommand::Back { remote: true });
+    wait_for_sync_paths(cx, handle, &local_child, "/home/tester/目录").await;
+    sync_command(
+        cx,
+        handle,
+        ExplorerCommand::Navigate {
+            remote: true,
+            path: "/home/other".into(),
+        },
+    );
+    wait_for_sync_paths(cx, handle, &local_child, "/home/other").await;
+    sync_command(cx, handle, ExplorerCommand::Home { remote: false });
+    wait_for_sync_paths(cx, handle, "/local/tester", "/home/tester").await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenExplorer(HostId(DB_01))), cx);
+    });
+    cx.run_until_parked();
+    cx.update(|cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .explorer(ExplorerId(SFTP_TAB + 1))
+                .unwrap()
+                .read(cx)
+                .sync_browsing()
+        )
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click(("explorer-tab", SFTP_TAB), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ToggleFrontSyncBrowsing), cx);
+    });
+    assert!(!host_on(cx));
+}
+
+#[gpui_kit::test]
+async fn sftp_sync_browsing_creates_missing_folders_or_turns_off(cx: &mut TestAppContext) {
+    use shellrs::app::ExplorerCommand;
+    use shellrs::explorer::child_path;
+    use shellrs::sftp::RemoteOperation;
+    let provider = Arc::new(FakeSftpProvider::default());
+    let local = FakeLocalDirectory::default();
+    let (handle, workspace) = open_workspace_with_services(cx, provider.clone(), local.clone());
+    open_test_explorer(cx, handle).await;
+    let on = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .explorer(ExplorerId(SFTP_TAB))
+                .unwrap()
+                .read(cx)
+                .sync_browsing()
+        })
+    };
+    let local_child = child_path("/local/tester", "目录", false);
+    sync_command(cx, handle, ExplorerCommand::SyncBrowsing { on: true });
+    provider
+        .missing
+        .lock()
+        .unwrap()
+        .insert("/home/tester/目录".into());
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("local-pane", SFTP_TAB))
+            .double_click("name:目录", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("ok").is_some_and(|button| button.visible())
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("ok", cx);
+    });
+    wait_for_sync_paths(cx, handle, &local_child, "/home/tester/目录").await;
+    assert!(provider.operations.lock().unwrap().iter().any(|operation|
+        matches!(operation, RemoteOperation::CreateDirectories { path } if path.as_str() == "/home/tester/目录")));
+    assert!(on(cx));
+    local
+        .missing
+        .lock()
+        .unwrap()
+        .insert(child_path(&local_child, "目录", false).into());
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("ok").is_none()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .double_click("name:目录", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("ok").is_some_and(|button| button.visible())
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("cancel", cx);
+    });
+    assert!(!on(cx));
+    assert!(
+        !local
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| call.starts_with("mkdir -p"))
+    );
+    sync_command(cx, handle, ExplorerCommand::SyncBrowsing { on: true });
+    sync_command(
+        cx,
+        handle,
+        ExplorerCommand::Navigate {
+            remote: true,
+            path: "/srv/a/b/c/d/e".into(),
+        },
+    );
+    wait_for_sync_paths(cx, handle, &local_child, "/srv/a/b/c/d/e").await;
+    sync_command(cx, handle, ExplorerCommand::Root { remote: true });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.render_frame(cx);
+        window.find("remote-path").value() == Some("/")
+    })
+    .await;
+    cx.run_until_parked();
+    assert!(!on(cx));
+}
+
+#[gpui_kit::test]
+async fn sftp_panes_swap_sides_and_keep_their_widths(cx: &mut TestAppContext) {
+    use shellrs::explorer::SftpPaneLayout;
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, workspace) = open_workspace_with_sftp(cx, provider);
+    open_test_explorer(cx, handle).await;
+    let panes = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, _| {
+            (
+                window.find(("local-pane", SFTP_TAB)).bounds(),
+                window.find(("remote-pane", SFTP_TAB)).bounds(),
+            )
+        })
+    };
+    let (local, remote) = panes(cx);
+    assert!(local.left() < remote.left());
+    in_frame(cx, handle, |window, cx| {
+        let divider = point(local.right(), local.center().y);
+        window.drag(divider, divider - point(px(120.), px(0.)), cx);
+    });
+    let narrow = panes(cx).0.size.width;
+    assert!(narrow < local.size.width - px(100.));
+    let settings = cx.update(|cx| workspace.read(cx).settings().clone());
+    for layout in [SftpPaneLayout::RemoteLeft, SftpPaneLayout::LocalLeft] {
+        cx.update(|cx| {
+            settings.update(cx, |settings, cx| {
+                settings.update(|settings| settings.sftp_pane_layout = layout, cx)
+            })
+        });
+        cx.run_until_parked();
+        let (local, remote) = panes(cx);
+        assert_eq!(
+            local.left() < remote.left(),
+            layout == SftpPaneLayout::LocalLeft
+        );
+        assert!((local.size.width - narrow).abs() <= px(2.), "{local:?}");
+    }
+    in_frame(cx, handle, |window, cx| {
+        window.click("open-settings", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-2", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        let label = dropdown_value(
+            window
+                .within("settings")
+                .within("group-2")
+                .within("item-0")
+                .find("btn")
+                .label(),
+        );
+        assert_eq!(label.as_deref(), Some("本地在左，远程在右"));
+    });
+}
 use gpui_kit::AnyWindowHandle;
 use shellrs::app::{CloseExplorer, ExplorerCommand, ExplorerShortcut};
 
@@ -383,7 +644,7 @@ async fn sftp_lists_show_color_icons_until_monochrome_is_chosen(cx: &mut TestApp
             window
                 .within("settings")
                 .within("group-2")
-                .within("item-0")
+                .within("item-1")
                 .find("btn")
                 .label(),
         );
@@ -2983,4 +3244,96 @@ async fn find_files_results_open_their_menu_on_a_right_click(cx: &mut TestAppCon
         assert!(menu_items(window).contains(&"定位".to_string()));
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+async fn sftp_dragging_a_column_title_moves_the_column(cx: &mut TestAppContext) {
+    use shellrs::app::{ExplorerAction, ExplorerCommand};
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, workspace) = open_workspace_with_sftp(cx, provider);
+    open_test_explorer(cx, handle).await;
+    let pane = ("local-pane", SFTP_TAB);
+    let local = |cx: &mut TestAppContext| {
+        cx.run_until_parked();
+        cx.update(|cx| {
+            workspace
+                .read(cx)
+                .explorer(ExplorerId(SFTP_TAB))
+                .unwrap()
+                .read(cx)
+                .local()
+                .clone()
+        })
+    };
+    let titles = |cx: &mut TestAppContext| {
+        let local = local(cx);
+        cx.update(|cx| local.read(cx).column_names(cx))
+    };
+    let names = |cx: &mut TestAppContext| {
+        let local = local(cx);
+        cx.update(|cx| {
+            local
+                .read(cx)
+                .entries(cx)
+                .into_iter()
+                .map(|entry| entry.name.to_string())
+                .collect::<Vec<_>>()
+        })
+    };
+    let click_size = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            window.within(pane).click("column:size", cx);
+        });
+    };
+    assert_eq!(titles(cx), ["名称", "大小", "类型", "修改时间"]);
+    click_size(cx);
+    let descending = ["..", "链接目录", "目录", "文件 乙.txt", "文件 甲.txt"];
+    assert_eq!(names(cx), descending);
+    in_frame(cx, handle, |window, cx| {
+        let size = window.within(pane).find(("col-header", 1usize)).bounds();
+        let kind = window.within(pane).find(("col-header", 2usize)).bounds();
+        window.drag(
+            size.center(),
+            point(kind.right() - px(20.), kind.center().y),
+            cx,
+        );
+    });
+    let moved = ["名称", "类型", "大小", "修改时间"];
+    assert_eq!(titles(cx), moved);
+    in_frame(cx, handle, |window, _| {
+        let pane = window.within(pane);
+        let column = pane.find(("col-header", 2usize)).bounds();
+        let title = pane.find("column:size").bounds();
+        let cell = pane.find("size:文件 甲.txt").bounds();
+        assert!(column.contains(&title.center()), "{title:?} in {column:?}");
+        assert!(column.left() <= cell.left() && cell.right() <= column.right());
+        assert!(pane.find("column:type").bounds().right() <= column.left());
+    });
+    assert_eq!(names(cx), descending);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(SFTP_TAB),
+                ExplorerCommand::Refresh { remote: false },
+            )),
+            cx,
+        );
+    });
+    assert_eq!(titles(cx), moved);
+    assert_eq!(names(cx), descending);
+    click_size(cx);
+    assert_eq!(
+        names(cx),
+        ["..", "目录", "链接目录", "文件 甲.txt", "文件 乙.txt"]
+    );
+    in_frame(cx, handle, |window, cx| {
+        let modified = window.within(pane).find(("col-header", 3usize)).bounds();
+        let kind = window.within(pane).find(("col-header", 1usize)).bounds();
+        window.drag(
+            point(modified.left() + px(20.), modified.center().y),
+            point(kind.left() + px(20.), kind.center().y),
+            cx,
+        );
+    });
+    assert_eq!(titles(cx), ["名称", "修改时间", "类型", "大小"]);
 }

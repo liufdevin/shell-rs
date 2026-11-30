@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 /// current directory.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PaneOperation {
+    CreateFolders {
+        path: String,
+    },
     Delete(Vec<String>),
     Rename {
         from: String,
@@ -46,6 +49,7 @@ pub(super) struct PendingOperation {
     edit: Option<String>,
     /// Paths 查找文件 deleted: its window hears how it went, and says it.
     found: Option<Vec<String>>,
+    sync_folder: Option<String>,
 }
 
 impl PaneOperation {
@@ -53,7 +57,9 @@ impl PaneOperation {
         match self {
             PaneOperation::Delete(_) => || t!("explorer.operation.delete_failed"),
             PaneOperation::Rename { .. } => || t!("explorer.operation.rename_failed"),
-            PaneOperation::Create { .. } => || t!("explorer.operation.create_failed"),
+            PaneOperation::Create { .. } | PaneOperation::CreateFolders { .. } => {
+                || t!("explorer.operation.create_failed")
+            }
             PaneOperation::Permissions { .. } => || t!("explorer.operation.permissions_failed"),
         }
     }
@@ -73,6 +79,9 @@ impl PaneOperation {
             names.iter().map(|name| directory.join(name)).collect()
         };
         Ok(match self {
+            PaneOperation::CreateFolders { path } => RemoteOperation::CreateDirectories {
+                path: RemotePath::new(path.as_str())?,
+            },
             PaneOperation::Delete(names) => RemoteOperation::Delete {
                 paths: paths(names)?,
             },
@@ -112,6 +121,7 @@ impl PaneOperation {
             names.iter().map(|name| directory.join(name)).collect()
         };
         match self {
+            PaneOperation::CreateFolders { path } => provider.create_dir_all(Path::new(path)),
             PaneOperation::Delete(names) => provider.trash(&paths(names)),
             PaneOperation::Rename { from, to } => {
                 provider.rename(&directory.join(from), &directory.join(to))
@@ -163,6 +173,10 @@ impl ExplorerPanel {
             } => Some(pane.read(cx).child_path_of(name)),
             _ => None,
         };
+        let sync_folder = match &operation {
+            PaneOperation::CreateFolders { path } => Some(path.clone()),
+            _ => None,
+        };
         self.operations.insert(
             id,
             PendingOperation {
@@ -171,6 +185,7 @@ impl ExplorerPanel {
                 select: operation.result_name(),
                 edit,
                 found: None,
+                sync_folder,
             },
         );
         pane.update(cx, |pane, cx| pane.set_busy(true, cx));
@@ -219,6 +234,10 @@ impl ExplorerPanel {
                 pane.select_after_load(name);
             }
         });
+        if let Some(path) = pending.sync_folder {
+            self.sync_folder_created(pending.remote, path, result, window, cx);
+            return;
+        }
         match result {
             result if pending.found.is_some() => {
                 self.find_deleted(pending.found.unwrap_or_default(), result, cx)
@@ -266,6 +285,7 @@ impl ExplorerPanel {
                 select: None,
                 edit: None,
                 found: Some(paths.clone()),
+                sync_folder: None,
             },
         );
         self.remote.update(cx, |pane, cx| pane.set_busy(true, cx));

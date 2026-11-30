@@ -15,6 +15,9 @@ app.tray.failed:
   en: "The system tray is unavailable. The window will stay open: %{error}"
 
 # 设置 › 键盘快捷键: each shortcut by its id, in the order the page lists them.
+app.shortcut.sync_browsing:
+  zh-CN: 同步浏览
+  en: Sync browsing
 app.shortcut.new_host:
   zh-CN: 新建主机
   en: New host

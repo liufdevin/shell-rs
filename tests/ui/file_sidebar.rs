@@ -14,6 +14,43 @@ use shellrs::explorer::ExplorerPanel;
 const FILES: u64 = 1;
 const REMOTE_FILE: &str = "/home/tester/文件 甲.txt";
 
+#[gpui_kit::test]
+async fn files_queue_scrolls_to_a_batch_as_it_is_added(cx: &mut TestAppContext) {
+    let fixture = open(cx, FakeSftpProvider::default());
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    const BATCHES: u64 = 12;
+    for batch in 1..=BATCHES {
+        let paths = vec![std::path::PathBuf::from(format!(
+            "/local/tester/{batch}.txt"
+        ))];
+        in_frame(cx, fixture.handle, |window, cx| {
+            window.dispatch_action(
+                Box::new(ExplorerAction::new(
+                    ExplorerId(FILES),
+                    ExplorerCommand::UploadPaths {
+                        paths,
+                        target: "/home/tester".into(),
+                    },
+                )),
+                cx,
+            );
+        });
+        in_frame(cx, fixture.handle, |window, cx| {
+            window.click("upload-confirm", cx);
+        });
+    }
+    in_frame(cx, fixture.handle, |window, _| {
+        let rows = window.find("transfer-queue-rows").bounds();
+        let first = window.find(("queue-entry", 1u64)).bounds();
+        let last = window.find(("queue-entry", BATCHES)).bounds();
+        assert!(first.top() < rows.top(), "{first:?} in {rows:?}");
+        assert!(
+            last.top() >= rows.top() && last.bottom() <= rows.bottom() + px(0.5),
+            "{last:?} in {rows:?}"
+        );
+    });
+}
+
 fn drop_on_ssh_terminal(
     cx: &mut TestAppContext,
     fixture: &Fixture,

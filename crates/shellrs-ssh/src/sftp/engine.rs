@@ -28,6 +28,9 @@ pub enum RemoteOperation {
     CreateDirectory {
         path: RemotePath,
     },
+    CreateDirectories {
+        path: RemotePath,
+    },
     /// Create an empty file; fails if the name exists.
     CreateFile {
         path: RemotePath,

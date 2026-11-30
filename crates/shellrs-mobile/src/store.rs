@@ -1012,6 +1012,7 @@ impl From<Change> for ChangeKind {
             | Change::DeleteForward
             | Change::HostOs
             | Change::SidebarTool
+            | Change::SyncBrowsing
             | Change::TimestampPreference
             | Change::SerialAssistant
             | Change::NewSnippet

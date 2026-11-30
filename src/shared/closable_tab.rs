@@ -37,6 +37,7 @@ pub struct ClosableTabTitle {
     id: ElementId,
     leading: AnyElement,
     label: SharedString,
+    trailing: Option<AnyElement>,
     close: Option<(ElementId, Box<dyn Action>)>,
     menu: Option<MenuBuilder>,
     modified: bool,
@@ -56,6 +57,7 @@ impl ClosableTabTitle {
             id: id.into(),
             leading: leading.into_any_element(),
             label: label.into(),
+            trailing: None,
             close: None,
             menu: None,
             modified: false,
@@ -78,6 +80,11 @@ impl ClosableTabTitle {
     /// as editors do.
     pub fn modified(mut self, modified: bool) -> Self {
         self.modified = modified;
+        self
+    }
+
+    pub fn trailing(mut self, trailing: impl IntoElement) -> Self {
+        self.trailing = Some(trailing.into_any_element());
         self
     }
 
@@ -162,6 +169,7 @@ impl RenderOnce for ClosableTabTitle {
                         .bg(cx.theme().muted_foreground),
                 )
             })
+            .when_some(self.trailing, |row, trailing| row.child(trailing))
             .when_some(self.close, |row, (id, action)| {
                 row.child(
                     Button::new(id)

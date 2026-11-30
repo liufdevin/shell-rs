@@ -42,7 +42,7 @@ fn from_sql(id: i64) -> u64 {
 /// command snippets, 15 the serial hosts, 16 the Telnet hosts, 17 each
 /// host's right sidebar, 18 the saved local terminals, 19 their titles, 20
 /// what sync needs, 21 each host's local connection log.
-const SCHEMA_VERSION: i64 = 33;
+const SCHEMA_VERSION: i64 = 34;
 
 /// The whole schema, as a new database gets it.
 ///
@@ -200,6 +200,7 @@ CREATE TABLE hosts (
     device_log_settings TEXT NOT NULL DEFAULT '{}',
     serial_dtr INTEGER NOT NULL DEFAULT 1 CHECK (serial_dtr IN (0, 1)),
     serial_rts INTEGER NOT NULL DEFAULT 1 CHECK (serial_rts IN (0, 1)),
+    sync_browsing INTEGER NOT NULL DEFAULT 0 CHECK (sync_browsing IN (0, 1)),
     CHECK ((auth = 'credential') = (credential_id IS NOT NULL)),
     CHECK ((auth = 'credential') = (username IS NULL)),
     CHECK ((route = 'proxy') = (proxy_kind IS NOT NULL)),
@@ -331,7 +332,7 @@ enum Step {
 ///
 /// A step is history: it says what that version's change was, and stays as
 /// written when `SCHEMA` changes again.
-const STEPS: [(i64, Step); 20] = [
+const STEPS: [(i64, Step); 21] = [
     (
     13,
     // The command snippets.
@@ -469,6 +470,15 @@ CREATE TABLE ai_providers (
     edited_ms  INTEGER NOT NULL DEFAULT 0
 ) STRICT;
 PRAGMA user_version = 33;
+COMMIT;",
+        ),
+    ),
+    (
+        33,
+        Step::Sql(
+            "BEGIN;
+ALTER TABLE hosts ADD COLUMN sync_browsing INTEGER NOT NULL DEFAULT 0 CHECK (sync_browsing IN (0, 1));
+PRAGMA user_version = 34;
 COMMIT;",
         ),
     ),
@@ -988,7 +998,7 @@ impl HostDatabase {
                  credential_id, route, proxy_kind, proxy_host, proxy_port, proxy_username, \
                  notes, os, protocol, serial_baud, serial_data_bits, serial_parity, \
                  serial_stop_bits, serial_flow, telnet_user_prompt, telnet_pass_prompt, \
-                 sidebar_tool, edited_ms, log_directory, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts \
+                 sidebar_tool, edited_ms, log_directory, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts, sync_browsing \
                  FROM hosts ORDER BY id",
             )?
             .query_map([], |row| {
@@ -1053,6 +1063,7 @@ impl HostDatabase {
                 };
                 host.os = os.as_deref().and_then(HostOs::from_stored);
                 host.sidebar_tool = sidebar_tool.map(SharedString::from);
+                host.sync_browsing = row.get(37)?;
                 host.edited_ms = from_sql(row.get(26)?);
                 host.log_directory = row.get::<_, Option<String>>(27)?.map(SharedString::from);
                 host.log_enabled = row.get(28)?;
@@ -1563,9 +1574,9 @@ impl HostDatabase {
              username, credential_id, route, proxy_kind, proxy_host, proxy_port, \
              proxy_username, notes, os, protocol, serial_baud, serial_data_bits, \
              serial_parity, serial_stop_bits, serial_flow, telnet_user_prompt, \
-             telnet_pass_prompt, sidebar_tool, log_directory, edited_ms, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts) \
+             telnet_pass_prompt, sidebar_tool, log_directory, edited_ms, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts, sync_browsing) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37)",
+             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38)",
             params![
                 to_sql(host.id.0),
                 host.public_id.as_str(),
@@ -1604,6 +1615,7 @@ impl HostDatabase {
                 serde_json::to_string(&host.device_logs).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                 host.protocol.serial().is_some_and(|settings| settings.dtr),
                 host.protocol.serial().is_some_and(|settings| settings.rts),
+                host.sync_browsing,
             ],
         )?;
             write_jumps(connection, host)
@@ -2110,6 +2122,14 @@ impl HostDatabase {
         Ok(())
     }
 
+    pub fn set_host_sync_browsing(&self, id: HostId, on: bool) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "UPDATE hosts SET sync_browsing = ?2 WHERE id = ?1",
+            params![to_sql(id.0), on],
+        )?;
+        Ok(())
+    }
+
     /// Record the right sidebar's tool as the host's terminals have it now,
     /// `None` for hidden.
     pub fn set_host_sidebar_tool(&self, id: HostId, tool: Option<&str>) -> rusqlite::Result<()> {
@@ -2401,6 +2421,48 @@ fn models_json(provider: &AiProvider) -> String {
 mod tests {
     use super::*;
 
+    fn schema_33() -> String {
+        SCHEMA.replace(
+            "    sync_browsing INTEGER NOT NULL DEFAULT 0 CHECK (sync_browsing IN (0, 1)),\n",
+            "",
+        )
+    }
+
+    #[test]
+    fn version_33_adds_sync_browsing_and_preserves_lf_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shellrs.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(&format!(
+            "BEGIN;\n{}\nPRAGMA user_version = 33;\nCOMMIT;",
+            schema_33()
+        ))
+        .unwrap();
+        old.execute_batch(
+            "INSERT INTO hosts (id, name, address, port, auth, username, sidebar_tool, \
+             log_enabled, auto_reconnect, terminal_encoding, edited_ms) \
+             VALUES (1, 'web', '10.0.0.1', 22, 'password', 'root', 'files', 1, 1, 'gbk', 5);",
+        )
+        .unwrap();
+        drop(old);
+        let database = HostDatabase::open(&path).unwrap();
+        let fresh = HostDatabase::in_memory().unwrap();
+        assert_eq!(
+            schema_of(&database.connection),
+            schema_of(&fresh.connection)
+        );
+        assert!(directory.path().join("shellrs.db.v33.bak").exists());
+        let saved = &database.load().unwrap().hosts[0];
+        assert!(!saved.sync_browsing);
+        assert!(saved.log_enabled && saved.auto_reconnect);
+        assert_eq!(saved.terminal_encoding.key(), "gbk");
+        database.set_host_sync_browsing(saved.id, true).unwrap();
+        let mut edited = saved.clone();
+        edited.name = "renamed".into();
+        database.update_host(&edited).unwrap();
+        assert!(database.load().unwrap().hosts[0].sync_browsing);
+    }
+
     fn group(id: u64, name: &str, parent: Option<u64>) -> HostGroup {
         HostGroup::new(GroupId(id), GroupDraft::new(name, parent.map(GroupId)))
     }
@@ -2427,7 +2489,8 @@ mod tests {
             // Version 32 is this schema without the model services.
             let old = Connection::open(&path).unwrap();
             old.execute_batch(&format!(
-                "BEGIN;\n{SCHEMA}\nDROP TABLE ai_providers;\nPRAGMA user_version = 32;\nCOMMIT;"
+                "BEGIN;\n{}\nDROP TABLE ai_providers;\nPRAGMA user_version = 32;\nCOMMIT;",
+                schema_33()
             ))
             .unwrap();
             old.execute_batch(
@@ -2478,7 +2541,7 @@ mod tests {
         database
             .connection
             .execute_batch(
-                "DROP TABLE manual_host_order; DROP TABLE ai_providers; PRAGMA user_version = 30;",
+                "ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE manual_host_order; DROP TABLE ai_providers; PRAGMA user_version = 30;",
             )
             .unwrap();
         drop(database);
@@ -2494,7 +2557,7 @@ mod tests {
         let database = HostDatabase::open(&path).unwrap();
         database
             .connection
-            .execute_batch("DROP TABLE terminal_timestamp_preferences; DROP TABLE ai_providers; PRAGMA user_version = 26;")
+            .execute_batch("ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE terminal_timestamp_preferences; DROP TABLE ai_providers; PRAGMA user_version = 26;")
             .unwrap();
         drop(database);
         let database = HostDatabase::open(&path).unwrap();
@@ -3774,7 +3837,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&host(2, "COM5", None)).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; DROP TABLE ai_providers; PRAGMA user_version = 24;",
+                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; DROP TABLE ai_providers; PRAGMA user_version = 24;",
                 )
                 .unwrap();
         }
@@ -3802,7 +3865,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&host(2, "ubuntu", None)).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN device_log_settings; DROP TABLE ai_providers; PRAGMA user_version = 25;",
+                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; DROP TABLE ai_providers; PRAGMA user_version = 25;",
                 )
                 .unwrap();
         }
@@ -3835,7 +3898,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             );
             db.insert_host(&host).unwrap();
             db.connection.execute_batch(
-                "ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts; DROP TABLE ai_providers; PRAGMA user_version = 28;"
+                "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts; DROP TABLE ai_providers; PRAGMA user_version = 28;"
             ).unwrap();
         }
         let db = HostDatabase::open(&path).unwrap();
@@ -3878,7 +3941,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&serial).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; DROP TABLE ai_providers; PRAGMA user_version = 23;",
+                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; DROP TABLE ai_providers; PRAGMA user_version = 23;",
                 )
                 .unwrap();
         }
@@ -3906,7 +3969,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&saved).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; ALTER TABLE hosts DROP COLUMN terminal_encoding; DROP TABLE ai_providers; PRAGMA user_version = 22;",
+                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; ALTER TABLE hosts DROP COLUMN terminal_encoding; DROP TABLE ai_providers; PRAGMA user_version = 22;",
                 )
                 .unwrap();
         }
@@ -3929,7 +3992,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&host(1, "COM3", None)).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts;
+                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts;
 ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell;
 ALTER TABLE hosts DROP COLUMN terminal_encoding;
 ALTER TABLE hosts DROP COLUMN auto_reconnect;

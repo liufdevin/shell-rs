@@ -34,6 +34,7 @@ icon_assets!(
         House,
         FolderUp,
         FolderRoot,
+        Link,
         FolderSymlink,
         FileSymlink,
         FilePlus,

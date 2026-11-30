@@ -686,6 +686,10 @@ impl Worker {
                 validate_remote_mutation(&path)?;
                 format!("mkdir -- {}", quote(path.as_str())?)
             }
+            RemoteOperation::CreateDirectories { path } => {
+                validate_remote_mutation(&path)?;
+                format!("mkdir -p -- {}", quote(path.as_str())?)
+            }
             RemoteOperation::CreateFile { path } => {
                 validate_remote_mutation(&path)?;
                 format!("set -C; : > {}", quote(path.as_str())?)

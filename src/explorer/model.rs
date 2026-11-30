@@ -293,6 +293,22 @@ pub enum FileSizeFormat {
 
 impl Global for FileSizeFormat {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SftpPaneLayout {
+    #[default]
+    LocalLeft,
+    RemoteLeft,
+}
+
+impl Global for SftpPaneLayout {}
+
+impl SftpPaneLayout {
+    pub fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+}
+
 /// 显示隐藏文件: whether the lists show dot files, for each side on its own
 /// (dot files on the server are often wanted, the local home's seldom). A
 /// side's choice holds for every SFTP tab, kept in the settings and set from

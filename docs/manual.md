@@ -630,6 +630,12 @@ Each pane has two rows of toolbar, with the path label below them. When a pane i
   - “Download…” on the remote side and “Upload…” on the local side, whose drop-down also has “Choose files to upload…”.
   - Delete, Rename…, Properties…, New (Folder… / File…).
 
+### Sync browsing
+
+The chain button in either SFTP navigation toolbar and the tab menu toggle Sync browsing. It starts off and is remembered per host. Entering a subfolder, moving up or to the root, or going back or forward makes the other side take the same relative move. Home sends each side to its own home. Bookmarks, typed paths and unrelated jumps move only that side. If the matching folder is missing, choose to create it with any missing parents, or turn sync browsing off. A move the other side cannot follow turns it off and shows a notification. This links navigation, not file contents, and is unavailable in the Files sidebar.
+
+Settings › SFTP › File list › Pane order swaps the local and remote sides of open tabs immediately, each keeping its resized width. Dragging a column header moves its title, cells, width and sorting together. Column order survives refreshes and folder changes, but resets after restarting.
+
 ### Path label
 
 Works like WinSCP’s path label:
@@ -760,6 +766,8 @@ Images (PNG, JPG, GIF, WebP, SVG, BMP, ICO, TIFF) and Markdown can be previewed,
 ### Transfers
 
 Works like WinSCP’s queue panel: it appears below the two panes when there are transfers, its height can be dragged, and it collapses once all finished batches are cleared.
+
+Adding a batch scrolls the queue to the new task, and switching tabs preserves its scroll position. The SFTP tab and queue header show Transferring, Stopped, Partially failed or Transfer complete. A transferring icon turns at an even pace. Queued tasks that can start automatically count as transferring; tasks waiting for reconnection count as stopped. Results cover only the latest run. The tab clears a finished result once seen; the header keeps it until records are cleared or another run starts.
 
 - One row per batch: Direction (upload / download), Source (the item’s path for a single item, the folder they’re in for several), Destination, Transferred (in the same units as the “Size” column), Time (time left), Speed (over the last few seconds) and Progress.
 - A batch in progress shows an overall progress bar, with a second line below for the file being transferred and its own progress bar, like the two progress bars in WinSCP’s progress dialog.

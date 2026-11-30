@@ -57,6 +57,7 @@ gpui_kit::actions!(
         ToggleTerminalBroadcast,
         /// Show or hide 撰写窗格, the compose pane below the terminals.
         ToggleComposePane,
+        ToggleFrontSyncBrowsing,
         /// Run what 撰写窗格 holds in the terminal in front, or in every
         /// terminal of 命令广播.
         SendCompose,
@@ -898,6 +899,13 @@ impl SplitTerminal {
 /// `remote` names the pane a command acts on.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ExplorerCommand {
+    SyncBrowsing {
+        on: bool,
+    },
+    CreateSyncFolder {
+        remote: bool,
+        path: String,
+    },
     Navigate {
         remote: bool,
         path: String,

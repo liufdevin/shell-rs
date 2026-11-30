@@ -9,6 +9,7 @@ pub type FakeWrites = Arc<Mutex<Vec<(String, Vec<u8>, Option<FileStamp>)>>>;
 
 #[derive(Default)]
 pub struct FakeSftpProvider {
+    pub missing: Arc<Mutex<std::collections::HashSet<String>>>,
     pub requests: Arc<Mutex<Vec<UploadRequest>>>,
     pub downloads: Arc<Mutex<Vec<shellrs::sftp::DownloadRequest>>>,
     pub operations: Arc<Mutex<Vec<shellrs::sftp::RemoteOperation>>>,
@@ -84,6 +85,7 @@ impl SftpTransportProvider for FakeSftpProvider {
             files: self.files.clone(),
             reads: self.reads.clone(),
             writes: self.writes.clone(),
+            missing: self.missing.clone(),
             home: if self.slow_home {
                 "/slow"
             } else {
@@ -94,6 +96,7 @@ impl SftpTransportProvider for FakeSftpProvider {
 }
 
 pub struct FakeSftpTransport {
+    pub missing: Arc<Mutex<std::collections::HashSet<String>>>,
     /// Connects through this terminal's channel rather than logging in.
     pub terminal: Option<shellrs::terminal::TerminalChannels>,
     pub requests: Arc<Mutex<Vec<UploadRequest>>>,
@@ -148,7 +151,9 @@ impl SftpTransport for FakeSftpTransport {
                     if path.as_str() == "/slow" {
                         continue;
                     }
+                    let missing = self.missing.lock().unwrap().contains(path.as_str());
                     let result = match path.as_str() {
+                        _ if missing => Err("没有那个文件或目录".into()),
                         "/denied" => Err("权限不足".into()),
                         "/empty" => Ok(DirectoryListing::new("/empty", vec![])),
                         "/dotfiles" => Ok(dotfiles_listing()),
@@ -174,6 +179,9 @@ impl SftpTransport for FakeSftpTransport {
                             .lock()
                             .unwrap()
                             .insert(path.to_string(), (Vec::new(), 100));
+                    }
+                    if let shellrs::sftp::RemoteOperation::CreateDirectories { path } = &operation {
+                        self.missing.lock().unwrap().remove(path.as_str());
                     }
                     self.operations.lock().unwrap().push(operation);
                     events.send_blocking(SftpEvent::Operated {
@@ -304,6 +312,7 @@ impl SftpTransport for FakeSftpTransport {
 /// `fake_listing`, and changes are recorded, never made.
 #[derive(Clone, Default)]
 pub struct FakeLocalDirectory {
+    pub missing: Arc<Mutex<std::collections::HashSet<std::path::PathBuf>>>,
     /// Return an empty directory for blank list-space interactions.
     pub empty: bool,
     pub calls: Arc<Mutex<Vec<String>>>,
@@ -331,6 +340,9 @@ impl LocalDirectoryProvider for FakeLocalDirectory {
     }
     fn list(&self, path: &std::path::Path) -> anyhow::Result<DirectoryListing> {
         self.listed.lock().unwrap().push(path.to_path_buf());
+        if self.missing.lock().unwrap().contains(path) {
+            anyhow::bail!("「{}」不存在", path.display());
+        }
         Ok(if self.empty {
             DirectoryListing::new(path.to_string_lossy().as_ref(), vec![])
         } else {
@@ -348,6 +360,10 @@ impl LocalDirectoryProvider for FakeLocalDirectory {
     }
     fn create_dir(&self, path: &std::path::Path) -> anyhow::Result<()> {
         self.record(format!("mkdir {}", path.display()))
+    }
+    fn create_dir_all(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        self.missing.lock().unwrap().remove(path);
+        self.record(format!("mkdir -p {}", path.display()))
     }
     fn create_file(&self, path: &std::path::Path) -> anyhow::Result<()> {
         self.files.lock().unwrap().insert(path.into(), Vec::new());

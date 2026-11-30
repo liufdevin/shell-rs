@@ -103,9 +103,33 @@ impl QueueState {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferIndicator {
+    Transferring,
+    Stopped,
+    PartlyFailed,
+    Completed,
+}
+
+impl TransferIndicator {
+    pub fn label(self) -> gpui_kit::SharedString {
+        match self {
+            Self::Transferring => t!("explorer.transfer_indicator.transferring"),
+            Self::Stopped => t!("explorer.transfer_indicator.stopped"),
+            Self::PartlyFailed => t!("explorer.transfer_indicator.partly_failed"),
+            Self::Completed => t!("explorer.transfer_indicator.completed"),
+        }
+    }
+
+    fn is_result(self) -> bool {
+        matches!(self, Self::PartlyFailed | Self::Completed)
+    }
+}
+
 pub struct QueueEntry {
     id: QueueId,
     job: TransferJob,
+    run: u64,
     started: bool,
     removed: Option<Removal>,
     progress: Option<TransferProgress>,
@@ -181,15 +205,21 @@ pub struct TransferQueue {
     next_id: u64,
     selected: Option<QueueId>,
     expanded: HashSet<QueueId>,
+    run: u64,
+    seen_run: u64,
 }
 
 impl TransferQueue {
     pub fn push(&mut self, job: TransferJob) -> QueueId {
+        if self.unfinished_count() == 0 {
+            self.run += 1;
+        }
         self.next_id += 1;
         let id = QueueId(self.next_id);
         self.entries.push(QueueEntry {
             id,
             job,
+            run: self.run,
             started: false,
             removed: None,
             progress: None,
@@ -312,6 +342,47 @@ impl TransferQueue {
             .count()
     }
 
+    pub fn indicator(&self, connected: bool) -> Option<TransferIndicator> {
+        match self.head().map(QueueEntry::state) {
+            Some(QueueState::Stopped) => return Some(TransferIndicator::Stopped),
+            Some(_) => return Some(TransferIndicator::Transferring),
+            None if self.unfinished_count() > 0 => {
+                return Some(if connected {
+                    TransferIndicator::Transferring
+                } else {
+                    TransferIndicator::Stopped
+                });
+            }
+            None => {}
+        }
+        let mut result = None;
+        for entry in self
+            .entries
+            .iter()
+            .filter(|entry| entry.run == self.run && entry.state() == QueueState::Done)
+        {
+            if entry
+                .progress()
+                .is_some_and(|progress| progress.failed() > 0)
+            {
+                return Some(TransferIndicator::PartlyFailed);
+            }
+            result = Some(TransferIndicator::Completed);
+        }
+        result
+    }
+
+    pub fn tab_indicator(&self, connected: bool) -> Option<TransferIndicator> {
+        self.indicator(connected)
+            .filter(|indicator| !indicator.is_result() || self.seen_run != self.run)
+    }
+
+    pub fn mark_seen(&mut self) {
+        if self.unfinished_count() == 0 {
+            self.seen_run = self.run;
+        }
+    }
+
     /// Which way the batch at the head goes, or the next one, for questions
     /// and the close confirmation.
     pub fn direction(&self) -> Option<TransferDirection> {
@@ -347,8 +418,65 @@ impl TransferQueue {
 mod tests {
     use std::path::PathBuf;
 
+    use super::TransferIndicator::{Completed, PartlyFailed, Stopped, Transferring};
     use super::{QueueId, QueueState, Removal, TransferJob, TransferQueue};
     use crate::sftp::{TransferDetail, TransferPhase, TransferProgress};
+
+    fn fail(queue: &mut TransferQueue) {
+        queue.on_progress(
+            TransferProgress::new(TransferPhase::Completed).with_details(vec![
+                TransferDetail::failed("/srv/a", anyhow::anyhow!("denied")),
+            ]),
+        );
+    }
+
+    #[test]
+    fn transfer_indicators_follow_the_head_and_only_the_latest_run() {
+        let mut queue = TransferQueue::default();
+        assert_eq!(queue.indicator(true), None);
+        queue.push(upload("a"));
+        queue.push(upload("b"));
+        queue.start_next();
+        assert_eq!(queue.indicator(true), Some(Transferring));
+        report(&mut queue, TransferPhase::Stopped);
+        assert_eq!(queue.indicator(true), Some(Stopped));
+        report(&mut queue, TransferPhase::Transferring);
+        report(&mut queue, TransferPhase::Completed);
+        assert_eq!(queue.indicator(true), Some(Transferring));
+        assert_eq!(queue.indicator(false), Some(Stopped));
+        queue.start_next();
+        fail(&mut queue);
+        assert_eq!(queue.indicator(true), Some(PartlyFailed));
+        queue.push(upload("c"));
+        queue.start_next();
+        report(&mut queue, TransferPhase::Completed);
+        assert_eq!(queue.indicator(true), Some(Completed));
+        queue.clear_finished();
+        assert_eq!(queue.indicator(true), None);
+        queue.push(upload("d"));
+        queue.start_next();
+        report(&mut queue, TransferPhase::Stopped);
+        queue.abandon_head(Removal::Discarded);
+        assert_eq!(queue.indicator(true), None);
+    }
+
+    #[test]
+    fn transfer_tab_results_clear_once_seen_but_headers_keep_them() {
+        let mut queue = TransferQueue::default();
+        queue.push(upload("a"));
+        queue.start_next();
+        queue.mark_seen();
+        assert_eq!(queue.tab_indicator(true), Some(Transferring));
+        report(&mut queue, TransferPhase::Completed);
+        assert_eq!(queue.tab_indicator(true), Some(Completed));
+        queue.mark_seen();
+        assert_eq!(queue.tab_indicator(true), None);
+        assert_eq!(queue.indicator(true), Some(Completed));
+        queue.push(upload("b"));
+        queue.start_next();
+        fail(&mut queue);
+        assert_eq!(queue.tab_indicator(true), Some(PartlyFailed));
+    }
 
     fn upload(name: &str) -> TransferJob {
         TransferJob::Upload {

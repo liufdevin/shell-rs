@@ -85,7 +85,7 @@ macro_rules! shortcut {
 }
 
 /// The shortcuts of 设置 › 键盘快捷键, in the order the page lists them.
-pub static SHORTCUTS: [Shortcut; 33] = [
+pub static SHORTCUTS: [Shortcut; 34] = [
     shortcut!(
         "new-host",
         "app.shortcut.new_host",
@@ -161,6 +161,15 @@ pub static SHORTCUTS: [Shortcut; 33] = [
         RestoreWindow
     ),
     // A key taken from every other app as well: none until one is chosen.
+    shortcut!(
+        "sync-browsing",
+        "app.shortcut.sync_browsing",
+        Tabs,
+        &[],
+        "",
+        "",
+        ToggleFrontSyncBrowsing
+    ),
     Shortcut {
         id: "show-hide-app",
         label: "app.shortcut.show_hide_app",

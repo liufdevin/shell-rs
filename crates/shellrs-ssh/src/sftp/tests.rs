@@ -1415,6 +1415,40 @@ fn rename_and_create_refuse_existing_names() {
     });
 }
 
+#[test]
+fn create_directories_makes_missing_parents_and_rejects_files() {
+    runtime().block_on(async {
+        let remote = Remote::new();
+        remote.dir("/srv", 0o755);
+        remote.file("/srv/file", b"x");
+        let create = |path: &str| RemoteOperation::CreateDirectories {
+            path: remote_path(path),
+        };
+        super::operations::run(&remote, &create("/srv/site/assets/css"))
+            .await
+            .unwrap();
+        for directory in ["/srv/site", "/srv/site/assets", "/srv/site/assets/css"] {
+            assert_eq!(
+                remote.nodes.borrow()[directory].metadata.kind(),
+                EntryKind::Directory
+            );
+        }
+        super::operations::run(&remote, &create("/srv/site"))
+            .await
+            .unwrap();
+        let error = super::operations::run(&remote, &create("/srv/file/sub"))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<SftpError>(),
+            Some(&SftpError::NotAFolder {
+                path: "/srv/file".into()
+            })
+        );
+        assert!(!remote.nodes.borrow().contains_key("/srv/file/sub"));
+    });
+}
+
 async fn download_batch(
     sources: &[&str],
     destination: &Path,

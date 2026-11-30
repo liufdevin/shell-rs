@@ -377,6 +377,7 @@ pub struct Host {
     /// (`ToolKind::key` in the app), kept as it is even when this version
     /// has no such tool.
     pub sidebar_tool: Option<SharedString>,
+    pub sync_browsing: bool,
     /// When the user last changed what syncs of it, in milliseconds since
     /// the epoch; 0 for a host sync brought. `os` and the like are not
     /// edits.
@@ -410,6 +411,7 @@ impl Host {
             sort_order: 0,
             os: None,
             sidebar_tool: None,
+            sync_browsing: false,
             edited_ms: 0,
         }
     }

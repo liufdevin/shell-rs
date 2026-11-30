@@ -38,9 +38,9 @@ use crate::app::{
     RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal, RestartLocalTerminal,
     RestoreWindow, ReturnDetachedTab, ScrollTerminalPageDown, ScrollTerminalPageUp,
     SelectAllTerminal, SendBreak, SendSerialHex, SetFileSizeFormat, ShowOrHideApp,
-    StartLocalTerminal, StartTerminalRecording, StopTerminalRecording, ToggleHiddenFiles,
-    ToggleHostDetails, ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme, ToolKind, ZoomIn,
-    ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
+    StartLocalTerminal, StartTerminalRecording, StopTerminalRecording, ToggleFrontSyncBrowsing,
+    ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme,
+    ToolKind, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
 };
 use crate::app::{
     ClearTerminalLog, DeleteTerminalLog, SetSerialBackspace, ToggleSerialReceiveHex,
@@ -3090,6 +3090,26 @@ impl Workspace {
             self.remove_tab_panel(panel, window, cx);
         }
     }
+    fn on_toggle_front_sync_browsing(
+        &mut self,
+        _: &ToggleFrontSyncBrowsing,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(CenterTab::Explorer(id)) = self.active_tab else {
+            return;
+        };
+        let Some(panel) = self.explorers.get(&id) else {
+            return;
+        };
+        let on = !panel.read(cx).sync_browsing();
+        self.on_explorer_action(
+            &ExplorerAction::new(id, ExplorerCommand::SyncBrowsing { on }),
+            window,
+            cx,
+        );
+    }
+
     pub(super) fn on_explorer_action(
         &mut self,
         action: &ExplorerAction,
@@ -5106,6 +5126,7 @@ impl Workspace {
             .on_action(cx.listener(Self::on_delete_terminal_log))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_explorer_action))
+            .on_action(cx.listener(Self::on_toggle_front_sync_browsing))
             .on_action(cx.listener(Self::on_explorer_shortcut))
             .on_action(cx.listener(Self::on_close_terminal))
             .on_action(cx.listener(Self::on_close_explorer))

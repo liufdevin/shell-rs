@@ -3,6 +3,170 @@
 
 use crate::support::*;
 
+async fn wait_for_entry_status(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    entry: u64,
+    status: &'static str,
+) {
+    cx.wait_for(handle.into(), Duration::from_secs(3), move |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(("queue-entry", entry))
+            .is_some_and(|row| row.label() == Some(status))
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn sftp_shows_transfer_status_indicators_on_tab_and_queue_header(cx: &mut TestAppContext) {
+    use shellrs::app::{ExplorerAction, ExplorerCommand};
+    use shellrs::sftp::{TransferDetail, TransferPhase, TransferProgress};
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, _) = open_workspace_with_sftp(cx, provider.clone());
+    open_test_explorer(cx, handle).await;
+    cx.update_window(handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let indicators = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, _| {
+            let label = |id| {
+                window
+                    .try_find((id, SFTP_TAB))
+                    .and_then(|element| element.label().map(str::to_string))
+            };
+            (
+                label("explorer-tab-transfer"),
+                label("queue-transfer-indicator"),
+            )
+        })
+    };
+    assert_eq!(indicators(cx), (None, None));
+    let start = |cx: &mut TestAppContext, name: &str| {
+        let paths = vec![std::path::PathBuf::from(format!("/local/tester/{name}"))];
+        in_frame(cx, handle, |window, cx| {
+            window.dispatch_action(
+                Box::new(ExplorerAction::new(
+                    ExplorerId(SFTP_TAB),
+                    ExplorerCommand::UploadPaths {
+                        paths,
+                        target: "/home/tester".into(),
+                    },
+                )),
+                cx,
+            );
+        });
+        in_frame(cx, handle, |window, cx| {
+            window.click("upload-confirm", cx);
+        });
+    };
+    let finish = |failed: bool| {
+        let details = if failed {
+            vec![TransferDetail::failed(
+                "/home/tester/b.txt",
+                anyhow::anyhow!("denied"),
+            )]
+        } else {
+            vec![]
+        };
+        let events = provider.events.lock().unwrap();
+        events[0]
+            .send_blocking(SftpEvent::Progress(
+                TransferProgress::new(TransferPhase::Completed).with_details(details),
+            ))
+            .unwrap();
+        events[0].send_blocking(SftpEvent::Idle).unwrap();
+    };
+    start(cx, "a.txt");
+    wait_for_head_status(cx, handle, "正在扫描").await;
+    assert_eq!(
+        indicators(cx),
+        (Some("正在传输".into()), Some("正在传输".into()))
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.click("cancel-transfer", cx);
+    });
+    wait_for_head_status(cx, handle, "已停止").await;
+    assert_eq!(
+        indicators(cx),
+        (Some("已停止".into()), Some("已停止".into()))
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.click("resume-transfer", cx);
+    });
+    wait_for_head_status(cx, handle, "0%").await;
+    assert_eq!(
+        indicators(cx),
+        (Some("正在传输".into()), Some("正在传输".into()))
+    );
+    finish(false);
+    wait_for_entry_status(cx, handle, 1, "已完成").await;
+    assert_eq!(indicators(cx), (None, Some("传输完成".into())));
+    start(cx, "b.txt");
+    wait_for_head_status(cx, handle, "正在扫描").await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-search", cx);
+    });
+    finish(true);
+    wait_for_entry_status(cx, handle, 2, "部分失败（1 项）").await;
+    assert_eq!(
+        indicators(cx),
+        (Some("部分失败".into()), Some("部分失败".into()))
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.click("remote-path", cx);
+    });
+    assert_eq!(indicators(cx), (None, Some("部分失败".into())));
+    start(cx, "c.txt");
+    wait_for_head_status(cx, handle, "正在扫描").await;
+    finish(false);
+    wait_for_entry_status(cx, handle, 3, "已完成").await;
+    assert_eq!(indicators(cx), (None, Some("传输完成".into())));
+    in_frame(cx, handle, |window, cx| {
+        window.click("clear-finished-transfers", cx);
+    });
+    assert_eq!(indicators(cx), (None, None));
+}
+
+#[gpui_kit::test]
+async fn the_queue_scrolls_to_a_batch_as_it_is_added(cx: &mut TestAppContext) {
+    use shellrs::app::{ExplorerAction, ExplorerCommand};
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, _) = open_workspace_with_sftp(cx, provider);
+    open_test_explorer(cx, handle).await;
+    const BATCHES: u64 = 12;
+    for batch in 1..=BATCHES {
+        let paths = vec![std::path::PathBuf::from(format!(
+            "/local/tester/{batch}.txt"
+        ))];
+        in_frame(cx, handle, |window, cx| {
+            window.dispatch_action(
+                Box::new(ExplorerAction::new(
+                    ExplorerId(SFTP_TAB),
+                    ExplorerCommand::UploadPaths {
+                        paths,
+                        target: "/home/tester".into(),
+                    },
+                )),
+                cx,
+            );
+        });
+        in_frame(cx, handle, |window, cx| {
+            window.click("upload-confirm", cx);
+        });
+    }
+    in_frame(cx, handle, |window, _| {
+        let rows = window.find("transfer-queue-rows").bounds();
+        let first = window.find(("queue-entry", 1u64)).bounds();
+        let last = window.find(("queue-entry", BATCHES)).bounds();
+        assert!(first.top() < rows.top(), "{first:?} in {rows:?}");
+        assert!(
+            last.top() >= rows.top() && last.bottom() <= rows.bottom() + px(0.5),
+            "{last:?} in {rows:?}"
+        );
+    });
+}
+
 /// Wait until the batch at the head of the transfer queue reads `status`.
 async fn wait_for_head_status(
     cx: &mut TestAppContext,

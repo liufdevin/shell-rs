@@ -1,10 +1,11 @@
 use super::{
     ExplorerId, FileLocation, FilePane, FilePaneEvent, LoadIntent, PaneSide, QueueId, QueueState,
-    Removal, TransferJob, TransferQueue,
+    Removal, SftpPaneLayout, TransferIndicator, TransferJob, TransferQueue,
     file_edit::{Opening, PendingFile},
     find_window::{FIND_REQUESTS, FindWindow},
     pane_operations::PendingOperation,
     preview::PreviewKind,
+    sync_browsing::Mirroring,
 };
 use crate::app::ExplorerDispatch as _;
 use crate::{
@@ -23,13 +24,15 @@ use crate::{
     shared::{ClosableTabTitle, HostMark, LatencyLabel, RenamableTab, close_tab_items},
 };
 use gpui_kit::component::{
-    Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, WindowExt as _,
     button::Button,
     dialog::DialogButtonProps,
     dock::{BasePanel, Panel, PanelEvent, TabGroup},
     menu::PopupMenu,
     notification::Notification,
     resizable::{ResizableState, h_resizable, resizable_panel, v_resizable},
+    spinner::Spinner,
+    tooltip::Tooltip,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
@@ -117,6 +120,12 @@ pub struct ExplorerPanel {
     /// frame another tab is shown instead: coming back would reset them.
     panes_split: Entity<ResizableState>,
     queue_split: Entity<ResizableState>,
+    pane_layout: SftpPaneLayout,
+    local_share: f32,
+    pub(super) queue_scroll: ScrollHandle,
+    pub(super) sync_browsing: bool,
+    pub(super) leading: [bool; 2],
+    pub(super) mirroring: Option<Mirroring>,
     _subscriptions: Vec<Subscription>,
     _events: Task<()>,
 }
@@ -177,6 +186,12 @@ impl ExplorerPanel {
         });
         // Listing a folder such as Downloads makes macOS ask for access,
         // which a pane nobody sees has no business doing.
+        let sync_browsing = !sidebar && host.sync_browsing;
+        if !sidebar {
+            for pane in [&local, &remote] {
+                pane.update(cx, |pane, cx| pane.set_sync_browsing(sync_browsing, cx));
+            }
+        }
         if sidebar {
             remote.update(cx, |pane, cx| pane.set_compact(cx));
         } else {
@@ -225,15 +240,30 @@ impl ExplorerPanel {
                 }
             }
         });
+        let focus_handle = cx.focus_handle();
         let local_focus = local.read(cx).focus_handle(cx);
         let remote_focus = remote.read(cx).focus_handle(cx);
-        let problem_changed = |this: &mut Self, _, _: &FilePaneEvent, cx: &mut Context<Self>| {
-            cx.emit(ExplorerPanelEvent::StatusChanged(this.id))
+        let pane_event = |remote: bool| {
+            move |this: &mut Self,
+                  _: &Entity<FilePane>,
+                  event: &FilePaneEvent,
+                  window: &mut Window,
+                  cx: &mut Context<Self>| match event {
+                FilePaneEvent::ProblemChanged => {
+                    cx.emit(ExplorerPanelEvent::StatusChanged(this.id))
+                }
+                FilePaneEvent::Loaded {
+                    request_id,
+                    intent,
+                    from,
+                    path,
+                } => this.pane_loaded(remote, *request_id, *intent, from, path, window, cx),
+            }
         };
         let subscriptions = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
-            cx.subscribe(&local, problem_changed),
-            cx.subscribe(&remote, problem_changed),
+            cx.subscribe_in(&local, window, pane_event(false)),
+            cx.subscribe_in(&remote, window, pane_event(true)),
             // Focus listeners run inside a draw, where a view's `notify` is
             // dropped without asking for another frame: a click on empty list
             // space would switch panes unseen. Deferring runs it after the draw.
@@ -243,12 +273,19 @@ impl ExplorerPanel {
             cx.on_focus_in(&remote_focus, window, |_, window, cx| {
                 cx.defer_in(window, |this, _, cx| this.set_current_pane(true, cx))
             }),
+            cx.on_focus_in(&focus_handle, window, |_, window, cx| {
+                cx.defer_in(window, |this, _, cx| {
+                    this.queue.mark_seen();
+                    cx.notify();
+                })
+            }),
             cx.on_app_quit(|this, _| {
                 this.send(SftpCommand::Shutdown);
                 async {}
             }),
             // The main window closed, and the workspace with it.
             cx.on_release(|this, cx| this.close_find(cx)),
+            cx.observe_global::<SftpPaneLayout>(Self::follow_pane_layout),
         ];
         Self {
             id,
@@ -276,7 +313,7 @@ impl ExplorerPanel {
             question_shown: false,
             dialog_open: false,
             dispatch,
-            focus_handle: cx.focus_handle(),
+            focus_handle,
             tab_group: None,
             custom_title: None,
             last_remote: true,
@@ -286,6 +323,12 @@ impl ExplorerPanel {
             follow_target: None,
             panes_split: cx.new(|_| ResizableState::default()),
             queue_split: cx.new(|_| ResizableState::default()),
+            pane_layout: SftpPaneLayout::current(cx),
+            local_share: 0.5,
+            queue_scroll: ScrollHandle::new(),
+            sync_browsing,
+            leading: [false; 2],
+            mirroring: None,
             _subscriptions: subscriptions,
             _events: events_task,
         }
@@ -450,6 +493,32 @@ impl ExplorerPanel {
     pub fn is_transferring(&self) -> bool {
         self.queue.unfinished_count() > 0
     }
+    fn follow_pane_layout(&mut self, cx: &mut Context<Self>) {
+        let layout = SftpPaneLayout::current(cx);
+        if layout == self.pane_layout {
+            return;
+        }
+        if let [left, right] = self.panes_split.read(cx).sizes()[..] {
+            let local = match self.pane_layout {
+                SftpPaneLayout::LocalLeft => left,
+                SftpPaneLayout::RemoteLeft => right,
+            };
+            let total = left + right;
+            if total > px(0.) {
+                self.local_share = local / total;
+            }
+        }
+        self.pane_layout = layout;
+        self.panes_split = cx.new(|_| ResizableState::default());
+        cx.notify();
+    }
+
+    fn note_queue_seen(&mut self, window: &Window, cx: &App) {
+        if self.contains_focus(window, cx) {
+            self.queue.mark_seen();
+        }
+    }
+
     /// A stopped batch holds the head, waiting for 继续.
     fn head_stopped(&self) -> bool {
         self.queue
@@ -488,6 +557,7 @@ impl ExplorerPanel {
             return;
         }
         self.queue.push(job);
+        self.queue_scroll.scroll_to_bottom();
         self.start_next_if_idle(window, cx);
     }
     pub fn send(&self, command: SftpCommand) {
@@ -657,6 +727,7 @@ impl ExplorerPanel {
             }
             SftpEvent::Latency(latency) => self.latency = Some(latency),
         }
+        self.note_queue_seen(window, cx);
         self.sync_available(cx);
         cx.notify();
     }
@@ -667,18 +738,26 @@ impl ExplorerPanel {
         intent: LoadIntent,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Option<u64> {
         // Nothing would answer; the pane would wait forever.
         if remote && self.state != ConnectionState::Connected {
-            return;
+            return None;
         }
         // The sidebar's local pane is only a download target.
         if !remote && self.sidebar {
-            return;
+            return None;
+        }
+        self.leading[usize::from(remote)] = false;
+        if self
+            .mirroring
+            .as_ref()
+            .is_some_and(|pending| pending.remote == remote)
+        {
+            self.mirroring = None;
         }
         let pane = self.pane(remote).clone();
         let path = pane.read(cx).expanded_path(&path);
-        if remote {
+        let id = if remote {
             let id = pane.update(cx, |pane, cx| pane.begin_load(intent, cx));
             match RemotePath::new(path) {
                 Ok(path) => self.send(SftpCommand::List {
@@ -689,11 +768,13 @@ impl ExplorerPanel {
                     pane.apply_listing(id, Err(describe_sftp_error(&e)), window, cx)
                 }),
             }
+            id
         } else {
             pane.update(cx, |pane, cx| {
                 pane.load_local(path, intent, self.local_provider.clone(), window, cx)
-            });
-        }
+            })
+        };
+        Some(id)
     }
     /// Re-read a pane's current directory, keeping its history.
     pub fn reload(&mut self, remote: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -714,31 +795,34 @@ impl ExplorerPanel {
         }
         match command {
             ExplorerCommand::Navigate { remote, path } => {
-                self.navigate(*remote, path.clone(), LoadIntent::Visit, window, cx)
+                if self.is_above(*remote, path, cx) {
+                    self.browse(*remote, path.clone(), LoadIntent::Visit, window, cx);
+                } else {
+                    self.navigate(*remote, path.clone(), LoadIntent::Visit, window, cx);
+                }
             }
             ExplorerCommand::Up { remote } => {
                 let path = self.pane(*remote).read(cx).parent_path();
-                self.navigate(*remote, path, LoadIntent::Visit, window, cx);
+                self.browse(*remote, path, LoadIntent::Visit, window, cx);
             }
             ExplorerCommand::Root { remote } => {
                 let path = self.pane(*remote).read(cx).root_path();
-                self.navigate(*remote, path, LoadIntent::Visit, window, cx);
+                self.browse(*remote, path, LoadIntent::Visit, window, cx);
             }
-            ExplorerCommand::Home { remote } => {
-                let path = self.pane(*remote).read(cx).home();
-                if !path.is_empty() {
-                    self.navigate(*remote, path, LoadIntent::Visit, window, cx);
-                }
-            }
+            ExplorerCommand::Home { remote } => self.go_home(*remote, window, cx),
             ExplorerCommand::Back { remote } => {
                 if let Some(path) = self.pane(*remote).read(cx).back_target() {
-                    self.navigate(*remote, path, LoadIntent::Back, window, cx);
+                    self.browse(*remote, path, LoadIntent::Back, window, cx);
                 }
             }
             ExplorerCommand::Forward { remote } => {
                 if let Some(path) = self.pane(*remote).read(cx).forward_target() {
-                    self.navigate(*remote, path, LoadIntent::Forward, window, cx);
+                    self.browse(*remote, path, LoadIntent::Forward, window, cx);
                 }
+            }
+            ExplorerCommand::SyncBrowsing { on } => self.set_sync_browsing(*on, cx),
+            ExplorerCommand::CreateSyncFolder { remote, path } => {
+                self.create_sync_folder(*remote, path.clone(), window, cx)
             }
             ExplorerCommand::Refresh { remote } => self.reload(*remote, window, cx),
             ExplorerCommand::AddBookmark { remote, path } => {
@@ -770,7 +854,11 @@ impl ExplorerPanel {
                     } else {
                         pane.read(cx).open_path_of(&entry)
                     };
-                    self.navigate(*remote, path, LoadIntent::Visit, window, cx);
+                    if entry.target_path.is_some() {
+                        self.navigate(*remote, path, LoadIntent::Visit, window, cx);
+                    } else {
+                        self.browse(*remote, path, LoadIntent::Visit, window, cx);
+                    }
                 } else {
                     // A picture is previewed; any other file (an SVG too,
                     // being text) opens in the editor, through the workspace,
@@ -995,6 +1083,7 @@ impl ExplorerPanel {
             ExplorerCommand::ClearFinishedTransfers => self.queue.clear_finished(),
             ExplorerCommand::CloseConfirmed => {}
         }
+        self.note_queue_seen(window, cx);
         self.sync_available(cx);
         cx.notify();
     }
@@ -1068,8 +1157,13 @@ impl Panel for ExplorerPanel {
         let mark = HostMark::new(("explorer-tab-os", id.0), name, address, os)
             .connection_state(state)
             .small();
+        let transfer = self
+            .queue
+            .tab_indicator(state == ConnectionState::Connected)
+            .map(|indicator| transfer_tab_indicator(id, indicator, cx));
         ClosableTabTitle::new(("explorer-tab", id.0), mark, self.tab_title(cx))
             .connection_state(state)
+            .when_some(transfer, |title, transfer| title.trailing(transfer))
             .closable(("close-explorer", id.0), Box::new(CloseExplorer(id)))
             .context_menu(move |popup, _, cx| menu.build(popup, cx))
     }
@@ -1161,7 +1255,8 @@ fn needs_connection(command: &ExplorerCommand) -> bool {
         | C::Rename { remote }
         | C::New { remote, .. }
         | C::Properties { remote }
-        | C::Operate { remote, .. } => *remote,
+        | C::Operate { remote, .. }
+        | C::CreateSyncFolder { remote, .. } => *remote,
         C::FindFiles
         | C::Reveal { .. }
         | C::DeletePaths { .. }
@@ -1232,6 +1327,7 @@ struct TabMenu {
     /// A saved host, in the host list to show it in; a temporary one is not.
     saved: bool,
     can_reconnect: bool,
+    sync_browsing: bool,
     group: Option<WeakEntity<TabGroup>>,
     panel: EntityId,
 }
@@ -1245,6 +1341,7 @@ impl ExplorerPanel {
             host_exists: !self.external && self.store.read(cx).host(self.host_id).is_some(),
             saved: !self.external && self.store.read(cx).saved_host(self.host_id).is_some(),
             can_reconnect: self.can_reconnect(),
+            sync_browsing: self.sync_browsing,
             group: self.tab_group.clone(),
             panel: cx.entity_id(),
         }
@@ -1292,6 +1389,16 @@ impl TabMenu {
                 !self.can_reconnect,
             )
             .separator();
+        let menu = menu.menu_with_check(
+            t!("explorer.sync_browsing.name"),
+            self.sync_browsing,
+            Box::new(ExplorerAction::new(
+                id,
+                ExplorerCommand::SyncBrowsing {
+                    on: !self.sync_browsing,
+                },
+            )),
+        );
         close_tab_items(
             menu,
             CenterTab::Explorer(id),
@@ -1307,22 +1414,22 @@ impl Render for ExplorerPanel {
         let panes = if self.sidebar {
             self.remote.clone().into_any_element()
         } else {
+            let local = resizable_panel()
+                .flex_basis(relative(self.local_share))
+                .size_range(px(320.)..Pixels::MAX)
+                .child(self.local.clone());
+            let remote = resizable_panel()
+                .flex_basis(relative(1. - self.local_share))
+                .size_range(px(280.)..Pixels::MAX)
+                .child(self.remote.clone());
+            let (left, right) = match self.pane_layout {
+                SftpPaneLayout::LocalLeft => (local, remote),
+                SftpPaneLayout::RemoteLeft => (remote, local),
+            };
             h_resizable(("explorer-panes", sid.0))
                 .with_state(&self.panes_split)
-                .child(
-                    // Half and half when the tab opens; the state then keeps
-                    // where the user puts the divider.
-                    resizable_panel()
-                        .flex_basis(relative(0.5))
-                        .size_range(px(320.)..Pixels::MAX)
-                        .child(self.local.clone()),
-                )
-                .child(
-                    resizable_panel()
-                        .flex_basis(relative(0.5))
-                        .size_range(px(280.)..Pixels::MAX)
-                        .child(self.remote.clone()),
-                )
+                .child(left)
+                .child(right)
                 .into_any_element()
         };
         // The queue always has its place, shown only with something in it,
@@ -1348,6 +1455,63 @@ impl Render for ExplorerPanel {
                 ),
             )
     }
+}
+
+pub(super) fn transfer_indicator_icon(
+    indicator: TransferIndicator,
+    cx: &App,
+) -> (AnyElement, Hsla) {
+    let theme = cx.theme();
+    match indicator {
+        TransferIndicator::Transferring => (
+            Spinner::new()
+                .icon(Icon::new(CatalogIcon::LoaderCircle))
+                .ease(linear)
+                .xsmall()
+                .color(theme.info)
+                .into_any_element(),
+            theme.info,
+        ),
+        TransferIndicator::Completed => (
+            Icon::new(IconName::CircleCheck)
+                .xsmall()
+                .text_color(theme.success)
+                .into_any_element(),
+            theme.success,
+        ),
+        TransferIndicator::PartlyFailed => (
+            Icon::new(CatalogIcon::CircleAlert)
+                .xsmall()
+                .text_color(theme.warning)
+                .into_any_element(),
+            theme.warning,
+        ),
+        TransferIndicator::Stopped => (
+            Icon::new(CatalogIcon::CircleMinus)
+                .xsmall()
+                .text_color(theme.muted_foreground)
+                .into_any_element(),
+            theme.muted_foreground,
+        ),
+    }
+}
+
+fn transfer_tab_indicator(
+    id: ExplorerId,
+    indicator: TransferIndicator,
+    cx: &App,
+) -> impl IntoElement {
+    let (icon, _) = transfer_indicator_icon(indicator, cx);
+    let label = indicator.label();
+    div()
+        .id(("explorer-tab-transfer", id.0))
+        .test_support()
+        .aria_label(label.clone())
+        .tooltip(move |window, cx| Tooltip::new(label.clone()).build(window, cx))
+        .flex()
+        .items_center()
+        .flex_none()
+        .child(icon)
 }
 
 /// The engine's command for a queued batch; fails for paths it cannot take.

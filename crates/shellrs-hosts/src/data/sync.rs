@@ -1142,6 +1142,7 @@ impl HostData {
                     Some(old) => {
                         fresh.os = old.os;
                         fresh.sidebar_tool = old.sidebar_tool.take();
+                        fresh.sync_browsing = old.sync_browsing;
                         fresh.log_enabled = old.log_enabled;
                         fresh.monitor = old.monitor.clone();
                         fresh.device_logs = old.device_logs.clone();
@@ -1760,6 +1761,34 @@ mod tests {
         };
         let keys = create_vault(&store, "correct horse", fast, &mut FixedEnv::new(0, 7)).unwrap();
         (store, keys)
+    }
+
+    #[test]
+    fn sync_browsing_stays_local_and_survives_a_synced_host_edit() {
+        let (vault, keys) = vault();
+        let mut first = Device::new('a');
+        let mut second = Device::new('b');
+        let saved = first.store.insert(HostDraft::new(
+            "web",
+            "10.0.0.1",
+            22,
+            "root",
+            AuthKind::Password,
+            None,
+        ));
+        first.store.set_host_sync_browsing(saved, true);
+        first.sync(&vault, &keys);
+        second.sync(&vault, &keys);
+        let other = second.store.hosts()[0].clone();
+        assert!(!other.sync_browsing);
+        let mut edited = other.draft();
+        edited.name = "renamed".into();
+        second.store.update(other.id, edited);
+        second.sync(&vault, &keys);
+        first.sync(&vault, &keys);
+        let saved = first.store.host(saved).unwrap();
+        assert_eq!(saved.name.as_ref(), "renamed");
+        assert!(saved.sync_browsing);
     }
 
     /// A device's worth of everything that syncs, and a serial host that

@@ -938,6 +938,16 @@ fn sftp_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
             .title(t!("settings.sftp.file_list"))
             .items([
                 SettingItem::new(
+                    t!("settings.sftp.pane_layout"),
+                    choice_field(
+                        &panel.store,
+                        |settings| settings.sftp_pane_layout,
+                        |settings, layout| settings.sftp_pane_layout = layout,
+                    ),
+                )
+                .description(t!("settings.sftp.pane_layout_description"))
+                .keywords(keywords(t!("settings.sftp.pane_layout_keywords"))),
+                SettingItem::new(
                     t!("settings.sftp.icon_style"),
                     choice_field(
                         &panel.store,

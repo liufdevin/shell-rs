@@ -191,6 +191,7 @@ pub enum Change {
     Recent,
     HostOs,
     SidebarTool,
+    SyncBrowsing,
     TimestampPreference,
     SerialAssistant,
     NewSnippet,
@@ -976,6 +977,7 @@ impl HostData {
         // The form owns none of these, so rebuilding from the draft must not
         // drop them.
         let (os, sidebar_tool) = (host.os, host.sidebar_tool.clone());
+        let sync_browsing = host.sync_browsing;
         let sort_order = host.sort_order;
         let old_group = host.group;
         let public_id = host.public_id.clone();
@@ -984,6 +986,7 @@ impl HostData {
         host.public_id = public_id;
         host.os = os;
         host.sidebar_tool = sidebar_tool;
+        host.sync_browsing = sync_browsing;
         host.sort_order = if host.group == old_group {
             sort_order
         } else {
@@ -1069,6 +1072,7 @@ impl HostData {
         // Same host, so the copy already knows what it will find there,
         // and opens the sidebar as the original does.
         let (os, sidebar_tool) = (self.hosts[ix].os, self.hosts[ix].sidebar_tool.clone());
+        let sync_browsing = self.hosts[ix].sync_browsing;
         let copy_id = HostId(self.next_host_id);
         self.next_host_id += 1;
         let mut copy = Host::new(copy_id, draft);
@@ -1076,6 +1080,7 @@ impl HostData {
         copy.public_id = self.unused_public_id();
         copy.os = os;
         copy.sidebar_tool = sidebar_tool;
+        copy.sync_browsing = sync_browsing;
         copy.sort_order = self.hosts[ix].sort_order + 1;
         copy.edited_ms = edited_after(0);
         for host in &mut self.hosts {
@@ -1978,6 +1983,27 @@ impl HostData {
         true
     }
 
+    pub fn set_host_sync_browsing(&mut self, id: HostId, on: bool) {
+        if !self.set_host_sync_browsing_unnotified(id, on) {
+            return;
+        }
+        if !self.is_temporary(id) {
+            self.persist(Change::SyncBrowsing, |db| db.set_host_sync_browsing(id, on));
+        }
+        self.changed();
+    }
+
+    pub fn set_host_sync_browsing_unnotified(&mut self, id: HostId, on: bool) -> bool {
+        let Some(host) = self.host_mut(id) else {
+            return false;
+        };
+        if host.sync_browsing == on {
+            return false;
+        }
+        host.sync_browsing = on;
+        true
+    }
+
     /// Remember the right sidebar's tool (its key) for the host's
     /// terminals, `None` for hidden. Only a saved host keeps it for the next
     /// launch.
@@ -2444,6 +2470,29 @@ fn normalized(credentials: &[Credential], mut draft: HostDraft) -> HostDraft {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sync_browsing_survives_edits_copies_and_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shellrs.db");
+        let mut store = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        let saved = store.insert(draft("web", None));
+        let temporary = store.insert_temporary(draft("quick", None), None);
+        store.set_host_sync_browsing(saved, true);
+        store.set_host_sync_browsing(temporary, true);
+        assert!(store.host(temporary).unwrap().sync_browsing);
+        assert!(!store.set_host_sync_browsing_unnotified(saved, true));
+        assert!(!store.set_host_sync_browsing_unnotified(HostId(99), true));
+        store.update(saved, draft("renamed", None));
+        assert!(store.host(saved).unwrap().sync_browsing);
+        let copied = store.duplicate_unnotified(saved, "copy".into()).unwrap();
+        assert!(store.host(copied).unwrap().sync_browsing);
+        let reopened = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        assert!(reopened.host(saved).unwrap().sync_browsing);
+        assert!(reopened.host(temporary).is_none());
+        store.set_host_sync_browsing(saved, false);
+        let reopened = HostData::load(HostDatabase::open(&path).unwrap()).unwrap();
+        assert!(!reopened.host(saved).unwrap().sync_browsing);
+    }
     use super::super::{ForwardEndpoint, ForwardKind, LoginMethod, ProxyKind, ProxySettings};
     use super::*;
 
