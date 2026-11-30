@@ -34,6 +34,8 @@ impl PathSnapshot {
         self.connection.server == connection.server
             && self.connection.network == connection.network
             && self.connection.virtual_ip == connection.virtual_ip
+            && self.connection.mode == connection.mode
+            && self.connection.rpc_port == connection.rpc_port
             && self.connection.devices.len() == connection.devices.len()
             && self.connection.devices.iter().all(|old| {
                 connection
@@ -134,6 +136,14 @@ mod tests {
             },
             Connected {
                 network: "other".into(),
+                ..connection.clone()
+            },
+            Connected {
+                mode: crate::remote::NetworkMode::PortForward,
+                ..connection.clone()
+            },
+            Connected {
+                rpc_port: 15890,
                 ..connection.clone()
             },
             Connected {

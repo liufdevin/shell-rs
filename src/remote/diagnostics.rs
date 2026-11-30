@@ -151,6 +151,9 @@ pub struct DiagnosticReport {
     pub network: String,
     pub virtual_ip: Ipv4Addr,
     pub checked_at: u64,
+    pub mode: super::NetworkMode,
+    pub rpc_port: u16,
+    forwarded_ports: Vec<(String, Ipv4Addr, Option<u16>)>,
     pub local: LocalDiagnostic,
     pub devices: Vec<DeviceDiagnostic>,
 }
@@ -166,13 +169,37 @@ impl DiagnosticReport {
             network: connection.network.clone(),
             virtual_ip: connection.virtual_ip,
             checked_at: now(),
+            mode: connection.mode,
+            rpc_port: connection.rpc_port,
+            forwarded_ports: connection
+                .devices
+                .iter()
+                .map(|target| {
+                    (
+                        target.device_id.clone(),
+                        target.virtual_ip,
+                        target.local_port,
+                    )
+                })
+                .collect(),
             local,
             devices,
         }
     }
 
     pub fn is_current(&self, connection: &Connected) -> bool {
-        self.server == connection.server
+        self.mode == connection.mode
+            && self.rpc_port == connection.rpc_port
+            && (self.mode != super::NetworkMode::PortForward
+                || (self.forwarded_ports.len() == connection.devices.len()
+                    && self.forwarded_ports.iter().all(|(id, ip, port)| {
+                        connection.devices.iter().any(|target| {
+                            target.device_id == *id
+                                && target.virtual_ip == *ip
+                                && target.local_port == *port
+                        })
+                    })))
+            && self.server == connection.server
             && self.network == connection.network
             && self.virtual_ip == connection.virtual_ip
     }
@@ -491,6 +518,12 @@ pub(super) fn query_paths(
     connection: &Connected,
     directory: &std::path::Path,
 ) -> anyhow::Result<super::PathSnapshot> {
+    if connection.mode == super::NetworkMode::PortForward {
+        let (routes, peers) = super::native::query_paths(connection.rpc_port)?;
+        let routes: Vec<serde_json::Value> = serde_json::from_value(routes)?;
+        let peers: Vec<serde_json::Value> = serde_json::from_value(peers)?;
+        return Ok(super::PathSnapshot::from_core(connection, &routes, &peers));
+    }
     let raw = read_report(directory, connection.virtual_ip, &[], true)?;
     anyhow::ensure!(
         raw.local.adapter_ready && raw.local.core_running && raw.local.rpc_ready,
@@ -575,4 +608,221 @@ pub(super) fn check(
         "network_stopped" | "backend_hash_mismatch" | "missing_backend" => error,
         _ => anyhow::anyhow!("diagnostic_failed"),
     })
+}
+
+/// Checks forwarded SSH endpoints. Accepting a loopback socket alone is not
+/// evidence that the remote SSH server can be reached.
+pub(super) fn probe_port_forward(
+    connection: &Connected,
+    selected: &[String],
+) -> anyhow::Result<DiagnosticReport> {
+    anyhow::ensure!(
+        connection.mode == super::NetworkMode::PortForward,
+        "diagnostic_failed"
+    );
+    let targets: Vec<_> = connection
+        .devices
+        .iter()
+        .filter(|target| selected.is_empty() || selected.contains(&target.device_id))
+        .collect();
+    anyhow::ensure!(targets.len() <= 100, "diagnostic_too_many");
+    anyhow::ensure!(
+        selected
+            .iter()
+            .all(|id| targets.iter().any(|target| target.device_id == *id)),
+        "device_unavailable"
+    );
+    let paths = query_paths(connection, std::path::Path::new(""));
+    let local = LocalDiagnostic {
+        adapter_ready: false,
+        core_running: paths.is_ok(),
+        rpc_ready: paths.is_ok(),
+    };
+    let mut devices = Vec::new();
+    for batch in targets.chunks(16) {
+        let results = std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .copied()
+                .map(|target| {
+                    let path = paths
+                        .as_ref()
+                        .ok()
+                        .and_then(|paths| {
+                            paths.route(&target.device_id, target.virtual_ip).cloned()
+                        })
+                        .unwrap_or_default();
+                    scope.spawn(move || DeviceDiagnostic {
+                        device_id: target.device_id.clone(),
+                        virtual_ip: target.virtual_ip,
+                        tcp22: target.local_port.map(probe_ssh_banner).unwrap_or_default(),
+                        icmp: Measurement::default(),
+                        path,
+                        state: DeviceState::Current,
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("diagnostic_failed"))
+                })
+                .collect::<anyhow::Result<Vec<_>>>()
+        })?;
+        devices.extend(results);
+    }
+    Ok(DiagnosticReport::new(connection, local, devices))
+}
+
+fn probe_ssh_banner(port: u16) -> Measurement {
+    use std::{
+        io::Read,
+        net::{SocketAddr, TcpStream},
+        time::{Duration, Instant},
+    };
+    let started = Instant::now();
+    let timeout = Duration::from_secs(3);
+    let result = (|| -> std::io::Result<bool> {
+        let mut stream =
+            TcpStream::connect_timeout(&SocketAddr::from(([127, 0, 0, 1], port)), timeout)?;
+        let mut bytes = Vec::new();
+        while bytes.len() < 8192 {
+            let remaining = timeout
+                .checked_sub(started.elapsed())
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+            stream.set_read_timeout(Some(remaining))?;
+            let mut buffer = [0; 256];
+            let count = stream.read(&mut buffer)?;
+            if count == 0 {
+                return Ok(false);
+            }
+            bytes.extend_from_slice(&buffer[..count]);
+            for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+                if (line.starts_with(b"SSH-2.0-") || line.starts_with(b"SSH-1.99-"))
+                    && line.ends_with(b"\r\n")
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    })();
+    match result {
+        Ok(true) => Measurement {
+            status: ProbeStatus::Open,
+            latency_ms: Some(started.elapsed().as_secs_f64() * 1000.),
+        },
+        Ok(false) => Measurement {
+            status: ProbeStatus::Error,
+            latency_ms: None,
+        },
+        Err(error) => Measurement {
+            status: match error.kind() {
+                std::io::ErrorKind::ConnectionRefused => ProbeStatus::Refused,
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    ProbeStatus::Timeout
+                }
+                _ => ProbeStatus::Error,
+            },
+            latency_ms: None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod forwarded_ssh_tests {
+    use super::{ProbeStatus, probe_ssh_banner};
+    use std::{io::Write, net::TcpListener};
+
+    #[test]
+    fn forwarded_reports_expire_when_runtime_or_local_mapping_changes() {
+        use super::{Connected, DiagnosticReport, LocalDiagnostic};
+        use crate::remote::{NetworkMode, Target};
+        let mut target = Target::new(
+            "board".into(),
+            "Board".into(),
+            "10.215.0.11".parse().unwrap(),
+        );
+        target.local_port = Some(41001);
+        let mut connection = Connected::new(
+            "server".into(),
+            "network".into(),
+            "Network".into(),
+            "10.215.0.2".parse().unwrap(),
+            vec![target],
+        );
+        connection.mode = NetworkMode::PortForward;
+        let report = DiagnosticReport::new(&connection, LocalDiagnostic::default(), vec![]);
+        assert!(report.is_current(&connection));
+        connection.devices[0].local_port = Some(41002);
+        assert!(!report.is_current(&connection));
+        connection.devices[0].local_port = Some(41001);
+        connection.rpc_port += 1;
+        assert!(!report.is_current(&connection));
+        connection.rpc_port -= 1;
+        connection.mode = NetworkMode::Tun;
+        assert!(!report.is_current(&connection));
+    }
+
+    #[test]
+    fn invalid_selections_are_rejected_before_querying_the_runtime() {
+        use crate::remote::{Connected, NetworkMode, Target};
+        let mut connection = Connected::new(
+            "server".into(),
+            "network".into(),
+            "Network".into(),
+            "10.215.0.2".parse().unwrap(),
+            vec![],
+        );
+        connection.mode = NetworkMode::PortForward;
+        assert_eq!(
+            super::probe_port_forward(&connection, &["missing".into()])
+                .unwrap_err()
+                .to_string(),
+            "device_unavailable"
+        );
+        connection.devices = (0..101)
+            .map(|ix| {
+                Target::new(
+                    ix.to_string(),
+                    ix.to_string(),
+                    "10.215.0.11".parse().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            super::probe_port_forward(&connection, &[])
+                .unwrap_err()
+                .to_string(),
+            "diagnostic_too_many"
+        );
+    }
+
+    #[test]
+    fn accepted_local_socket_does_not_prove_remote_ssh_reachability() {
+        for (payload, expected) in [
+            (b"SSH-2.0-OpenSSH_9.0\r\n".as_slice(), ProbeStatus::Open),
+            (b"HTTP/1.1 200 OK\r\n".as_slice(), ProbeStatus::Error),
+            (b"".as_slice(), ProbeStatus::Error),
+            (b"SSH-2.0-incomplete".as_slice(), ProbeStatus::Error),
+            (b"SSH-2.0-incomplete\r".as_slice(), ProbeStatus::Error),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let sender = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.write_all(payload).unwrap();
+            });
+            let result = probe_ssh_banner(port);
+            sender.join().unwrap();
+            assert_eq!(result.status, expected);
+            assert_eq!(result.latency_ms.is_some(), expected == ProbeStatus::Open);
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        assert_eq!(probe_ssh_banner(port).status, ProbeStatus::Refused);
+    }
 }

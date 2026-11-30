@@ -212,6 +212,7 @@ pub struct Catalog {
     pub networks: Vec<Network>,
 }
 
+#[derive(Clone)]
 pub(super) struct Account {
     pub server: Server,
     token: Zeroizing<String>,
@@ -271,6 +272,15 @@ impl Account {
         path: &str,
         body: Option<serde_json::Value>,
     ) -> Result<serde_json::Value> {
+        self.request_timeout(path, body, Duration::from_secs(20))
+    }
+
+    pub fn request_timeout(
+        &self,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<serde_json::Value> {
         let url = format!("{}{path}", server_url(&self.server.url)?);
         let mut request = if body.is_some() {
             self.client.post(url)
@@ -278,6 +288,7 @@ impl Account {
             self.client.get(url)
         };
         request = request
+            .timeout(timeout)
             .header("X-Baijie-Request", "1")
             .header("X-Baijie-Client", "native");
         if !self.token.is_empty() {

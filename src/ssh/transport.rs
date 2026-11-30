@@ -734,6 +734,17 @@ mod tests {
         auth: TestAuth,
         probe_reply: fn(&str) -> Option<&'static str>,
     ) -> Option<RunningTestServer> {
+        let mut rng = russh::keys::key::safe_rng();
+        let key =
+            russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519).unwrap();
+        start_server_with_key(auth, probe_reply, key)
+    }
+
+    fn start_server_with_key(
+        auth: TestAuth,
+        probe_reply: fn(&str) -> Option<&'static str>,
+        key: russh::keys::PrivateKey,
+    ) -> Option<RunningTestServer> {
         let state = Arc::new(Mutex::new(ServerState::default()));
         let server_state = state.clone();
         let methods = auth.methods();
@@ -752,10 +763,6 @@ mod tests {
                     }
                 };
                 let port = listener.local_addr().unwrap().port();
-                let mut rng = russh::keys::key::safe_rng();
-                let key =
-                    russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519)
-                        .unwrap();
                 let config = Arc::new(server::Config {
                     methods,
                     auth_rejection_time: Duration::ZERO,
@@ -1457,21 +1464,30 @@ mod tests {
     fn leased_endpoints_are_resolved_on_every_connection_and_host_keys_are_device_scoped() {
         use crate::connection::ConnectionTester as _;
         struct Resolver {
-            port: u16,
+            port: std::sync::atomic::AtomicU16,
             calls: std::sync::atomic::AtomicUsize,
         }
         impl shellrs_ssh::EndpointResolver for Resolver {
             fn resolve(&self, _: &HostLogin) -> anyhow::Result<(String, u16)> {
                 self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Ok(("127.0.0.1".into(), self.port))
+                Ok((
+                    "127.0.0.1".into(),
+                    self.port.load(std::sync::atomic::Ordering::SeqCst),
+                ))
             }
         }
-        let server = start_server(TestAuth::Password).expect("loopback server");
+        let mut rng = russh::keys::key::safe_rng();
+        let key =
+            russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519).unwrap();
+        let server = start_server_with_key(TestAuth::Password, no_probe_reply, key.clone())
+            .expect("loopback server");
+        let moved = start_server_with_key(TestAuth::Password, no_probe_reply, key)
+            .expect("second loopback server");
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("known_hosts");
         trust_server(server.port, &path);
         let resolver = Arc::new(Resolver {
-            port: server.port,
+            port: std::sync::atomic::AtomicU16::new(server.port),
             calls: std::sync::atomic::AtomicUsize::new(0),
         });
         let tester = crate::ssh::SshConnectionTester::new(
@@ -1484,7 +1500,12 @@ mod tests {
             ("device-a", "127.0.0.3", false),
             ("device-b", "127.0.0.2", true),
         ] {
-            let login = HostLogin::manual(address, server.port, "tester", AuthKind::Password)
+            if !trust {
+                resolver
+                    .port
+                    .store(moved.port, std::sync::atomic::Ordering::SeqCst);
+            }
+            let login = HostLogin::manual(address, 22, "tester", AuthKind::Password)
                 .with_host_key_alias(alias);
             let questions = asked.clone();
             let result = tester.test(
@@ -1502,7 +1523,10 @@ mod tests {
         assert_eq!(resolver.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
         assert_eq!(asked.lock().unwrap().len(), 2);
         let saved = std::fs::read_to_string(path).unwrap();
-        assert!(saved.contains("device-a") && saved.contains("device-b"));
+        assert!(saved.lines().any(|line| line.starts_with("device-a ")));
+        assert!(saved.lines().any(|line| line.starts_with("device-b ")));
+        assert!(!saved.contains(&format!("[device-a]:{}", server.port)));
+        assert!(!saved.contains(&format!("[device-a]:{}", moved.port)));
         assert!(!saved.contains("127.0.0.2") && !saved.contains("127.0.0.3"));
     }
 

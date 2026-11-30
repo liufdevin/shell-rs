@@ -351,8 +351,8 @@ remote.progress.interface:
   zh-CN: 等待虚拟网卡就绪
   en: Waiting for the virtual adapter
 remote.progress.connected:
-  zh-CN: 虚拟网卡已就绪
-  en: Virtual adapter is ready
+  zh-CN: 网络已就绪
+  en: Network is ready
 remote.progress.renewing:
   zh-CN: 正在续租网络
   en: Renewing network lease
@@ -381,8 +381,8 @@ remote.error.acl:
   zh-CN: 设备尚未允许本机虚拟 IP，请联系管理员更新网络授权。
   en: The devices do not allow this client IP yet. Ask the administrator to update network access.
 remote.error.backend:
-  zh-CN: 网络组件缺失或校验失败，请使用完整安装包，保留 EasyTier 和 Wintun 文件。
-  en: Network components are missing or failed verification. Use the complete package with EasyTier and Wintun files.
+  zh-CN: 网络组件缺失或校验失败，请使用完整安装包。TUN 模式还需要 Wintun 文件。
+  en: Network components are missing or failed verification. Use the complete package. TUN mode also requires Wintun.
 remote.error.route:
   zh-CN: 虚拟网段与本机现有路由冲突，未连接网络。请联系管理员调整网段。
   en: The virtual subnet conflicts with an existing local route. The network was not connected. Ask the administrator to change the subnet.
@@ -476,3 +476,45 @@ remote.debug.edit_title:
 remote.debug.delete_help:
   zh-CN: 将移除此投屏设备并删除钥匙串中保存的调试密钥。
   en: This removes the saved screen device and deletes its debug key from the keychain.
+
+remote.network_mode:
+  zh-CN: 连接模式
+  en: Connection mode
+remote.mode.port_forward:
+  zh-CN: 端口转发（默认）
+  en: Port forwarding (default)
+remote.mode.tun:
+  zh-CN: TUN 虚拟网卡
+  en: TUN adapter
+remote.mode.port_forward_help:
+  zh-CN: 无需管理员权限，通过本机端口连接设备的 SSH 服务。
+  en: Connect to device SSH services through local ports without administrator access.
+remote.mode.tun_help:
+  zh-CN: 通过虚拟网卡访问设备的虚拟地址，需要管理员权限。
+  en: Access device virtual addresses through an adapter. Requires administrator access.
+remote.diagnostic.local_forward:
+  zh-CN: "端口转发 · 核心 %{core} · RPC %{rpc} · %{time} · %{count} 台设备"
+  en: "Port forwarding · Core %{core} · RPC %{rpc} · %{time} · %{count} devices"
+
+remote.diagnostic.device_forward:
+  zh-CN: "SSH 响应：%{tcp} · 检测时路径：%{path} · ICMP RTT：%{icmp} · SSH 响应：%{tcp_ms} · 路由估算：%{route_ms} · %{protocol}"
+  en: "SSH response: %{tcp} · Path when checked: %{path} · ICMP RTT: %{icmp} · SSH response: %{tcp_ms} · Route estimate: %{route_ms} · %{protocol}"
+
+remote.progress.core_wait:
+  zh-CN: 等待网络核心就绪
+  en: Waiting for the network core
+remote.progress.port_forwards:
+  zh-CN: 配置本地端口转发
+  en: Setting up local port forwards
+remote.error.core_rpc:
+  zh-CN: 无法与网络核心通信。请重新连接网络，并确认 EasyTier 组件完整。
+  en: Couldn’t communicate with the network core. Reconnect the network and check the EasyTier components.
+remote.error.private_directory:
+  zh-CN: 无法创建或保护本地网络配置目录。请检查数据目录的访问权限后重试。
+  en: Couldn’t create or secure the local network configuration directory. Check data directory permissions and try again.
+remote.error.port_forward_limit:
+  zh-CN: 可转发的设备数量已达上限。请减少设备数量，或选择 TUN 模式。
+  en: The port forwarding device limit was reached. Reduce the number of devices or choose TUN mode.
+remote.error.device_not_authorized:
+  zh-CN: 该设备未获授权，请联系管理员检查网络访问权限。
+  en: This device is not authorized. Ask the administrator to check network access permissions.

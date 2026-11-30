@@ -8,6 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkMode {
+    #[default]
+    PortForward,
+    Tun,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum NetworkStage {
@@ -19,6 +27,8 @@ pub enum NetworkStage {
     RequestingLease,
     ValidatingProfile,
     StartingCore,
+    WaitingForCore,
+    SettingUpPortForwards,
     WaitingForInterface,
     Connected,
     RenewingLease,
@@ -62,6 +72,8 @@ pub struct Target {
     pub display_name: String,
     pub virtual_ip: Ipv4Addr,
     pub port: u16,
+    #[serde(default)]
+    pub local_port: Option<u16>,
 }
 
 impl Target {
@@ -71,6 +83,7 @@ impl Target {
             display_name,
             virtual_ip,
             port: 22,
+            local_port: None,
         }
     }
 }
@@ -83,6 +96,8 @@ pub struct Connected {
     pub name: String,
     pub virtual_ip: Ipv4Addr,
     pub devices: Vec<Target>,
+    pub mode: NetworkMode,
+    pub rpc_port: u16,
 }
 
 impl Connected {
@@ -99,6 +114,8 @@ impl Connected {
             name,
             virtual_ip,
             devices,
+            mode: NetworkMode::Tun,
+            rpc_port: 15889,
         }
     }
 }
@@ -107,6 +124,7 @@ pub(super) struct Running {
     pub info: Connected,
     directory: PathBuf,
     subnet: (Ipv4Addr, u8),
+    native: Option<super::native::NativeRunning>,
 }
 
 #[derive(Debug)]
@@ -138,7 +156,7 @@ impl WorkerStatus {
     }
 }
 
-fn report_progress(progress: &Arc<Mutex<Option<NetworkProgress>>>, stage: NetworkStage) {
+pub(super) fn report_progress(progress: &Arc<Mutex<Option<NetworkProgress>>>, stage: NetworkStage) {
     let mut progress = progress.lock().unwrap();
     match progress.as_mut() {
         Some(progress) => progress.set_stage(stage),
@@ -150,6 +168,15 @@ pub(super) fn validate_grant(
     value: &serde_json::Value,
     client: &str,
     network: &str,
+) -> Result<Vec<Target>> {
+    validate_grant_mode(value, client, network, NetworkMode::Tun)
+}
+
+pub(super) fn validate_grant_mode(
+    value: &serde_json::Value,
+    client: &str,
+    network: &str,
+    mode: NetworkMode,
 ) -> Result<Vec<Target>> {
     ensure!(
         value["clientId"].as_str() == Some(client) && value["networkId"].as_str() == Some(network),
@@ -199,6 +226,32 @@ pub(super) fn validate_grant(
     );
     let profile: toml::Value =
         toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid_profile"))?;
+    ensure!(
+        profile
+            .get("no_tun")
+            .and_then(toml::Value::as_bool)
+            .unwrap_or(false)
+            == (mode == NetworkMode::PortForward)
+            && config
+                .get("no_tun")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+                == (mode == NetworkMode::PortForward),
+        "invalid_profile"
+    );
+    if mode == NetworkMode::PortForward {
+        ensure!(
+            profile
+                .get("listeners")
+                .and_then(toml::Value::as_array)
+                .is_some_and(Vec::is_empty)
+                && config
+                    .get("listeners")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(Vec::is_empty),
+            "invalid_profile"
+        );
+    }
     let profile_ip = profile
         .get("ipv4")
         .and_then(toml::Value::as_str)
@@ -273,13 +326,35 @@ pub(super) fn client_id(root: &Path) -> Result<String> {
     Ok(uuid::Uuid::parse_str(std::fs::read_to_string(path)?.trim())?.to_string())
 }
 
+pub(super) fn client_id_for_account(root: &Path, account: &Account) -> Result<String> {
+    client_id_for_server(root, &account.server)
+}
+
+fn client_id_for_server(root: &Path, server: &super::Server) -> Result<String> {
+    use sha2::{Digest as _, Sha256};
+    let identity = format!(
+        "{}\n{}",
+        super::api::server_url(&server.url)?,
+        server.username
+    );
+    let hash = Sha256::digest(identity.as_bytes());
+    let scope = hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    client_id(&root.join("accounts").join(scope))
+}
+
 impl Running {
     pub(super) fn directory(&self) -> &Path {
-        &self.directory
+        self.native
+            .as_ref()
+            .map_or(self.directory.as_path(), |native| native.directory())
     }
     #[cfg(test)]
     pub(super) fn fixture(info: Connected, directory: PathBuf) -> Self {
         Self {
+            native: None,
             subnet: (info.virtual_ip, 24),
             info,
             directory,
@@ -292,6 +367,26 @@ impl Running {
         root: &Path,
         progress: &Arc<Mutex<Option<NetworkProgress>>>,
     ) -> Result<Self> {
+        Self::start_mode(account, network, root, progress, NetworkMode::PortForward)
+    }
+
+    pub fn start_mode(
+        account: &Account,
+        network: &str,
+        root: &Path,
+        progress: &Arc<Mutex<Option<NetworkProgress>>>,
+        mode: NetworkMode,
+    ) -> Result<Self> {
+        if mode == NetworkMode::PortForward {
+            let native = super::native::NativeRunning::start(account, network, root, progress)?;
+            let info = native.snapshot();
+            return Ok(Self {
+                directory: native.directory().to_path_buf(),
+                subnet: (info.virtual_ip, 24),
+                info,
+                native: Some(native),
+            });
+        }
         ensure!(
             cfg!(all(windows, target_arch = "x86_64")),
             "unsupported_platform"
@@ -311,7 +406,7 @@ impl Running {
             .iter()
             .find(|item| item.network_id == network && item.enabled)
             .ok_or_else(|| anyhow::anyhow!("network_disabled"))?;
-        let client = client_id(root)?;
+        let client = client_id_for_account(root, account)?;
         let backend = std::env::current_exe()?
             .parent()
             .ok_or_else(|| anyhow::anyhow!("missing_backend"))?
@@ -333,6 +428,7 @@ impl Running {
             ),
             directory,
             subnet: (Ipv4Addr::UNSPECIFIED, 24),
+            native: None,
         };
         let context = serde_json::json!({
             "serverUrl": account.server.url, "token": account.token(), "clientId": client,
@@ -418,7 +514,12 @@ impl Running {
         Ok(running)
     }
 
-    pub fn refresh_devices(&mut self, devices: &[super::Device]) {
+    pub fn refresh_devices(&mut self, devices: &[super::Device]) -> Result<()> {
+        if let Some(native) = &mut self.native {
+            native.refresh_devices(devices)?;
+            self.info = native.snapshot();
+            return Ok(());
+        }
         let mask = u32::MAX << (32 - self.subnet.1);
         self.info.devices = devices
             .iter()
@@ -430,6 +531,20 @@ impl Running {
                     .then(|| Target::new(device.device_id.clone(), device.label().to_owned(), ip))
             })
             .collect();
+        Ok(())
+    }
+
+    pub(super) fn resolve(&self, device: &str) -> Result<(String, u16)> {
+        if let Some(native) = &self.native {
+            return native.resolve(device);
+        }
+        let target = self
+            .info
+            .devices
+            .iter()
+            .find(|target| target.device_id == device)
+            .ok_or_else(|| anyhow::anyhow!("device_unavailable"))?;
+        Ok((target.virtual_ip.to_string(), target.port))
     }
 
     fn worker_status(&self) -> Result<Option<WorkerStatus>> {
@@ -469,12 +584,18 @@ impl Running {
     }
 
     pub fn status(&self) -> Result<Option<(bool, String)>> {
+        if let Some(native) = &self.native {
+            return native.status();
+        }
         Ok(self
             .worker_status()?
             .map(|status| (status.is_running(), status.error)))
     }
 
     pub fn stop(&mut self) -> Result<()> {
+        if let Some(native) = &mut self.native {
+            return native.stop();
+        }
         std::fs::write(self.directory.join("stop"), b"stop")?;
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
@@ -511,11 +632,17 @@ fn tick_count() -> u32 {
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let _ = std::fs::write(self.directory.join("stop"), b"stop");
+        if self.native.is_none() {
+            let _ = std::fs::write(self.directory.join("stop"), b"stop");
+        }
     }
 }
 
 pub(super) fn verify_backend(root: &Path) -> Result<()> {
+    verify_backend_mode(root, NetworkMode::Tun)
+}
+
+pub(super) fn verify_backend_mode(root: &Path, mode: NetworkMode) -> Result<()> {
     use sha2::{Digest as _, Sha256};
     for (name, hash) in [
         (
@@ -535,6 +662,9 @@ pub(super) fn verify_backend(root: &Path) -> Result<()> {
             "e5da8447dc2c320edc0fc52fa01885c103de8c118481f683643cacc3220dafce",
         ),
     ] {
+        if mode == NetworkMode::PortForward && matches!(name, "Packet.dll" | "wintun.dll") {
+            continue;
+        }
         let bytes =
             std::fs::read(root.join(name)).map_err(|_| anyhow::anyhow!("missing_backend"))?;
         let actual = Sha256::digest(bytes)
@@ -684,6 +814,97 @@ mod tests {
             .collect::<String>();
         invalid["profileHash"] = hash.into();
         assert!(validate_grant(&invalid, "client", "network").is_err());
+    }
+
+    #[test]
+    fn port_forward_profiles_require_no_tun_and_empty_listeners_in_both_files() {
+        let mut value = grant();
+        assert!(
+            validate_grant_mode(&value, "client", "network", NetworkMode::PortForward).is_err()
+        );
+        let profile = format!(
+            "{}no_tun = true\nlisteners = []\n",
+            value["files"]["client.toml"].as_str().unwrap()
+        );
+        let hash = Sha256::digest(profile.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        value["files"]["client.toml"] = profile.into();
+        value["profileHash"] = hash.into();
+        let mut config: serde_json::Value =
+            serde_json::from_str(value["files"]["network.json"].as_str().unwrap()).unwrap();
+        config["no_tun"] = true.into();
+        config["listeners"] = serde_json::json!([]);
+        value["files"]["network.json"] = config.to_string().into();
+        assert!(validate_grant_mode(&value, "client", "network", NetworkMode::PortForward).is_ok());
+        assert!(validate_grant(&value, "client", "network").is_err());
+        let valid = value.clone();
+        config["no_tun"] = false.into();
+        value["files"]["network.json"] = config.to_string().into();
+        assert!(
+            validate_grant_mode(&value, "client", "network", NetworkMode::PortForward).is_err()
+        );
+        value = valid.clone();
+        let unsafe_profile = value["files"]["client.toml"]
+            .as_str()
+            .unwrap()
+            .replace("listeners = []", "listeners = ['tcp://0.0.0.0:11010']");
+        value["profileHash"] = Sha256::digest(unsafe_profile.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            .into();
+        value["files"]["client.toml"] = unsafe_profile.into();
+        assert!(
+            validate_grant_mode(&value, "client", "network", NetworkMode::PortForward).is_err()
+        );
+        value = valid;
+        config["no_tun"] = true.into();
+        config["listeners"] = serde_json::json!(["tcp://0.0.0.0:11010"]);
+        value["files"]["network.json"] = config.to_string().into();
+        assert!(
+            validate_grant_mode(&value, "client", "network", NetworkMode::PortForward).is_err()
+        );
+    }
+
+    #[test]
+    fn account_client_identity_is_origin_scoped_stable_and_preserves_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let server = super::super::Server::new(
+            "First".into(),
+            "https://EXAMPLE.com:443/".into(),
+            "alice".into(),
+        );
+        let id = client_id_for_server(directory.path(), &server).unwrap();
+        let mut equivalent = server.clone();
+        equivalent.id = uuid::Uuid::new_v4().to_string();
+        equivalent.name = "Renamed".into();
+        equivalent.url = "https://example.com".into();
+        assert_eq!(
+            client_id_for_server(directory.path(), &equivalent).unwrap(),
+            id
+        );
+        let mut other_account = equivalent.clone();
+        other_account.username = "bob".into();
+        assert_ne!(
+            client_id_for_server(directory.path(), &other_account).unwrap(),
+            id
+        );
+        let mut other_origin = equivalent.clone();
+        other_origin.url = "https://other.example.com".into();
+        assert_ne!(
+            client_id_for_server(directory.path(), &other_origin).unwrap(),
+            id
+        );
+        let original = std::fs::read_dir(directory.path().join("accounts"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path().join("client-id"))
+            .find(|path| std::fs::read_to_string(path).unwrap() == id)
+            .unwrap();
+        std::fs::write(&original, "corrupt").unwrap();
+        assert!(client_id_for_server(directory.path(), &equivalent).is_err());
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "corrupt");
     }
 
     #[test]
@@ -987,7 +1208,7 @@ foreach ($description in @('bjssh0 Tunnel #2', 'bjssh0 Tunnel', 'Wintun', 'EasyT
     #[cfg(windows)]
     #[test]
     fn renewal_accepts_device_churn_but_rejects_identity_profile_and_lease_changes() {
-        let script = include_str!("worker.ps1");
+        let script = include_str!("worker.ps1").replace("\r\n", "\n");
         let start = script.find("function Confirm-Renewal(").unwrap();
         let end = script[start..].find("\n}\n").unwrap() + start + 3;
         let test = format!(
@@ -1041,6 +1262,7 @@ foreach ($change in @(@('clientId','other'),@('networkId','other'),@('profileHas
         )
         .unwrap();
         let mut running = Running {
+            native: None,
             directory: directory.path().to_path_buf(),
             subnet: ("10.215.0.0".parse().unwrap(), 24),
             info: Connected::new(

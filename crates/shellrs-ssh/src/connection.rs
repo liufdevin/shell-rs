@@ -198,17 +198,16 @@ impl SshConnector {
         secrets: &SharedSecretSource,
         forwarded: Option<mpsc::UnboundedSender<ForwardedTcpip>>,
     ) -> Result<(client::Handle<SshClientHandler>, String)> {
-        let mut resolved = config.login.clone();
-        if let Some(resolver) = self.endpoint_resolver.clone() {
-            let original = resolved.clone();
-            let (host, port) =
-                tokio::task::spawn_blocking(move || resolver.resolve(&original)).await??;
-            resolved.host = host;
-            resolved.port = port;
-        }
-        let login = &resolved;
+        let login = &config.login;
+        let (host, port) = if let Some(resolver) = self.endpoint_resolver.clone() {
+            let original = login.clone();
+            tokio::task::spawn_blocking(move || resolver.resolve(&original)).await??
+        } else {
+            (login.host.clone(), login.port)
+        };
+        // Resolution changes where we dial, not the identity we trust or authenticate.
         let tunnel = self
-            .open_route(&login.route, &login.host, login.port, &broker, secrets)
+            .open_route(&login.route, &host, port, &broker, secrets)
             .await?;
         self.log_in(tunnel, login, None, &broker, secrets, forwarded)
             .await

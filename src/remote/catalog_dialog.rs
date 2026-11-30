@@ -1,4 +1,4 @@
-use super::{Command, Server, Service};
+use super::{Command, NetworkMode, Server, Service};
 use crate::{
     app::{CatalogIcon, RemoteAction},
     i18n::t,
@@ -11,6 +11,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
+        radio::{Radio, RadioGroup},
         scroll::ScrollableElement as _,
         spinner::Spinner,
         v_flex,
@@ -26,6 +27,7 @@ struct CatalogDialog {
     search: Entity<InputState>,
     user: Entity<InputState>,
     current_only: bool,
+    mode: NetworkMode,
     page: usize,
     height: Pixels,
     scroll: ScrollHandle,
@@ -66,6 +68,7 @@ pub(super) fn open(
             search,
             user,
             current_only: false,
+            mode: NetworkMode::PortForward,
             page: 0,
             height: px((window.viewport_size().height.as_f32() - 180.).clamp(180., 560.)),
             scroll: ScrollHandle::new(),
@@ -234,6 +237,43 @@ impl Render for CatalogDialog {
             let count;
             let mut rows = v_flex().gap_2().min_w_0();
             if self.networks {
+                body = body.child(
+                    v_flex()
+                        .gap_2()
+                        .child(t!("remote.network_mode"))
+                        .child(
+                            RadioGroup::horizontal("remote-network-mode")
+                                .selected_index(Some(if self.mode == NetworkMode::PortForward {
+                                    0
+                                } else {
+                                    1
+                                }))
+                                .disabled(busy)
+                                .child(
+                                    Radio::new("remote-mode-port-forward")
+                                        .label(t!("remote.mode.port_forward")),
+                                )
+                                .child(Radio::new("remote-mode-tun").label(t!("remote.mode.tun")))
+                                .on_change(cx.listener(|dialog, ix, _, cx| {
+                                    dialog.mode = if *ix == 0 {
+                                        NetworkMode::PortForward
+                                    } else {
+                                        NetworkMode::Tun
+                                    };
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(cx.theme().muted_foreground)
+                                .child(if self.mode == NetworkMode::PortForward {
+                                    t!("remote.mode.port_forward_help")
+                                } else {
+                                    t!("remote.mode.tun_help")
+                                }),
+                        ),
+                );
                 let networks: Vec<_> = catalog
                     .networks
                     .iter()
@@ -245,8 +285,9 @@ impl Render for CatalogDialog {
                 count = networks.len();
                 let page = self.page.min(count.div_ceil(20).max(1) - 1);
                 for network in networks.iter().skip(page * 20).take(20) {
-                    let connected =
-                        active.is_some_and(|active| active.network == network.network_id);
+                    let connected = active.is_some_and(|active| {
+                        active.network == network.network_id && active.mode == self.mode
+                    });
                     rows = rows.child(
                         h_flex()
                             .gap_3()
@@ -281,9 +322,10 @@ impl Render for CatalogDialog {
                                     } else {
                                         t!("remote.connect")
                                     },
-                                    Command::ConnectServer(
+                                    Command::ConnectServerMode(
                                         self.server.id.clone(),
                                         network.network_id.clone(),
+                                        self.mode,
                                     ),
                                     busy || connected || !network.enabled,
                                 )
@@ -470,6 +512,7 @@ impl Render for CatalogDialog {
                                                 super::diagnostic_view::device(
                                                     result,
                                                     report.is_stale(),
+                                                    report.mode,
                                                     cx,
                                                 )
                                             })

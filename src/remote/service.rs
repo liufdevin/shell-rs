@@ -1,6 +1,6 @@
 use super::{
     api::{Account, Catalog, SavedDebugDevice, Server},
-    network::{Connected, NetworkProgress, NetworkStage, Running},
+    network::{Connected, NetworkMode, NetworkProgress, NetworkStage, Running},
 };
 use gpui_kit::{Context, EventEmitter, Task};
 use std::{
@@ -40,6 +40,7 @@ pub enum Operation {
         password: crate::cli::Secret,
     },
     Connect(String, String),
+    ConnectMode(String, String, NetworkMode),
     Disconnect,
     Logout(String),
     Poll,
@@ -147,7 +148,7 @@ impl State {
             .as_mut()
             .filter(|running| running.info.server == id)
         {
-            running.refresh_devices(&account.catalog.devices);
+            running.refresh_devices(&account.catalog.devices)?;
         }
         reply.catalog = Some((id.to_owned(), account.catalog.clone()));
         Ok(())
@@ -203,7 +204,11 @@ impl State {
                     .as_ref()
                     .filter(|running| running.info.server == server)
                     .ok_or_else(|| anyhow::anyhow!("device_unavailable"))?;
-                let mut report = super::diagnostics::check(running, &selected)?;
+                let mut report = if running.info.mode == NetworkMode::PortForward {
+                    super::diagnostics::probe_port_forward(&running.info, &selected)?
+                } else {
+                    super::diagnostics::check(running, &selected)?
+                };
                 self.refresh(&server, reply)?;
                 let running = self
                     .running
@@ -277,8 +282,17 @@ impl State {
                 reply.registered = Some(registered);
             }
             Operation::Connect(server, network) => {
+                return self.run(
+                    Operation::ConnectMode(server, network, NetworkMode::PortForward),
+                    reply,
+                    progress,
+                );
+            }
+            Operation::ConnectMode(server, network, mode) => {
                 if self.running.as_ref().is_some_and(|running| {
-                    running.info.server == server && running.info.network == network
+                    running.info.server == server
+                        && running.info.network == network
+                        && running.info.mode == mode
                 }) {
                     return self.run(Operation::Poll, reply, progress);
                 }
@@ -288,7 +302,14 @@ impl State {
                     .accounts
                     .get(&server)
                     .ok_or_else(|| anyhow::anyhow!("login_required"))?;
-                self.running = Some(Running::start(account, &network, &self.root, progress)?);
+                self.running = Some(match mode {
+                    NetworkMode::PortForward => {
+                        Running::start(account, &network, &self.root, progress)?
+                    }
+                    NetworkMode::Tun => {
+                        Running::start_mode(account, &network, &self.root, progress, mode)?
+                    }
+                });
             }
             Operation::Disconnect => self.stop()?,
             Operation::Logout(id) => {
@@ -409,13 +430,7 @@ impl shellrs_ssh::EndpointResolver for SystemBackend {
             "{}",
             crate::i18n::t!("remote.connect_first")
         );
-        let target = running
-            .info
-            .devices
-            .iter()
-            .find(|target| target.device_id == device)
-            .ok_or_else(|| anyhow::anyhow!(crate::i18n::t!("remote.device_unavailable")))?;
-        Ok((target.virtual_ip.to_string(), target.port))
+        running.resolve(&device)
     }
 }
 
@@ -433,6 +448,8 @@ impl Backend for SystemBackend {
                     running.info.server == connection.server
                         && running.info.network == connection.network
                         && running.info.virtual_ip == connection.virtual_ip
+                        && running.info.mode == connection.mode
+                        && running.info.rpc_port == connection.rpc_port
                 })
                 .ok_or_else(|| anyhow::anyhow!("network_stopped"))?;
             running.directory().to_path_buf()
@@ -442,7 +459,9 @@ impl Backend for SystemBackend {
 
     fn perform(&self, operation: Operation) -> Reply {
         *self.1.lock().unwrap() = match &operation {
-            Operation::Connect(..) => Some(NetworkProgress::new(NetworkStage::Preparing)),
+            Operation::Connect(..) | Operation::ConnectMode(..) => {
+                Some(NetworkProgress::new(NetworkStage::Preparing))
+            }
             Operation::Disconnect => Some(NetworkProgress::new(NetworkStage::Stopping)),
             _ => None,
         };
@@ -452,6 +471,7 @@ impl Backend for SystemBackend {
             Operation::Login(server, _) => Some(server.id.clone()),
             Operation::Refresh(id)
             | Operation::Connect(id, _)
+            | Operation::ConnectMode(id, _, _)
             | Operation::Resolve(id, ..)
             | Operation::OpenScreen(id, _)
             | Operation::Diagnose(id, _) => Some(id.clone()),
@@ -837,6 +857,7 @@ impl Service {
             | Operation::RememberLogin(server, ..) => Some(server.id.clone()),
             Operation::Refresh(id)
             | Operation::Connect(id, _)
+            | Operation::ConnectMode(id, _, _)
             | Operation::Logout(id)
             | Operation::Forget(id)
             | Operation::Resolve(id, ..)
@@ -850,13 +871,16 @@ impl Service {
             | Operation::Register { .. } => None,
             _ => self.connection.as_ref().map(|active| active.server.clone()),
         };
-        let network_progress = matches!(operation, Operation::Connect(..))
-            .then(|| NetworkProgress::new(NetworkStage::Preparing));
+        let network_progress = matches!(
+            operation,
+            Operation::Connect(..) | Operation::ConnectMode(..)
+        )
+        .then(|| NetworkProgress::new(NetworkStage::Preparing));
         let secrets = self.secrets.clone();
         if !polling {
             self.pending_server = server_id.clone();
             let changing = match &operation {
-                Operation::Connect(..) | Operation::Disconnect => true,
+                Operation::Connect(..) | Operation::ConnectMode(..) | Operation::Disconnect => true,
                 Operation::Logout(id) | Operation::Forget(id) => self
                     .connection
                     .as_ref()
@@ -1161,6 +1185,8 @@ fn network_progress_message(progress: &NetworkProgress) -> String {
         NetworkStage::RequestingLease => crate::i18n::t!("remote.progress.lease"),
         NetworkStage::ValidatingProfile => crate::i18n::t!("remote.progress.profile"),
         NetworkStage::StartingCore => crate::i18n::t!("remote.progress.core"),
+        NetworkStage::WaitingForCore => crate::i18n::t!("remote.progress.core_wait"),
+        NetworkStage::SettingUpPortForwards => crate::i18n::t!("remote.progress.port_forwards"),
         NetworkStage::WaitingForInterface => crate::i18n::t!("remote.progress.interface"),
         NetworkStage::Connected => crate::i18n::t!("remote.progress.connected"),
         NetworkStage::RenewingLease => crate::i18n::t!("remote.progress.renewing"),
@@ -1239,6 +1265,13 @@ mod tests {
                         .unwrap()
                         .to_owned();
                     server_requests.lock().unwrap().push(path.clone());
+                    if path.starts_with("/api/devices?") {
+                        let _ = write!(
+                            stream,
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{{}}"
+                        );
+                        continue;
+                    }
                     let body = match path.as_str() {
                         "/api/auth/login" => serde_json::json!({"token":"fixture-token","name":"Test"}),
                         "/api/client/ssh/networks" => serde_json::json!({"networks":[{"networkId":NETWORK,"name":"Test","subnet":"10.215.0.0/24","enabled":true,"deviceCount":2}]}),

@@ -5,6 +5,7 @@ mod debug_dialog;
 mod diagnostic_view;
 mod diagnostics;
 mod login_dialog;
+mod native;
 mod network;
 mod panel;
 mod paths;
@@ -17,7 +18,7 @@ pub use diagnostics::{
     DeviceDiagnostic, DeviceState, DiagnosticReport, LocalDiagnostic, Measurement, ProbeStatus,
     RouteDiagnostic, Transport,
 };
-pub use network::{Connected, NetworkProgress, NetworkStage, Target};
+pub use network::{Connected, NetworkMode, NetworkProgress, NetworkStage, Target};
 pub use panel::{Command, RemotePanel};
 pub use paths::PathSnapshot;
 pub use screen::{

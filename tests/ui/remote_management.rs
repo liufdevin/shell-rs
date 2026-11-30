@@ -4,8 +4,8 @@ use shellrs::{
     app::RemoteAction,
     cli::Secret,
     remote::{
-        Backend, Catalog, Command, Connected, Device, Network, NetworkProgress, NetworkStage,
-        Operation, Reply, Server, Target,
+        Backend, Catalog, Command, Connected, Device, Network, NetworkMode, NetworkProgress,
+        NetworkStage, Operation, Reply, Server, Target,
     },
     secrets::{InMemorySecretStore, SecretRef, SecretStore},
 };
@@ -108,6 +108,7 @@ fn remote_login_without_a_keychain_shows_validation_and_disables_saving(cx: &mut
 #[derive(Default)]
 struct FakeRemote {
     active: Mutex<Option<Connected>>,
+    requested_modes: Mutex<Vec<NetworkMode>>,
     calls: Mutex<Vec<String>>,
     fail: AtomicBool,
     fail_login: AtomicBool,
@@ -198,6 +199,15 @@ impl Backend for FakeRemote {
                     }
                     reply.catalog = Some((server.id, catalog));
                 }
+            }
+            Operation::ConnectMode(server, network, mode) => {
+                self.requested_modes.lock().unwrap().push(mode);
+                let mut reply = self.perform(Operation::Connect(server, network));
+                if let Some(connection) = self.active.lock().unwrap().as_mut() {
+                    connection.mode = mode;
+                }
+                reply.connection = self.active.lock().unwrap().clone();
+                return reply;
             }
             Operation::Connect(server, network) => {
                 let mut active = self.active.lock().unwrap();
@@ -391,6 +401,12 @@ impl Backend for FakeRemote {
                                 shellrs::remote::Transport::Relay => Some(2),
                                 shellrs::remote::Transport::Unknown => None,
                             };
+                        }
+                    }
+                    if active.mode == NetworkMode::PortForward {
+                        local.adapter_ready = false;
+                        for device in &mut devices {
+                            device.icmp = shellrs::remote::Measurement::default();
                         }
                     }
                     let mut report = shellrs::remote::DiagnosticReport::new(active, local, devices);
@@ -951,7 +967,7 @@ async fn remote_diagnostics_show_tcp_path_and_separate_latencies_and_clear_on_ne
     dispatch(
         cx,
         handle,
-        Command::ConnectServer(server.id.clone(), "one".into()),
+        Command::ConnectServerMode(server.id.clone(), "one".into(), NetworkMode::Tun),
     );
     cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
         service.read(cx).connection().is_some() && !service.read(cx).is_busy()
@@ -1155,7 +1171,10 @@ async fn remote_device_metadata_changes_preserve_network_but_address_reuse_disco
     };
     dispatch(cx, handle, connect());
     cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
-        remote_lifecycle(&workspace, RemoteTerminalId(1), cx) == TerminalLifecycle::Running
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
     })
     .await;
     dispatch(cx, handle, Command::RefreshServer(server.id.clone()));
@@ -1187,7 +1206,10 @@ async fn remote_device_metadata_changes_preserve_network_but_address_reuse_disco
     });
     dispatch(cx, handle, connect());
     cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
-        remote_lifecycle(&workspace, RemoteTerminalId(2), cx) == TerminalLifecycle::Running
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(2))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
     })
     .await;
     cx.update(|cx| {
@@ -2190,4 +2212,70 @@ async fn remote_auto_login_follows_last_signed_in_state_across_restarts(cx: &mut
             .is_logged_in(&server.id)
     })
     .await;
+}
+
+#[gpui_kit::test]
+async fn network_mode_selector_defaults_to_forwarding_and_can_reconnect_using_tun(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace, backend, server) =
+        open_connected_remote(cx, Arc::new(FakeTerminalFactory::default())).await;
+    assert_eq!(
+        *backend.requested_modes.lock().unwrap(),
+        vec![NetworkMode::PortForward]
+    );
+    dispatch(cx, handle, Command::Diagnose(server.id.clone(), vec![]));
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_management()
+            .read(cx)
+            .diagnostics(&server.id)
+            .is_some()
+    })
+    .await;
+    dispatch(cx, handle, Command::Devices(server.id.clone()));
+    in_frame(cx, handle, |window, cx| {
+        let local = window.find("remote-network-diagnostic");
+        assert!(local.label().unwrap().contains("端口转发"));
+        assert!(!local.label().unwrap().contains("虚拟网卡"));
+        let result = window.find("remote-device-diagnostic-board-00");
+        let label = result.label().unwrap();
+        assert!(label.contains("SSH 响应：12.4 ms"), "{label}");
+        assert!(label.contains("ICMP RTT：未检测"), "{label}");
+        window.press("escape", cx);
+    });
+    dispatch(cx, handle, Command::Networks(server.id.clone()));
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.within("remote-network-mode").find(0usize).checked(),
+            Some(true)
+        );
+        assert!(!enabled(&window.find("remote-connect-one")));
+        window.within("remote-network-mode").click(1usize, cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.within("remote-network-mode").find(1usize).checked(),
+            Some(true)
+        );
+        assert!(enabled(&window.find("remote-connect-one")));
+        window.click("remote-connect-one", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_management()
+            .read(cx)
+            .connection()
+            .is_some_and(|active| active.mode == NetworkMode::Tun)
+    })
+    .await;
+    assert_eq!(
+        *backend.requested_modes.lock().unwrap(),
+        vec![NetworkMode::PortForward, NetworkMode::Tun]
+    );
+    in_frame(cx, handle, |window, _| {
+        assert!(!enabled(&window.find("remote-connect-one")));
+    });
 }

@@ -95,14 +95,24 @@ pub(super) fn summary(report: &DiagnosticReport, cx: &App) -> AnyElement {
                     .to_string()
             })
             .unwrap_or_default();
-    let label = t!(
-        "remote.diagnostic.local",
-        adapter = state(report.local.adapter_ready),
-        core = state(report.local.core_running),
-        rpc = state(report.local.rpc_ready),
-        time = checked,
-        count = report.devices.len()
-    );
+    let label = if report.mode == super::NetworkMode::PortForward {
+        t!(
+            "remote.diagnostic.local_forward",
+            core = state(report.local.core_running),
+            rpc = state(report.local.rpc_ready),
+            time = checked,
+            count = report.devices.len()
+        )
+    } else {
+        t!(
+            "remote.diagnostic.local",
+            adapter = state(report.local.adapter_ready),
+            core = state(report.local.core_running),
+            rpc = state(report.local.rpc_ready),
+            time = checked,
+            count = report.devices.len()
+        )
+    };
     let paths = paths(report, stale);
     v_flex()
         .id("remote-network-diagnostic")
@@ -155,7 +165,12 @@ fn paths(report: &DiagnosticReport, stale: bool) -> SharedString {
     )
 }
 
-pub(super) fn device(result: &DeviceDiagnostic, stale: bool, cx: &App) -> AnyElement {
+pub(super) fn device(
+    result: &DeviceDiagnostic,
+    stale: bool,
+    mode: super::NetworkMode,
+    cx: &App,
+) -> AnyElement {
     let label = match result.state {
         DeviceState::AddressChanged => t!("remote.diagnostic.address_changed"),
         DeviceState::Offline => t!("remote.diagnostic.offline"),
@@ -163,7 +178,11 @@ pub(super) fn device(result: &DeviceDiagnostic, stale: bool, cx: &App) -> AnyEle
         DeviceState::Current => {
             let path = path_label(&result.path);
             t!(
-                "remote.diagnostic.device",
+                if mode == super::NetworkMode::PortForward {
+                    "remote.diagnostic.device_forward"
+                } else {
+                    "remote.diagnostic.device"
+                },
                 tcp = status(result.tcp22.status),
                 path = path,
                 icmp = measurement(&result.icmp),

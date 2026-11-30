@@ -1,4 +1,4 @@
-use super::{Event, Operation, SavedDebugDevice, Server, Service};
+use super::{Event, NetworkMode, Operation, SavedDebugDevice, Server, Service};
 use crate::{
     app::{CatalogIcon, RemoteAction},
     cli::Secret,
@@ -39,6 +39,7 @@ pub enum Command {
     ToggleOnlineOnly,
     Diagnose(String, Vec<String>),
     ConnectServer(String, String),
+    ConnectServerMode(String, String, NetworkMode),
     DisconnectServer(String),
     LogoutServer(String),
     Delete(String),
@@ -438,6 +439,13 @@ impl RemotePanel {
                 }
             }
             Command::ConnectServer(id, network) => {
+                self.command(
+                    Command::ConnectServerMode(id, network, NetworkMode::PortForward),
+                    window,
+                    cx,
+                );
+            }
+            Command::ConnectServerMode(id, network, mode) => {
                 if self
                     .service
                     .read(cx)
@@ -451,7 +459,7 @@ impl RemotePanel {
                     })
                 {
                     self.service.update(cx, |service, cx| {
-                        service.run(Operation::Connect(id, network), cx)
+                        service.run(Operation::ConnectMode(id, network, mode), cx)
                     });
                 }
             }
@@ -1279,7 +1287,9 @@ pub(super) fn describe(code: &str) -> SharedString {
         "busy" => "remote.error.debug_busy",
         "conflict" => "remote.error.register_conflict",
         "invalid_params" => "remote.error.invalid_params",
-        "missing_backend" | "backend_hash_mismatch" => "remote.error.backend",
+        "missing_backend" | "backend_hash_mismatch" | "backend_dependency_missing" => {
+            "remote.error.backend"
+        }
         "route_conflict" => "remote.error.route",
         "network_launch_cancelled" | "network_cancelled" => "remote.error.cancelled",
         "network_stop_timeout" => "remote.error.stop",
@@ -1287,6 +1297,10 @@ pub(super) fn describe(code: &str) -> SharedString {
         "authorization_failed" => "remote.error.authorization",
         "renewal_failed" => "remote.error.renewal",
         "core_start_failed" | "core_exited" => "remote.error.core",
+        "core_rpc_timeout" | "core_rpc_failed" => "remote.error.core_rpc",
+        "private_directory_failed" => "remote.error.private_directory",
+        "port_forward_limit" => "remote.error.port_forward_limit",
+        "device_not_authorized" => "remote.error.device_not_authorized",
         "interface_timeout" | "network_start_timeout" => "remote.error.interface",
         "rpc_in_use" | "adapter_in_use" => "remote.error.in_use",
         "invalid_profile" | "profile_hash_mismatch" | "invalid_lease" => "remote.error.profile",
