@@ -40,6 +40,7 @@ mod title_bar;
 mod tmux;
 mod tool_sidebar;
 mod tools;
+mod translation;
 mod updates;
 mod window_state;
 mod workspace_view;

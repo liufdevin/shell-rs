@@ -13,7 +13,9 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use regex::Regex;
 
-use crate::app::{CatalogIcon, CenterTab, CloseLocalTerminal, RestartLocalTerminal};
+use crate::app::{
+    CatalogIcon, CenterTab, CloseLocalTerminal, RestartLocalTerminal, TranslateTerminalBuffer,
+};
 use crate::i18n::t;
 use crate::shared::{ClosableTabTitle, TerminalSplitMenu, close_tab_items};
 
@@ -302,16 +304,31 @@ impl Panel for LocalTerminalPanel {
         .context_menu(move |menu, _, cx| tab_menu(menu, id, group.clone(), panel, split_menu, cx))
     }
 
-    fn toolbar_buttons(&mut self, _: &mut Window, _: &mut Context<Self>) -> Option<Vec<Button>> {
+    fn toolbar_buttons(&mut self, _: &mut Window, cx: &mut Context<Self>) -> Option<Vec<Button>> {
         let id = self.id;
-        Some(vec![
+        let mut buttons = Vec::new();
+        if cx
+            .try_global::<crate::translation::TranslationEnabled>()
+            .is_some_and(|enabled| enabled.0)
+        {
+            buttons.push(
+                Button::new(("translate-local-terminal", id.0))
+                    .icon(Icon::new(CatalogIcon::Languages))
+                    .tooltip(t!("translation.terminal.tooltip"))
+                    .on_click(move |_, window, cx| {
+                        window.dispatch_action(Box::new(TranslateTerminalBuffer), cx)
+                    }),
+            );
+        }
+        buttons.push(
             Button::new(("restart-local-terminal-toolbar", id.0))
                 .icon(Icon::new(CatalogIcon::RefreshCw))
                 .tooltip(t!("terminal.local.restart"))
                 .on_click(move |_, window, cx| {
                     window.dispatch_action(Box::new(RestartLocalTerminal(id)), cx)
                 }),
-        ])
+        );
+        Some(buttons)
     }
 
     fn dropdown_menu(

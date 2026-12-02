@@ -391,6 +391,18 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.active_tab != tab {
+            self.translation
+                .update(cx, |translation, cx| translation.dismiss(false, window, cx));
+        }
+        if let Some(tab) =
+            tab.filter(|tab| matches!(tab, CenterTab::Terminal(_) | CenterTab::LocalTerminal(_)))
+            && self.active_tab != Some(tab)
+        {
+            self.recent_terminals.retain(|recent| *recent != tab);
+            self.recent_terminals.insert(0, tab);
+            self.recent_terminals.truncate(20);
+        }
         self.active_tab = tab;
         if let Some(target) = tab.and_then(ToolTarget::of) {
             self.tool_target_choice = Some(target);

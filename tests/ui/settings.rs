@@ -561,8 +561,9 @@ fn the_about_category_shows_the_current_version_in_both_languages(cx: &mut TestA
             assert!(window.within("settings").try_find("0-8").is_some());
             assert!(window.within("settings").try_find("0-9").is_some());
             assert!(window.within("settings").try_find("0-10").is_some());
-            assert!(window.within("settings").try_find("0-11").is_none());
-            window.within("settings").click("0-10", cx);
+            assert!(window.within("settings").try_find("0-11").is_some());
+            assert!(window.within("settings").try_find("0-12").is_none());
+            window.within("settings").click("0-11", cx);
             assert_eq!(
                 window.find("about-version").label(),
                 Some(format!("v{}", env!("CARGO_PKG_VERSION")).as_str())

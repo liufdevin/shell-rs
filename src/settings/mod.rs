@@ -14,6 +14,7 @@ mod store;
 mod sync_page;
 mod terminal_tab_appearance;
 mod terminal_themes;
+mod translation_page;
 
 pub use apply::apply;
 pub use model::{

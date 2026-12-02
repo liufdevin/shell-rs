@@ -193,6 +193,35 @@ fn tabs_are_switched_from_the_keyboard(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn recent_terminal_shortcut_toggles_by_use_and_skips_closed_tabs(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_STAGING_TERMINAL), cx);
+    });
+    in_frame(cx, handle, |window, cx| window.press("shift-tab", cx));
+    assert_eq!(active_tab(&workspace, cx), terminal(INITIAL_WEB_TERMINAL));
+    in_frame(cx, handle, |window, cx| window.press("shift-tab", cx));
+    assert_eq!(
+        active_tab(&workspace, cx),
+        terminal(INITIAL_STAGING_TERMINAL)
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.click(("close-terminal", INITIAL_WEB_TERMINAL), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_STAGING_TERMINAL), cx);
+        window.press("shift-tab", cx);
+    });
+    assert_eq!(
+        active_tab(&workspace, cx),
+        terminal(INITIAL_STAGING_TERMINAL)
+    );
+}
+
+#[gpui_kit::test]
 fn a_shortcut_takes_the_keys_pressed_for_it(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx);
     open_shortcuts(cx, handle);

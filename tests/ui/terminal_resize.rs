@@ -158,6 +158,52 @@ async fn output(
 }
 
 #[gpui_kit::test]
+async fn fixed_find_bar_resizes_a_tui_without_losing_its_complete_frame(cx: &mut TestAppContext) {
+    let (handle, _workspace, terminal, factory, sender) = open_redraw(cx, false, INITIAL).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        !factory.resizes.lock().unwrap().is_empty()
+    })
+    .await;
+    let size_before = *factory.resizes.lock().unwrap().last().unwrap();
+    let before = cx.update(|cx| terminal.read(cx).screen_text(cx));
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(FindInTerminal), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.resizes.lock().unwrap().last().is_some_and(|size| {
+            size.rows() < size_before.rows() && size.columns() == size_before.columns()
+        })
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        let bar = window.find("terminal-find-bar").bounds();
+        let grid = window.find("terminal-grid").bounds();
+        assert!(bar.bottom() <= grid.top());
+        assert_eq!(terminal.read(cx).screen_text(cx), before);
+    });
+    output(
+        cx,
+        handle,
+        &terminal,
+        &sender,
+        "\x1b[?2026h\x1b[2J\x1b[H查找后完整画面\r\n> \x1b[?2026l",
+        1,
+    )
+    .await;
+    cx.update(|cx| assert!(terminal.read(cx).screen_text(cx).contains("查找后完整画面")));
+    in_frame(cx, handle, |window, cx| window.press("escape", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.resizes.lock().unwrap().last() == Some(&size_before)
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("terminal-find-bar").is_none());
+        assert_eq!(window.find(("terminal", 1u64)).focused(), Some(true));
+    });
+    assert!(factory.writes.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
 async fn sidebar_resize_retains_the_complete_frame_until_synchronized_redraw_finishes(
     cx: &mut TestAppContext,
 ) {

@@ -17,7 +17,7 @@ use gpui_kit::*;
 use super::{EditorId, EditorKey, cursor_label, format_label, indentation, language_for};
 use crate::app::{
     CatalogIcon, CenterTab, CloseEditor, EDITOR_CONTEXT, EditorAction, EditorCommand,
-    EditorShortcut,
+    EditorShortcut, TranslateEditor,
 };
 use crate::explorer::{ExplorerId, ExplorerPanel, FileLocation};
 use crate::host::{Host, HostId};
@@ -27,6 +27,7 @@ use crate::sftp::{
     describe_read_failure, read_local_text, write_local_text,
 };
 use crate::shared::{ClosableTabTitle, HostMark, close_tab_items, confirm_danger, soft_tag};
+use crate::translation::TranslationEnabled;
 
 /// Where an editor reads and writes its file. A remote file goes through
 /// the SFTP tab that opened it, over that tab's connection; a local one
@@ -183,6 +184,10 @@ impl EditorPanel {
     }
     pub fn tab_group(&self) -> Option<WeakEntity<TabGroup>> {
         self.tab_group.clone()
+    }
+    /// The whole document as it is now, including changes not saved yet.
+    pub fn text(&self, cx: &App) -> String {
+        self.state.read(cx).value().to_string()
     }
     pub fn contains_focus(&self, window: &Window, cx: &App) -> bool {
         self.state
@@ -529,6 +534,9 @@ impl EditorPanel {
                 send(&dispatch, &action, window, cx)
             }
         };
+        let translation_enabled = cx
+            .try_global::<TranslationEnabled>()
+            .is_some_and(|enabled| enabled.0);
         h_flex()
             .id(("editor-toolbar", id.0))
             .flex_shrink_0()
@@ -568,6 +576,22 @@ impl EditorPanel {
                         .aria_label(text.clone())
                         .flex_shrink_0()
                         .child(soft_tag(text, color)),
+                )
+            })
+            .when(translation_enabled, |row| {
+                let (dispatch, action) = (self.dispatch.clone(), TranslateEditor(id));
+                row.child(
+                    Button::new(("editor-translate", id.0))
+                        .ghost()
+                        .small()
+                        .icon(Icon::new(CatalogIcon::Languages))
+                        .label(t!("translation.document.action"))
+                        .on_click(move |_, window, cx| {
+                            let (dispatch, action) = (dispatch.clone(), action.clone());
+                            window.defer(cx, move |window, cx| {
+                                dispatch.dispatch_action(&action, window, cx)
+                            });
+                        }),
                 )
             })
             .child(
@@ -697,8 +721,20 @@ fn tab_menu(
         .menu(
             t!("editor.command.copy_path"),
             action(EditorCommand::CopyPath),
+        );
+    let menu = if cx
+        .try_global::<TranslationEnabled>()
+        .is_some_and(|enabled| enabled.0)
+    {
+        menu.menu_with_icon(
+            t!("translation.document.action"),
+            Icon::new(CatalogIcon::Languages),
+            Box::new(TranslateEditor(id)),
         )
-        .separator();
+    } else {
+        menu
+    };
+    let menu = menu.separator();
     close_tab_items(menu, CenterTab::Editor(id), group, panel, cx)
 }
 

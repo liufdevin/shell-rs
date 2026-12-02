@@ -330,7 +330,7 @@ struct Category {
 type CategoryGroups = fn(&SettingsPanel, &App) -> Vec<SettingGroup>;
 
 /// The categories, in the order the left column lists them.
-const CATEGORIES: [Category; 11] = [
+const CATEGORIES: [Category; 12] = [
     Category {
         title: "settings.category.appearance",
         icon: CatalogIcon::Palette,
@@ -380,6 +380,11 @@ const CATEGORIES: [Category; 11] = [
         title: "settings.category.lan",
         icon: CatalogIcon::Laptop,
         groups: lan_groups,
+    },
+    Category {
+        title: "translation.settings.title",
+        icon: CatalogIcon::Languages,
+        groups: translation_groups,
     },
     Category {
         title: "settings.category.about",
@@ -1126,6 +1131,10 @@ fn assistant_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
 /// 同步.
 fn sync_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     super::sync_page::sync_groups(&panel.sync, cx)
+}
+
+fn translation_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
+    super::translation_page::groups(&panel.store)
 }
 
 /// 应用 → 窗口: what the next launch restores of the main window.

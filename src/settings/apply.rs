@@ -27,6 +27,9 @@ impl Global for AppliedTerminalTabColor {}
 /// Does nothing where they already agree, so it can run on every settings
 /// change and every change of the system appearance.
 pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
+    cx.set_global(crate::translation::TranslationEnabled(
+        settings.translation.enabled,
+    ));
     // Here, not only on a settings change: following the system, the theme
     // changes with the appearance.
     let mode = settings.appearance.theme_mode(window.appearance());

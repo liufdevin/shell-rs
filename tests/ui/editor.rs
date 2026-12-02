@@ -5,14 +5,31 @@
 use crate::support::*;
 use shellrs::app::{
     CloseActiveTab, CloseEditor, CloseExplorer, ExplorerAction, ExplorerCommand, Quit,
+    TranslateEditor,
 };
 use shellrs::editor::EditorId;
 use shellrs::explorer::{IMAGE_LIMIT, NewEntryKind, PaneOperation};
+use shellrs::translation::{
+    Credentials, Error, Language, Provider, Settings, SystemCredentialStore, Translation,
+    Translator,
+};
 
 const REMOTE_FILE: &str = "/home/tester/文件 甲.txt";
 const OTHER_REMOTE_FILE: &str = "/home/tester/文件 乙.txt";
 const LOCAL_FILE: &str = "/local/tester/文件 甲.txt";
 const FIRST: EditorId = EditorId(1);
+
+#[derive(Default)]
+struct DocumentTranslator {
+    requests: Arc<Mutex<Vec<String>>>,
+}
+
+impl Translator for DocumentTranslator {
+    fn translate(&self, text: &str, _: &Settings, _: &Credentials) -> Result<Translation, Error> {
+        self.requests.lock().unwrap().push(text.to_owned());
+        Ok(Translation::new(format!("译文：{text}")))
+    }
+}
 
 /// An SFTP tab on a server with these files, the remote side listed.
 async fn open_server(
@@ -158,6 +175,81 @@ async fn double_clicking_a_remote_file_opens_it_once(cx: &mut TestAppContext) {
         window.find("remote-path").value() == Some("/home/tester/目录")
     })
     .await;
+}
+
+#[gpui_kit::test]
+async fn an_open_editor_translates_the_whole_document_and_keeps_code_untouched(
+    cx: &mut TestAppContext,
+) {
+    let source = "# Title\n\nBody text.\n\n```sh\necho hello\n```\n";
+    let (handle, workspace, _) = open_server(cx, &[(REMOTE_FILE, source.as_bytes())]).await;
+    open_file(cx, handle, "remote-pane", "文件 甲.txt");
+    wait_for_editor(cx, handle, FIRST).await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find(("editor-translate", FIRST.0)).is_none());
+    });
+    let translator = Arc::new(DocumentTranslator::default());
+    cx.update(|cx| {
+        workspace
+            .read(cx)
+            .settings()
+            .clone()
+            .update(cx, |store, cx| {
+                store.update(
+                    |settings| {
+                        settings.translation.enabled = true;
+                        settings.translation.provider = Provider::GoogleWeb;
+                        settings.translation.target = Language::Chinese;
+                    },
+                    cx,
+                );
+            });
+        workspace
+            .read(cx)
+            .translation()
+            .clone()
+            .update(cx, |view, _| {
+                view.set_services(translator.clone(), Arc::new(SystemCredentialStore))
+            });
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.render_frame(cx);
+        assert!(window.find(("editor-translate", FIRST.0)).visible());
+        window.dispatch_action(Box::new(TranslateEditor(FIRST)), cx);
+    });
+    wait_for(cx, handle, "document-translation").await;
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find("document-translation-status")
+            .is_some_and(|status| status.label() == Some("翻译完成，共 2 个段落。"))
+    })
+    .await;
+    let translated = in_frame(cx, handle, |window, _| {
+        window
+            .find("document-translation-result")
+            .label()
+            .unwrap_or_default()
+            .to_owned()
+    });
+    assert!(translated.contains("译文：# Title"));
+    assert!(translated.contains("```sh\necho hello\n```"));
+    assert!(!translated.contains("译文：```"));
+    assert_eq!(text_of(&workspace, FIRST, cx), source);
+    assert_eq!(translator.requests.lock().unwrap().len(), 1);
+    in_frame(cx, handle, |window, cx| {
+        window.click("document-translation-copy", cx);
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|item| item.text())),
+        Some(translated)
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.click("document-translation-close", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("document-translation").is_none());
+    });
 }
 
 #[gpui_kit::test]

@@ -631,7 +631,7 @@ async fn shift_insert_pastes_in_local_terminals_and_survives_keymap_rebuilds(
     take_written(cx, handle, &factory, "\r").await;
 }
 
-fn open_workspace_with_factory(
+pub(super) fn open_workspace_with_factory(
     cx: &mut TestAppContext,
     factory: Arc<FakeTerminalFactory>,
 ) -> (WindowHandle<Root>, Entity<Workspace>) {
@@ -830,9 +830,27 @@ async fn command_terminal_edits_at_the_cursor_with_arrows_home_end_and_delete(
 }
 
 #[gpui_kit::test]
-async fn tab_keys_are_sent_to_the_focused_terminal(cx: &mut TestAppContext) {
+async fn tab_keys_are_sent_to_the_focused_terminal_when_recent_switching_is_disabled(
+    cx: &mut TestAppContext,
+) {
     let factory = Arc::new(FakeTerminalFactory::default());
-    let (handle, _) = open_workspace_with_factory(cx, factory.clone());
+    let (handle, workspace) = open_workspace_with_factory(cx, factory.clone());
+    cx.update(|cx| {
+        workspace
+            .read(cx)
+            .settings()
+            .clone()
+            .update(cx, |store, cx| {
+                store.update(
+                    |settings| {
+                        settings.shortcuts.disable(
+                            shellrs::app::Shortcut::find("switch-to-recent-terminal").unwrap(),
+                        )
+                    },
+                    cx,
+                );
+            });
+    });
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
@@ -1970,8 +1988,8 @@ async fn find_highlights_matches_and_steps_between_them(cx: &mut TestAppContext)
         assert_eq!(window.find("terminal-find").focused(), Some(true));
         // Nothing is counted before there is a query.
         assert!(window.try_find("terminal-find-count").is_none());
-        // The bar floats over the terminal; clicking it must not hand the
-        // keyboard back to the terminal underneath.
+        // The bar has its own row; clicking it must not hand the keyboard
+        // back to the terminal below.
         window.click("terminal-find", cx);
     })
     .unwrap();
@@ -2031,6 +2049,137 @@ async fn find_highlights_matches_and_steps_between_them(cx: &mut TestAppContext)
         factory.written_text() == "alpha alpha!"
     })
     .await;
+}
+
+#[gpui_kit::test]
+async fn find_shortcut_toggles_the_bar_and_returns_focus_to_the_terminal(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory).await;
+    let keys = shellrs::app::Shortcut::find("terminal-find")
+        .unwrap()
+        .default_keys();
+    in_frame(cx, handle, |window, cx| window.press(keys, cx));
+    in_frame(cx, handle, |window, _| {
+        assert!(window.find("terminal-find-bar").visible());
+        assert_eq!(window.find("terminal-find").focused(), Some(true));
+    });
+    in_frame(cx, handle, |window, cx| window.press(keys, cx));
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("terminal-find-bar").is_none());
+        assert_eq!(window.find(("local-terminal", 1u64)).focused(), Some(true));
+    });
+    in_frame(cx, handle, |window, cx| window.press(keys, cx));
+    in_frame(cx, handle, |window, _| {
+        assert!(window.find("terminal-find-bar").visible());
+        assert_eq!(window.find("terminal-find").focused(), Some(true));
+    });
+}
+
+#[gpui_kit::test]
+async fn find_bar_reserves_a_row_and_moves_options_into_a_menu_when_narrow(
+    cx: &mut TestAppContext,
+) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        !factory.resizes.lock().unwrap().is_empty()
+    })
+    .await;
+    let before = in_frame(cx, handle, |window, _| {
+        window.find(("local-terminal", 1u64)).bounds()
+    });
+    let size_before = *factory.resizes.lock().unwrap().last().unwrap();
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(FindInTerminal), cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        let bar = window.find("terminal-find-bar").bounds();
+        let after = window.find(("local-terminal", 1u64)).bounds();
+        assert!(bar.bottom() <= after.top());
+        assert!(after.top() > before.top());
+        assert_eq!(after.bottom(), before.bottom());
+        assert!(
+            bar.size.height
+                <= window.find("terminal-find").bounds().size.height + window.rem_size()
+        );
+        assert!(window.find("terminal-find-regex").visible());
+        assert!(window.find("terminal-find-case").visible());
+        assert!(window.try_find("terminal-find-options").is_none());
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.resizes.lock().unwrap().last().is_some_and(|size| {
+            size.rows() < size_before.rows() && size.columns() == size_before.columns()
+        })
+    })
+    .await;
+    cx.simulate_window_resize(handle.into(), size(px(640.), px(600.)));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("terminal-find-options").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let bar = window.find("terminal-find-bar").bounds();
+        let input = window.find("terminal-find").bounds();
+        assert!(window.find("terminal-find-options").visible());
+        assert!(window.try_find("terminal-find-regex").is_none());
+        assert!(window.try_find("terminal-find-case").is_none());
+        assert_eq!(window.find("terminal-find").focused(), Some(true));
+        assert!(input.size.width > px(0.));
+        for id in [
+            "terminal-find-options",
+            "terminal-find-previous",
+            "terminal-find-next",
+            "terminal-find-close",
+        ] {
+            let bounds = window.find(id).bounds();
+            assert!(bounds.left() >= bar.left() && bounds.right() <= bar.right());
+            assert!(bounds.top() >= bar.top() && bounds.bottom() <= bar.bottom());
+        }
+    });
+    cx.update(|cx| {
+        workspace
+            .read(cx)
+            .settings()
+            .clone()
+            .update(cx, |store, cx| {
+                store.update(
+                    |settings| {
+                        settings.language = InterfaceLanguage::English;
+                        settings.interface.font_size = 20.;
+                    },
+                    cx,
+                );
+            });
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(shellrs::app::ToggleTerminalFindOption(
+                shellrs::terminal::TerminalFindOption::Regex,
+            )),
+            cx,
+        );
+        window.input("[", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("terminal-find-error").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        let bar = window.find("terminal-find-bar").bounds();
+        assert_eq!(window.find("terminal-find").label(), Some("Find"));
+        assert!(
+            bar.size.height
+                <= window.find("terminal-find").bounds().size.height + window.rem_size()
+        );
+        assert!(bar.bottom() <= window.find("terminal-grid").bounds().top());
+    });
+    in_frame(cx, handle, |window, cx| window.press("escape", cx));
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("terminal-find-bar").is_none());
+        assert_eq!(window.find(("local-terminal", 1u64)).focused(), Some(true));
+    });
+    assert!(factory.written_text().is_empty());
+    assert_eq!(factory.starts.load(Ordering::SeqCst), 1);
 }
 
 /// The interface language changes under an open find bar: the placeholder

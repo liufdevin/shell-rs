@@ -40,6 +40,7 @@ mod terminal_view;
 mod theme;
 mod timestamps;
 mod transport;
+mod vi_file;
 mod zmodem;
 
 pub use background::{BackgroundImage, TerminalBackground};
@@ -92,11 +93,11 @@ pub use session_io::{
 pub(crate) use shell_query::Shell as ShellQuery;
 pub(crate) use terminal_panel::TerminalCopy;
 pub use terminal_panel::{TerminalPanel, TerminalPanelEvent};
-pub(crate) use terminal_view::terminal_key_bindings;
 pub use terminal_view::{
     ComposePaneShown, TERMINAL_FIND_KEY_CONTEXT, TERMINAL_KEY_CONTEXT, TerminalMenuItems,
     TerminalView,
 };
+pub(crate) use terminal_view::{SendBackTab, terminal_key_bindings};
 pub(crate) use theme::parse_mobaxterm_schemes;
 pub use theme::{TerminalColors, TerminalTheme, import_xshell_schemes};
 pub use timestamps::LineTimestamp;

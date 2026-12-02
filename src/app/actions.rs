@@ -9,6 +9,7 @@ use shellrs_sync::DeviceId;
 
 use super::{CatalogIcon, DOCKER_ICON};
 use crate::i18n::t;
+use crate::translation::TranslationCommand;
 use crate::{
     cli::AgentKind,
     docker::{ContainerCommand, ContainerSubject, DockerObject},
@@ -67,6 +68,14 @@ gpui_kit::actions!(
         ToggleBroadcastKeys,
         /// Copy the active terminal selection.
         CopyTerminal,
+        /// Translate the active terminal's selected text.
+        TranslateSelection,
+        /// Translate the active terminal's visible screen or recent output
+        /// beside it, reading the whole file a full-screen editor shows when
+        /// its connection can read it back.
+        TranslateTerminalBuffer,
+        /// Switch between the two terminals used most recently.
+        SwitchToRecentTerminal,
         /// Paste the clipboard into the active terminal.
         PasteTerminal,
         /// Select all of the active terminal's text, the scrollback with it.
@@ -431,6 +440,8 @@ id_actions! {
 
     /// Close one editor tab, asking first when it has unsaved changes.
     CloseEditor(EditorId);
+    /// Translate the whole open document into the configured target language.
+    TranslateEditor(EditorId);
     /// Open the dialog that gives one SFTP tab its own title.
     RenameExplorer(ExplorerId);
 
@@ -669,6 +680,10 @@ pub struct EnterCommand {
     pub command: String,
     pub run: bool,
 }
+
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = shellrs, no_json)]
+pub struct TranslationAction(pub TranslationCommand);
 
 /// One tab of the center area, by the identity of what it shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

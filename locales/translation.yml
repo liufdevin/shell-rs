@@ -1,0 +1,257 @@
+_version: 2
+
+translation.title:
+  zh-CN: 翻译
+  en: Translation
+translation.dictionary:
+  zh-CN: 词典释义
+  en: Dictionary definitions
+translation.translate_selection:
+  zh-CN: 翻译选中文本
+  en: Translate selection
+translation.close:
+  zh-CN: 关闭
+  en: Close
+translation.copy:
+  zh-CN: 复制译文
+  en: Copy translation
+translation.retry:
+  zh-CN: 重试
+  en: Retry
+translation.document.title:
+  zh-CN: "翻译整篇文档 · %{name}"
+  en: "Translate document · %{name}"
+translation.document.action:
+  zh-CN: 翻译全文
+  en: Translate document
+translation.document.progress:
+  zh-CN: "正在翻译 %{completed}/%{total} 个段落…"
+  en: "Translating %{completed} of %{total} sections…"
+translation.document.ready:
+  zh-CN: "翻译完成，共 %{count} 个段落。"
+  en: "Translation complete: %{count} sections."
+translation.document.failed:
+  zh-CN: "翻译在 %{completed}/%{total} 个段落处停止：%{error}"
+  en: "Translation stopped at section %{completed} of %{total}: %{error}"
+translation.document.copy:
+  zh-CN: 复制译文
+  en: Copy translation
+translation.terminal.title:
+  zh-CN: 终端翻译
+  en: Terminal translation
+translation.terminal.action:
+  zh-CN: 翻译终端内容
+  en: Translate terminal content
+translation.terminal.tooltip:
+  zh-CN: 翻译当前屏幕或最近输出，并在右侧显示译文
+  en: Translate the current screen or recent output beside the terminal
+translation.terminal.reading_file:
+  zh-CN: "正在读取文件 %{name}…"
+  en: "Reading %{name}…"
+translation.terminal.file_source:
+  zh-CN: "文件 %{name}（磁盘版本）"
+  en: "File %{name} (saved on disk)"
+translation.terminal.screen_source:
+  zh-CN: 当前屏幕
+  en: Current screen
+translation.terminal.screen_after_file_source:
+  zh-CN: 当前屏幕（未能读取文件）
+  en: Current screen (file could not be read)
+translation.terminal.history_source:
+  zh-CN: 最近输出
+  en: Recent output
+translation.terminal.screen_hint:
+  zh-CN: 全屏程序只提供当前屏幕；滚动后再次翻译可查看其余部分。
+  en: A full-screen program exposes only the current screen; scroll and translate again for the rest.
+translation.terminal.screen_after_file_hint:
+  zh-CN: 未能读取 vi 正在编辑的文件全文，已回退为当前屏幕；滚动后再次翻译可查看其余部分。
+  en: Could not read the file vi is editing, so this translation covers the current screen. Scroll and translate again for the rest.
+translation.terminal.file_hint:
+  zh-CN: 翻译的是磁盘上保存的版本，未保存的修改不包含在内。
+  en: This translates the saved file on disk; unsaved changes are not included.
+translation.terminal.empty:
+  zh-CN: 终端中没有可翻译的文字。
+  en: There is no text to translate in the terminal.
+translation.terminal.ready:
+  zh-CN: "翻译完成，共 %{count} 个段落。"
+  en: "Translation complete: %{count} sections."
+translation.terminal.too_long:
+  zh-CN: "要翻译的内容超过 %{limit} 字节，请缩小范围后重试。"
+  en: "The content to translate is over %{limit} bytes. Reduce it and try again."
+translation.loading:
+  zh-CN: 正在翻译…
+  en: Translating…
+translation.provider.google_web:
+  zh-CN: Google 翻译（免密钥，实验性）
+  en: Google Translate (no key, experimental)
+translation.provider.youdao_dictionary:
+  zh-CN: 有道词典（免密钥，实验性）
+  en: Youdao Dictionary (no key, experimental)
+translation.provider.baidu:
+  zh-CN: 百度翻译 API
+  en: Baidu Translate API
+translation.provider.youdao:
+  zh-CN: 有道智云翻译 API
+  en: Youdao Cloud Translation API
+translation.provider.deepl_web:
+  zh-CN: DeepL（免密钥，实验性）
+  en: DeepL (no key, experimental)
+translation.language.auto:
+  zh-CN: 自动检测
+  en: Detect automatically
+translation.language.zh:
+  zh-CN: 简体中文
+  en: Chinese (Simplified)
+translation.language.zh_tw:
+  zh-CN: 繁体中文
+  en: Chinese (Traditional)
+translation.language.en:
+  zh-CN: 英语
+  en: English
+translation.language.ja:
+  zh-CN: 日语
+  en: Japanese
+translation.language.ko:
+  zh-CN: 韩语
+  en: Korean
+translation.language.de:
+  zh-CN: 德语
+  en: German
+translation.language.fr:
+  zh-CN: 法语
+  en: French
+translation.language.es:
+  zh-CN: 西班牙语
+  en: Spanish
+translation.language.ru:
+  zh-CN: 俄语
+  en: Russian
+translation.settings.title:
+  zh-CN: 翻译
+  en: Translation
+translation.settings.access:
+  zh-CN: 翻译服务
+  en: Translation service
+translation.settings.enabled:
+  zh-CN: 启用翻译
+  en: Enable translation
+translation.settings.privacy:
+  zh-CN: 默认关闭。启用后，仅在按下翻译快捷键或选择右键菜单时，将选中文本、终端内容或编辑器中的文档发送到所选服务。原文和译文不保存到磁盘。
+  en: Off by default. Selected text, terminal content, or an editor document is sent to your chosen service only when you use a translation command. Source text and translations are not saved to disk.
+translation.settings.provider:
+  zh-CN: 翻译服务
+  en: Translation service
+translation.settings.experimental:
+  zh-CN: 免密钥方式使用网页接口，可能受网络、限流或接口变更影响。不会自动切换其他服务。
+  en: Services without keys use web endpoints that may change or be rate limited. Network access is required. Requests never fall back to another service automatically.
+translation.settings.languages:
+  zh-CN: 语言
+  en: Languages
+translation.settings.source:
+  zh-CN: 源语言
+  en: Source language
+translation.settings.target:
+  zh-CN: 目标语言
+  en: Target language
+translation.settings.credentials:
+  zh-CN: 官方 API 凭据
+  en: Official API credentials
+translation.settings.configure:
+  zh-CN: 配置凭据…
+  en: Configure credentials…
+translation.settings.credentials_title:
+  zh-CN: "配置 %{provider}"
+  en: "Configure %{provider}"
+translation.settings.app_id:
+  zh-CN: 应用 ID
+  en: Application ID
+translation.settings.api_key:
+  zh-CN: 应用密钥 / API Key
+  en: Application secret / API key
+translation.settings.keychain:
+  zh-CN: 使用你自己的服务账号。凭据仅保存在本机系统钥匙串，不写入设置文件，也不参与同步。DeepL 免密钥方式使用其客户端公开接口，DeepL API Pro 使用你自己的密钥。
+  en: Use your own service account. Credentials stay in this device’s system keychain, outside settings and sync. The keyless DeepL option uses its public client endpoint; DeepL API Pro uses your own key.
+translation.settings.loading:
+  zh-CN: 正在读取已保存的凭据…
+  en: Reading saved credentials…
+translation.settings.clear_credentials:
+  zh-CN: 清除已保存的凭据
+  en: Clear saved credentials
+translation.settings.usage:
+  zh-CN: 使用方式
+  en: Usage
+translation.settings.usage_description:
+  zh-CN: 在终端选中文字后使用快捷键或右键菜单可翻译选中文本；使用「翻译终端内容」可把当前屏幕、最近输出或 vi 正在编辑的文件显示在右侧分屏对照。编辑器工具栏或标签菜单的「翻译全文」翻译整篇文档。终端翻译结果可直接选择和复制。可在「键盘快捷键」中更改或禁用这些快捷键。
+  en: Select terminal text and use the shortcut or context menu to translate it. Translate terminal content shows the current screen, recent output, or the file a vi session is editing beside the terminal. Translate document in an editor toolbar or tab menu translates a whole file. Terminal translations can be selected and copied. Change or disable these shortcuts under Keyboard shortcuts.
+translation.settings.shortcut:
+  zh-CN: "翻译选中文本：%{keys}"
+  en: "Translate selection: %{keys}"
+translation.settings.terminal_shortcut:
+  zh-CN: "翻译终端内容：%{keys}"
+  en: "Translate terminal content: %{keys}"
+translation.settings.dictionary_hint:
+  zh-CN: 有道词典提供中英词语释义，适合查单词和短语，不支持任意语言的长段翻译。目标语言请选择简体中文或英语；翻译多行日志请使用其他服务。
+  en: Youdao Dictionary provides Chinese–English definitions for words and short phrases. Choose Simplified Chinese or English as the target. Use another service for multiline logs or other languages.
+translation.error.empty:
+  zh-CN: 请先在终端中选中要翻译的文字。
+  en: Select some terminal text to translate first.
+translation.error.disabled:
+  zh-CN: 翻译尚未启用，可在「设置 → 翻译」中开启。
+  en: Translation is disabled. Enable it under Settings → Translation.
+translation.error.too_long:
+  zh-CN: "选中文本过长，请缩小到 %{limit} 字节以内。"
+  en: "The selection is too long. Select at most %{limit} bytes."
+translation.error.provider_limit:
+  zh-CN: "这段文字超过所选服务的单次上限 %{limit} 个字符，请缩小选区。"
+  en: "This text exceeds the selected service’s %{limit}-character limit. Select less text."
+translation.error.credentials:
+  zh-CN: 请在「设置 → 翻译」中配置完整的应用 ID 和密钥；仅需 API Key 的服务可以不填应用 ID。
+  en: Configure the required credentials under Settings → Translation. Services that only need an API key do not require an application ID.
+translation.error.stored_credentials:
+  zh-CN: 无法读取保存的翻译凭据，请重新配置。
+  en: Could not read the saved translation credentials. Configure them again.
+translation.error.language:
+  zh-CN: 当前服务不支持所选语言方向。有道词典的目标语言仅支持简体中文和英语。
+  en: This service does not support the selected language direction. Youdao Dictionary supports only Simplified Chinese and English targets.
+translation.error.dictionary_query:
+  zh-CN: 有道词典适合查单词和短语，请选中单行、128 个字符以内的文字，或换用翻译服务。
+  en: Youdao Dictionary is for words and short phrases. Select a single line of at most 128 characters, or choose a translation service.
+translation.error.document_unsupported:
+  zh-CN: 有道词典不能翻译整篇文章，请在「设置 → 翻译」改用翻译服务。
+  en: Youdao Dictionary cannot translate whole documents. Choose a translation service under Settings → Translation.
+translation.error.document_too_long:
+  zh-CN: "文档过长，请缩小到 %{limit} 字节以内。"
+  en: "The document is too long. Choose a file of at most %{limit} bytes."
+translation.error.no_result:
+  zh-CN: 没有找到所选语言方向的翻译或释义，请更换服务或目标语言。
+  en: No translation or definition was found for this language direction. Try another service or target language.
+translation.error.network:
+  zh-CN: 无法连接翻译服务，请检查网络和系统代理后重试。
+  en: Could not reach the translation service. Check your network and system proxy, then retry.
+translation.error.timeout:
+  zh-CN: 翻译请求超时，请稍后重试。
+  en: The translation request timed out. Try again later.
+translation.error.rate_limited:
+  zh-CN: 翻译请求过于频繁，请稍后重试。
+  en: The translation service is rate limiting requests. Try again later.
+translation.error.authentication:
+  zh-CN: 翻译服务拒绝了凭据，请检查应用 ID、密钥和 API 开通状态。
+  en: The translation service rejected the credentials. Check the application ID, key, and API access.
+translation.error.quota:
+  zh-CN: 翻译服务额度不足，请检查账号用量和余额。
+  en: The translation service quota is exhausted. Check your account usage and balance.
+translation.error.http:
+  zh-CN: "翻译服务返回 HTTP %{status}，请稍后重试。"
+  en: "The translation service returned HTTP %{status}. Try again later."
+translation.error.service:
+  zh-CN: "翻译服务返回错误码 %{code}，请检查服务配置。"
+  en: "The translation service returned error %{code}. Check its configuration."
+translation.error.response:
+  zh-CN: 无法识别翻译服务的响应，接口可能已变更。
+  en: Could not read the service response. Its endpoint may have changed.
+translation.error.cancelled:
+  zh-CN: 翻译已取消。
+  en: Translation cancelled.
+translation.error.busy:
+  zh-CN: 请等待上一次请求结束后重试。
+  en: Wait for the previous request to finish, then retry.

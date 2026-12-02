@@ -63,6 +63,15 @@ app.shortcut.quit:
 app.shortcut.duplicate_active_terminal:
   zh-CN: 复制当前会话
   en: Duplicate current terminal
+app.shortcut.switch_to_recent_terminal:
+  zh-CN: 切换到上次使用的终端
+  en: Switch to previous terminal
+app.shortcut.translate_selection:
+  zh-CN: 翻译选中文本
+  en: Translate selection
+app.shortcut.translate_terminal:
+  zh-CN: 翻译终端内容
+  en: Translate terminal content
 app.shortcut.close_tab:
   zh-CN: 关闭标签
   en: Close tab

@@ -53,6 +53,7 @@ mod terminal_groups;
 mod terminal_resize;
 mod tmux;
 mod transfer;
+mod translation;
 mod update;
 mod utilities;
 mod workspace;

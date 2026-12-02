@@ -228,6 +228,9 @@ terminal.find.next:
 terminal.find.close:
   zh-CN: 关闭（Esc）
   en: Close (Esc)
+terminal.find.options:
+  zh-CN: 查找选项
+  en: Find options
 terminal.find.no_results:
   zh-CN: 无结果
   en: No results

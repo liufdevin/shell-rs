@@ -20,7 +20,7 @@ use crate::app::{
     DeleteTerminalLog, DisconnectTerminal, DuplicateTerminal, EditHost, ManageSerialDebug,
     OpenExplorer, ReconnectTerminal, RenameTerminal, RevealHost, SendBreak, SendSerialHex,
     SerialBackspaceChoice, SetSerialBackspace, StopCommandGroup, ToggleSerialReceiveHex,
-    ToggleSerialSendHex,
+    ToggleSerialSendHex, TranslateTerminalBuffer,
 };
 use crate::connection::{ConnectionPrompt, ConnectionPromptReply};
 use crate::host::{ConnectionState, Host, HostConnection, HostId, HostOs, HostStore, ProtocolKind};
@@ -887,6 +887,18 @@ impl Panel for TerminalPanel {
         let host_id = self.host_id;
         let terminal_id = self.id;
         let reconnect_dispatch = self.focus_handle(cx);
+        let translation_dispatch = self.focus_handle(cx);
+        let translation = cx
+            .try_global::<crate::translation::TranslationEnabled>()
+            .is_some_and(|enabled| enabled.0)
+            .then(|| {
+                Button::new(("translate-terminal", terminal_id.0))
+                    .icon(Icon::new(CatalogIcon::Languages))
+                    .tooltip(t!("translation.terminal.tooltip"))
+                    .on_click(move |_, window, cx| {
+                        translation_dispatch.dispatch_action(&TranslateTerminalBuffer, window, cx)
+                    })
+            });
         // SFTP is a new connection to the host as it is now: none once it
         // is gone or no longer an SSH host.
         let offers_sftp = self
@@ -909,7 +921,13 @@ impl Panel for TerminalPanel {
             .on_click(move |_, window, cx| {
                 reconnect_dispatch.dispatch_action(&ReconnectTerminal(terminal_id), window, cx)
             });
-        Some(sftp.into_iter().chain([reconnect]).collect())
+        Some(
+            translation
+                .into_iter()
+                .chain(sftp)
+                .chain([reconnect])
+                .collect(),
+        )
     }
 
     fn dropdown_menu(

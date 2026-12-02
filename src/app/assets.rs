@@ -64,6 +64,7 @@ icon_assets!(
         Monitor,
         AppWindow,
         Keyboard,
+        Languages,
         RotateCcw,
         Network,
         Boxes,

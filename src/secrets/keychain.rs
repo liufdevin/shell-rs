@@ -46,6 +46,14 @@ impl KeychainSecretStore {
             .set_password(value)
             .map_err(|error| describe(Action::Write, error))
     }
+
+    /// Remove a shared application record. Blocking, like the SecretStore API.
+    pub(crate) fn delete_account(account: &str) -> Result<()> {
+        match Self::account_entry(account)?.delete_credential() {
+            Ok(()) | Err(Error::NoEntry) => Ok(()),
+            Err(error) => Err(describe(Action::Delete, error)),
+        }
+    }
 }
 
 impl Default for KeychainSecretStore {

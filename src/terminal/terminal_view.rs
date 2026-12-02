@@ -16,9 +16,11 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants as _},
     h_flex,
     input::{Input, InputEvent, InputState},
-    menu::PopupMenu,
+    menu::{DropdownMenu as _, PopupMenu},
     notification::Notification,
+    resizable::{ResizableState, h_resizable, resizable_panel},
     scroll::{ScrollableElement as _, Scrollbar},
+    spinner::Spinner,
     tooltip::Tooltip,
     v_flex,
 };
@@ -29,11 +31,15 @@ use unicode_width::UnicodeWidthChar as _;
 use crate::app::{
     CatalogIcon, ClearTerminal, CopyTerminal, CopyTerminalFindResults, DismissTerminalFind,
     FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, PasteTerminal, SelectAllTerminal,
-    ShowTool, ToggleComposePane, ToggleTerminalFindOption, ToolKind, ZoomTerminalIn,
-    ZoomTerminalOut,
+    ShowTool, ToggleComposePane, ToggleTerminalFindOption, ToolKind, TranslateSelection,
+    TranslateTerminalBuffer, ZoomTerminalIn, ZoomTerminalOut,
 };
 use crate::connection::{ConnectionPromptReply, Latency};
 use crate::i18n::{UiLocale, t};
+use crate::translation::{
+    Settings as TranslationSettings, SharedCredentialStore, TerminalTranslationEvent,
+    TerminalTranslationView, Translator,
+};
 
 use super::box_drawing::{self, CellMetrics};
 use super::font;
@@ -68,6 +74,10 @@ pub(super) struct TerminalPresentation {
 /// A full search of a long scrollback takes a frame or more, so it waits for
 /// the query to settle rather than running on every keystroke.
 const FIND_DEBOUNCE: Duration = Duration::from_millis(80);
+
+/// How many rows of output a terminal translation takes from the scrollback.
+/// Full-screen programs have no scrollback, so their current screen is all.
+const TRANSLATION_SCREEN_LINES: usize = 10_000;
 
 /// How long the pointer rests on a link before its address shows.
 const LINK_TOOLTIP_DELAY: Duration = Duration::from_millis(500);
@@ -386,6 +396,16 @@ pub struct TerminalView {
     /// terminal starts again: keys queued meanwhile do not act twice.
     reconnect_pending: bool,
     find: Option<FindBar>,
+    /// The translated side of this terminal's split, when it is open.
+    translation: Option<Entity<TerminalTranslationView>>,
+    translation_subscription: Option<Subscription>,
+    /// Reads the file a full-screen editor shows before the translation starts.
+    translation_file_task: Option<Task<()>>,
+    translation_split: Entity<ResizableState>,
+    translation_split_id: ElementId,
+    translation_id: SharedString,
+    /// Counts opened translations so a stale file read cannot replace a new one.
+    translation_generation: u64,
     /// Whether this terminal can open the right-sidebar Processes tool.
     offers_processes: bool,
     /// Shown when `htop`'s per-CPU meters fill the screen and hide processes.
@@ -636,8 +656,13 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let element_id = element_id.into();
+        let translation_id: SharedString = format!("terminal-translation-{element_id}").into();
+        let translation_split_id: ElementId =
+            format!("terminal-translation-split-{element_id}").into();
         let engine = cx.new(|cx| TerminalEngine::new_connection(factory, options, cx));
         let focus_handle = cx.focus_handle();
+        let translation_split = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
             cx.observe(&engine, |this, engine, cx| {
                 let engine = engine.read(cx);
@@ -769,7 +794,7 @@ impl TerminalView {
             tab_activated: false,
             unread_output: false,
             received_output_revision: (1, 0),
-            element_id: element_id.into(),
+            element_id,
             label: Rc::new(label),
             focus_handle,
             focus_window: window.window_handle().window_id(),
@@ -792,6 +817,13 @@ impl TerminalView {
             close_action: None,
             reconnect_pending: false,
             find: None,
+            translation: None,
+            translation_subscription: None,
+            translation_file_task: None,
+            translation_split,
+            translation_split_id,
+            translation_id,
+            translation_generation: 0,
             offers_processes: false,
             htop_hint_visible: false,
             htop_hint_dismissed: false,
@@ -1470,6 +1502,144 @@ impl TerminalView {
             .visible_text()
     }
 
+    /// The translated side of this terminal's split, if it is open.
+    pub fn has_terminal_translation(&self) -> bool {
+        self.translation.is_some()
+    }
+
+    /// The translated text, for tests and for callers that need what the
+    /// split shows without reading the rendered tree.
+    pub fn terminal_translation_text(&self, cx: &App) -> Option<String> {
+        self.translation
+            .as_ref()
+            .map(|translation| translation.read(cx).text())
+    }
+
+    /// The stable element ID of the split's translation side.
+    pub fn terminal_translation_element_id(&self) -> ElementId {
+        ElementId::from((
+            ElementId::from("terminal-translation"),
+            self.translation_id.clone(),
+        ))
+    }
+
+    /// Translate the current screen or recent output beside the terminal.
+    /// A full-screen editor's file is read back over the terminal's own
+    /// connection when possible, so `vi` shows the whole document rather
+    /// than only the rows on screen.
+    pub fn show_terminal_translation(
+        &mut self,
+        settings: TranslationSettings,
+        translator: std::sync::Arc<dyn Translator>,
+        credentials: SharedCredentialStore,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let captured = self.engine.read(cx).recent_text(TRANSLATION_SCREEN_LINES);
+        let can_read_file = settings.provider != crate::translation::Provider::YoudaoDictionary;
+        self.close_terminal_translation(cx);
+        let translation_id = self.translation_id.clone();
+        let translation = cx.new(|_| {
+            TerminalTranslationView::new(translation_id, settings, translator, credentials, window)
+        });
+        let subscription = cx.subscribe_in(
+            &translation,
+            window,
+            |_this, _, event: &TerminalTranslationEvent, window, cx| {
+                if matches!(event, TerminalTranslationEvent::Closed) {
+                    cx.defer_in(window, |this, window, cx| {
+                        this.close_terminal_translation(cx);
+                        window.focus(&this.focus_handle, cx);
+                    });
+                }
+            },
+        );
+        self.translation = Some(translation.clone());
+        self.translation_subscription = Some(subscription);
+
+        if captured.text.trim().is_empty() {
+            translation.update(cx, |translation, cx| {
+                translation.begin(
+                    String::new(),
+                    crate::translation::TerminalTranslationSource::Screen,
+                    window,
+                    cx,
+                )
+            });
+            return;
+        }
+
+        let file = (captured.full_screen && can_read_file)
+            .then(|| super::vi_file::vi_file_name(&captured.text))
+            .flatten();
+        if let Some(name) = file {
+            let directory = self.directory(cx);
+            if let Some(command) = super::vi_file::vi_file_command(&name, directory.as_ref())
+                && let Some(reply) = self.exec(command, cx)
+            {
+                translation.update(cx, |translation, cx| {
+                    translation.reading_file(name.clone(), cx)
+                });
+                let generation = self.translation_generation;
+                let screen = captured.text.clone();
+                let pane = translation.downgrade();
+                self.translation_file_task = Some(cx.spawn_in(window, async move |this, cx| {
+                    let answer = super::exec_answer(reply, cx).await;
+                    let file_text = answer
+                        .and_then(|result| result.ok())
+                        .filter(|text| !text.trim().is_empty());
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.translation_generation != generation {
+                            return;
+                        }
+                        let Some(pane) = pane.upgrade() else {
+                            return;
+                        };
+                        if let Some(text) = file_text {
+                            pane.update(cx, |pane, cx| {
+                                pane.begin(
+                                    text,
+                                    crate::translation::TerminalTranslationSource::File {
+                                        name: name.clone().into(),
+                                    },
+                                    window,
+                                    cx,
+                                )
+                            });
+                        } else {
+                            pane.update(cx, |pane, cx| {
+                                pane.begin(
+                                    screen.clone(),
+                                    crate::translation::TerminalTranslationSource::ScreenAfterFile,
+                                    window,
+                                    cx,
+                                )
+                            });
+                        }
+                    });
+                }));
+                return;
+            }
+        }
+
+        let source = if captured.full_screen {
+            crate::translation::TerminalTranslationSource::Screen
+        } else {
+            crate::translation::TerminalTranslationSource::History
+        };
+        translation.update(cx, |translation, cx| {
+            translation.begin(captured.text, source, window, cx)
+        });
+    }
+
+    fn close_terminal_translation(&mut self, cx: &mut Context<Self>) {
+        self.translation_generation = self.translation_generation.wrapping_add(1);
+        self.translation = None;
+        self.translation_subscription.take();
+        self.translation_file_task = None;
+        cx.notify();
+    }
+
     pub(crate) fn set_connection_encoding(
         &self,
         encoding: crate::host::TerminalEncoding,
@@ -1491,6 +1661,14 @@ impl TerminalView {
         };
         cx.write_to_clipboard(ClipboardItem::new_string(text));
         true
+    }
+
+    /// What is selected, without changing the clipboard.
+    pub fn selection_text(&self, cx: &App) -> Option<String> {
+        self.engine
+            .read(cx)
+            .selection_text()
+            .filter(|text| !text.is_empty())
     }
 
     /// Select all the text, the scrollback with it. With 选中复制 on, it
@@ -2206,6 +2384,9 @@ impl TerminalView {
         let compose_shown = cx
             .try_global::<ComposePaneShown>()
             .is_some_and(|shown| shown.0);
+        let translation_enabled = cx
+            .try_global::<crate::translation::TranslationEnabled>()
+            .is_some_and(|enabled| enabled.0);
         let menu = PopupMenu::build(window, cx, move |menu, _, cx| {
             let menu = menu
                 .action_context(action_context)
@@ -2218,6 +2399,20 @@ impl TerminalView {
             let menu = match &owner_items {
                 Some(items) => (items.copy)(menu, cx),
                 None => menu,
+            };
+            let menu = if translation_enabled {
+                menu.menu_with_disabled(
+                    t!("translation.translate_selection"),
+                    Box::new(TranslateSelection),
+                    !has_selection,
+                )
+                .menu_with_icon(
+                    t!("translation.terminal.action"),
+                    Icon::new(CatalogIcon::Languages),
+                    Box::new(TranslateTerminalBuffer),
+                )
+            } else {
+                menu
             };
             let menu = menu
                 .menu_with_icon_and_disabled(
@@ -2553,12 +2748,15 @@ impl Render for TerminalView {
                 },
             );
 
-        // The find bar is the terminal's sibling, not its child: keys typed
-        // into it must not bubble to the terminal's key handler, which would
-        // send them to the shell (and Tab would hit `SendTab`).
-        div()
+        // The find bar takes its own row above the grid: keys typed into it
+        // must not bubble to the terminal's key handler, which would send
+        // them to the shell, and it must not cover terminal output.
+        let terminal_body = div()
             .relative()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
             .p_2()
             // The margin and the part of a cell the grid does not fill are
             // the terminal's too.
@@ -2618,14 +2816,7 @@ impl Render for TerminalView {
                 if find.matching_lines {
                     container.child(self.render_filtered_logs(find, cx))
                 } else {
-                    container.child(
-                        div()
-                            .absolute()
-                            .top_2()
-                            .left_2()
-                            .right_2()
-                            .child(self.render_find_bar(find, cx)),
-                    )
+                    container
                 }
             })
             .when(
@@ -2640,7 +2831,36 @@ impl Render for TerminalView {
                             .child(self.render_htop_hint(cx)),
                     )
                 },
-            )
+            );
+
+        let terminal_column = v_flex()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .when_some(self.find.as_ref(), |container, find| {
+                container.child(self.render_find_bar(find, window, cx))
+            })
+            .child(terminal_body);
+
+        if let Some(translation) = &self.translation {
+            h_resizable(self.translation_split_id.clone())
+                .with_state(&self.translation_split)
+                .child(
+                    resizable_panel()
+                        .flex_basis(relative(0.58))
+                        .size_range(px(280.)..Pixels::MAX)
+                        .child(terminal_column),
+                )
+                .child(
+                    resizable_panel()
+                        .flex_basis(relative(0.42))
+                        .size_range(px(260.)..Pixels::MAX)
+                        .child(translation.clone()),
+                )
+                .into_any_element()
+        } else {
+            terminal_column.into_any_element()
+        }
     }
 }
 
@@ -2795,7 +3015,7 @@ impl TerminalView {
             )
     }
 
-    fn render_find_bar(&self, find: &FindBar, cx: &App) -> impl IntoElement {
+    fn render_find_bar(&self, find: &FindBar, window: &Window, cx: &App) -> impl IntoElement {
         let has_query = !find.input.read(cx).value().is_empty();
         let error = self
             .engine
@@ -2814,6 +3034,15 @@ impl TerminalView {
                 .filter(|_| has_query && find.pending.is_none())
         };
         let navigate = position.is_some_and(|position| position.total() > 0);
+        let compact = self.viewport.is_none_or(|viewport| {
+            viewport.geometry.bounds.size.width
+                < window.rem_size() * if find.matching_lines { 36. } else { 28. }
+        });
+        let action_context = find.input.read(cx).focus_handle(cx);
+        let options = find.options;
+        let matching_lines = find.matching_lines;
+        let paused = find.paused;
+        let has_results = !find.results.lines.is_empty();
         let controls = h_flex()
             .w_full()
             .gap_1()
@@ -2828,6 +3057,11 @@ impl TerminalView {
             )
             .when_some(position, |bar, position| {
                 let label = position.label();
+                let visible_label = if compact && position.total() == 0 {
+                    "0/0".into()
+                } else {
+                    label.clone()
+                };
                 bar.child(
                     div()
                         .id("terminal-find-count")
@@ -2836,7 +3070,7 @@ impl TerminalView {
                         .flex_none()
                         .text_xs()
                         .text_color(cx.theme().muted_foreground)
-                        .child(label),
+                        .child(visible_label),
                 )
             })
             .when(loading, |bar| {
@@ -2844,15 +3078,172 @@ impl TerminalView {
                     div()
                         .id("terminal-find-loading")
                         .test_support()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(t!("terminal.find.loading")),
+                        .flex_none()
+                        .aria_label(t!("terminal.find.loading"))
+                        .child(Spinner::new().xsmall()),
+                )
+            })
+            .when(!compact, |bar| {
+                bar.child(
+                    Button::new("terminal-find-regex")
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .label(".*")
+                        .accessibility_label(t!("terminal.find.regex"))
+                        .tooltip(t!("terminal.find.regex"))
+                        .selected(options.regex)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(ToggleTerminalFindOption(TerminalFindOption::Regex)),
+                                cx,
+                            )
+                        }),
+                )
+                .child(
+                    Button::new("terminal-find-case")
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .label("Aa")
+                        .accessibility_label(t!("terminal.find.case_sensitive"))
+                        .tooltip(t!("terminal.find.case_sensitive"))
+                        .selected(options.case_sensitive)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(ToggleTerminalFindOption(
+                                    TerminalFindOption::CaseSensitive,
+                                )),
+                                cx,
+                            )
+                        }),
+                )
+                .child(
+                    Button::new("terminal-find-lines")
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .icon(CatalogIcon::ListFilter)
+                        .accessibility_label(t!("terminal.find.matching_lines"))
+                        .tooltip(t!("terminal.find.matching_lines"))
+                        .selected(matching_lines)
+                        .on_click(|_, window, cx| {
+                            window.dispatch_action(
+                                Box::new(ToggleTerminalFindOption(
+                                    TerminalFindOption::MatchingLines,
+                                )),
+                                cx,
+                            )
+                        }),
+                )
+                .when(matching_lines, |bar| {
+                    bar.child(
+                        Button::new("terminal-find-pause")
+                            .ghost()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .selected(paused)
+                            .label(if paused {
+                                t!("terminal.find.resume")
+                            } else {
+                                t!("terminal.find.pause")
+                            })
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(ToggleTerminalFindOption(TerminalFindOption::Pause)),
+                                    cx,
+                                )
+                            }),
+                    )
+                    .child(
+                        Button::new("terminal-find-copy-results")
+                            .ghost()
+                            .xsmall()
+                            .flex_shrink_0()
+                            .icon(IconName::Copy)
+                            .accessibility_label(t!("terminal.find.copy_results"))
+                            .tooltip(t!("terminal.find.copy_results"))
+                            .disabled(find.results.lines.is_empty())
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(Box::new(CopyTerminalFindResults), cx)
+                            }),
+                    )
+                })
+            })
+            .when(compact, |bar| {
+                bar.child(
+                    Button::new("terminal-find-options")
+                        .ghost()
+                        .xsmall()
+                        .flex_shrink_0()
+                        .icon(IconName::Ellipsis)
+                        .accessibility_label(t!("terminal.find.options"))
+                        .tooltip(t!("terminal.find.options"))
+                        .selected(options.regex || options.case_sensitive || matching_lines)
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                            let menu = menu
+                                .action_context(action_context.clone())
+                                .menu_with_check(
+                                    t!("terminal.find.regex"),
+                                    options.regex,
+                                    Box::new(ToggleTerminalFindOption(TerminalFindOption::Regex)),
+                                )
+                                .menu_with_check(
+                                    t!("terminal.find.case_sensitive"),
+                                    options.case_sensitive,
+                                    Box::new(ToggleTerminalFindOption(
+                                        TerminalFindOption::CaseSensitive,
+                                    )),
+                                )
+                                .menu_with_check(
+                                    t!("terminal.find.matching_lines"),
+                                    matching_lines,
+                                    Box::new(ToggleTerminalFindOption(
+                                        TerminalFindOption::MatchingLines,
+                                    )),
+                                );
+                            if matching_lines {
+                                menu.separator()
+                                    .menu_with_check(
+                                        if paused {
+                                            t!("terminal.find.resume")
+                                        } else {
+                                            t!("terminal.find.pause")
+                                        },
+                                        paused,
+                                        Box::new(ToggleTerminalFindOption(
+                                            TerminalFindOption::Pause,
+                                        )),
+                                    )
+                                    .menu_with_disabled(
+                                        t!("terminal.find.copy_results"),
+                                        Box::new(CopyTerminalFindResults),
+                                        !has_results,
+                                    )
+                            } else {
+                                menu
+                            }
+                        }),
+                )
+            })
+            .when_some(error, |bar, error| {
+                let message = t!("terminal.find.invalid_regex");
+                bar.child(
+                    div()
+                        .id("terminal-find-error")
+                        .test_support()
+                        .flex_none()
+                        .aria_label(message)
+                        .child(Icon::new(IconName::Info).small())
+                        .text_color(cx.theme().danger)
+                        .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx)),
                 )
             })
             .child(
                 Button::new("terminal-find-previous")
                     .ghost()
                     .xsmall()
+                    .flex_shrink_0()
                     .icon(IconName::ChevronUp)
                     .tooltip(t!("terminal.find.previous"))
                     .disabled(!navigate)
@@ -2864,6 +3255,7 @@ impl TerminalView {
                 Button::new("terminal-find-next")
                     .ghost()
                     .xsmall()
+                    .flex_shrink_0()
                     .icon(IconName::ChevronDown)
                     .tooltip(t!("terminal.find.next"))
                     .disabled(!navigate)
@@ -2875,6 +3267,7 @@ impl TerminalView {
                 Button::new("terminal-find-close")
                     .ghost()
                     .xsmall()
+                    .flex_shrink_0()
                     .icon(IconName::Close)
                     .tooltip(t!("terminal.find.close"))
                     .on_click(|_, window, cx| {
@@ -2882,105 +3275,19 @@ impl TerminalView {
                     }),
             );
         v_flex()
+            .id("terminal-find-bar")
+            .test_support()
             .key_context(TERMINAL_FIND_KEY_CONTEXT)
-            // Keep the terminal underneath from taking clicks on the bar,
-            // which would move focus and start a selection there.
             .occlude()
             .w_full()
+            .min_w_0()
             .flex_shrink_0()
-            .gap_1()
-            .p_1()
-            .bg(cx.theme().popover)
-            .border_1()
+            .px_2()
+            .py_1()
+            .bg(cx.theme().background)
+            .border_b_1()
             .border_color(cx.theme().border)
-            .rounded(cx.theme().radius)
-            .shadow_md()
             .child(controls)
-            .child(
-                h_flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(
-                        [
-                            (
-                                "terminal-find-regex",
-                                TerminalFindOption::Regex,
-                                t!("terminal.find.regex"),
-                                find.options.regex,
-                            ),
-                            (
-                                "terminal-find-case",
-                                TerminalFindOption::CaseSensitive,
-                                t!("terminal.find.case_sensitive"),
-                                find.options.case_sensitive,
-                            ),
-                            (
-                                "terminal-find-lines",
-                                TerminalFindOption::MatchingLines,
-                                t!("terminal.find.matching_lines"),
-                                find.matching_lines,
-                            ),
-                        ]
-                        .into_iter()
-                        .map(|(id, option, label, selected)| {
-                            Button::new(id)
-                                .ghost()
-                                .xsmall()
-                                .label(label)
-                                .selected(selected)
-                                .on_click(move |_, window, cx| {
-                                    window.dispatch_action(
-                                        Box::new(ToggleTerminalFindOption(option)),
-                                        cx,
-                                    )
-                                })
-                        }),
-                    )
-                    .when(find.matching_lines, |bar| {
-                        bar.child(
-                            Button::new("terminal-find-pause")
-                                .ghost()
-                                .xsmall()
-                                .selected(find.paused)
-                                .label(if find.paused {
-                                    t!("terminal.find.resume")
-                                } else {
-                                    t!("terminal.find.pause")
-                                })
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(
-                                        Box::new(ToggleTerminalFindOption(
-                                            TerminalFindOption::Pause,
-                                        )),
-                                        cx,
-                                    )
-                                }),
-                        )
-                        .child(
-                            Button::new("terminal-find-copy-results")
-                                .ghost()
-                                .xsmall()
-                                .label(t!("terminal.find.copy_results"))
-                                .disabled(find.results.lines.is_empty())
-                                .on_click(|_, window, cx| {
-                                    window.dispatch_action(Box::new(CopyTerminalFindResults), cx)
-                                }),
-                        )
-                    }),
-            )
-            .when_some(error, |bar, error| {
-                let message = t!("terminal.find.invalid_regex");
-                bar.child(
-                    div()
-                        .id("terminal-find-error")
-                        .test_support()
-                        .aria_label(message.clone())
-                        .text_xs()
-                        .text_color(cx.theme().danger)
-                        .child(message)
-                        .tooltip(move |window, cx| Tooltip::new(error.clone()).build(window, cx)),
-                )
-            })
     }
 
     fn render_filtered_logs(&self, find: &FindBar, cx: &Context<Self>) -> impl IntoElement {
@@ -3008,7 +3315,6 @@ impl TerminalView {
             .gap_2()
             .bg(theme.background)
             .text_color(theme.foreground)
-            .child(self.render_find_bar(find, cx))
             .child(
                 div()
                     .text_xs()

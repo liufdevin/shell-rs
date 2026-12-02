@@ -221,6 +221,7 @@ pub struct Workspace {
     serial_command_editor: Option<Entity<SerialCommandEditorPanel>>,
     /// What the settings tab edits; the workspace applies it to the window.
     settings: Entity<SettingsStore>,
+    pub(super) translation: Entity<crate::translation::TranslationView>,
     /// Where the `shelllf-cli` command and the agent skills go, and whether
     /// they are there. No paths in UI tests, so nothing reaches the home
     /// directory unless a test hands it a temporary one.
@@ -261,6 +262,9 @@ pub struct Workspace {
     /// `CloseActiveTab` closes it. Changed through `set_active_tab`, which
     /// brings the right sidebar in line.
     pub(super) active_tab: Option<CenterTab>,
+    /// Terminal tabs by most recent use, the one in front first. Settings
+    /// and other center tabs stay out of it.
+    pub(super) recent_terminals: Vec<CenterTab>,
     /// The terminal the right sidebar goes with while it shows: the last
     /// one in front, SSH or local. Another tab in front of the other half
     /// of a split leaves it be.
@@ -582,9 +586,12 @@ impl Workspace {
                 cx,
             )
         });
+        let translation =
+            cx.new(|cx| crate::translation::TranslationView::new(focus_handle.clone(), cx));
 
         let mut sidebar_width = dock_area.read(cx).dock_size(DockPlacement::Left);
         let mut subscriptions = vec![
+            cx.observe(&translation, |_, _, cx| cx.notify()),
             cx.observe(&tools.read(cx).monitor(), |this, _, cx| {
                 if this.settings.read(cx).settings().status_system_info {
                     cx.notify();
@@ -701,6 +708,9 @@ impl Workspace {
                 },
             ),
             cx.observe_in(&settings, window, |this, settings, window, cx| {
+                this.translation.update(cx, |translation, cx| {
+                    translation.sync_settings(settings.read(cx).settings().translation, window, cx)
+                });
                 crate::settings::apply(settings.read(cx).settings(), window, cx);
                 let directory = settings.read(cx).settings().local_terminal.cmder_directory;
                 this.cmder
@@ -941,6 +951,7 @@ impl Workspace {
             serial_maintenance,
             forwards,
             recent,
+            translation,
             terminals,
             explorers: HashMap::new(),
             file_sidebars: HashMap::new(),
@@ -980,6 +991,7 @@ impl Workspace {
             next_local_terminal_id,
             next_explorer_id: 1,
             active_tab: None,
+            recent_terminals: Vec::new(),
             broadcast: Default::default(),
             compose,
             compose_height: COMPOSE_HEIGHT,
@@ -1329,6 +1341,10 @@ impl Workspace {
 
     pub fn settings(&self) -> &Entity<SettingsStore> {
         &self.settings
+    }
+
+    pub fn translation(&self) -> &Entity<crate::translation::TranslationView> {
+        &self.translation
     }
 
     pub fn lan(&self) -> &Entity<crate::lan::LanService> {
@@ -3491,7 +3507,11 @@ impl Workspace {
             .or(self.active_tab)
     }
 
-    fn active_terminal(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+    pub(super) fn active_terminal(
+        &self,
+        window: &Window,
+        cx: &App,
+    ) -> Option<Entity<TerminalView>> {
         match self.tab_in_window(window)? {
             CenterTab::Terminal(id) => Some(self.terminals.get(&id)?.read(cx).terminal().clone()),
             CenterTab::LocalTerminal(id) => {
@@ -3546,8 +3566,18 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if let Some(terminal) = self.active_terminal(window, cx) {
-            terminal.update(cx, |terminal, cx| terminal.open_find(window, cx));
-            self.count(Counter::Find);
+            let opened = terminal.update(cx, |terminal, cx| {
+                if terminal.is_finding() {
+                    terminal.dismiss_find(window, cx);
+                    false
+                } else {
+                    terminal.open_find(window, cx);
+                    true
+                }
+            });
+            if opened {
+                self.count(Counter::Find);
+            }
         }
     }
 
@@ -4986,7 +5016,7 @@ impl Workspace {
     pub(super) fn render_window(
         &mut self,
         detached: Option<super::detached::DetachedContent>,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let status = match self.active_tab {
@@ -5181,6 +5211,11 @@ impl Workspace {
             .on_action(cx.listener(Self::on_next_tab))
             .on_action(cx.listener(Self::on_previous_tab))
             .on_action(cx.listener(Self::on_switch_to_tab))
+            .on_action(cx.listener(Self::on_switch_to_recent_terminal))
+            .on_action(cx.listener(Self::on_translate_selection))
+            .on_action(cx.listener(Self::on_translate_terminal_buffer))
+            .on_action(cx.listener(Self::on_translate_editor))
+            .on_action(cx.listener(Self::on_translation_action))
             .on_action(cx.listener(Self::on_close_tabs))
             .on_action(cx.listener(Self::on_rename_terminal))
             .on_action(cx.listener(Self::on_rename_explorer))
@@ -5396,6 +5431,7 @@ impl Workspace {
                     .child(status)
                 }
             })
+            .children(crate::translation::popup(&self.translation, window, cx))
             .into_any_element()
     }
 

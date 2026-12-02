@@ -74,7 +74,7 @@ impl Workspace {
         if let Some(tab) = self.active_tab
             && !visible.contains(&tab)
         {
-            self.active_tab = visible
+            let next = visible
                 .iter()
                 .copied()
                 .find(|tab| {
@@ -82,7 +82,7 @@ impl Workspace {
                         .is_some_and(|focus| focus.contains_focused(window, cx))
                 })
                 .or_else(|| visible.first().copied());
-            self.sync_host_panel(cx);
+            self.set_active_tab(next, window, cx);
         }
         self.sync_tool_sidebar(window, cx);
     }

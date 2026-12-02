@@ -103,6 +103,9 @@ pub struct AppSettings {
     /// AI 助手: this device's own choices; the model services sync, these
     /// do not.
     pub assistant: AssistantSettings,
+    /// 翻译: off until the user enables it. Its API keys live in the
+    /// keychain, never in this file.
+    pub translation: shellrs_translate::Settings,
 }
 
 /// AI 助手's settings.
@@ -832,6 +835,9 @@ impl AppSettings {
     /// to what the file holds and to every change, so neither a hand-edited
     /// file nor a typed value can give the terminal a size of zero.
     pub fn normalized(mut self) -> Self {
+        if self.translation.target == shellrs_translate::Language::Auto {
+            self.translation.target = shellrs_translate::Language::Chinese;
+        }
         self.terminal_background = self.terminal_background.normalized();
         self.flashing_firmware_path = self.flashing_firmware_path.filter(|path| {
             path.is_absolute()

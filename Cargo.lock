@@ -9025,7 +9025,7 @@ dependencies = [
 
 [[package]]
 name = "shellrs"
-version = "0.1.25-beta-6"
+version = "0.1.25-beta-8"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -9073,6 +9073,7 @@ dependencies = [
  "shellrs-lan",
  "shellrs-ssh",
  "shellrs-sync",
+ "shellrs-translate",
  "smol_str",
  "subtle",
  "sys-locale",
@@ -9118,7 +9119,7 @@ dependencies = [
 
 [[package]]
 name = "shellrs-cli"
-version = "0.1.25-beta-6"
+version = "0.1.25-beta-8"
 dependencies = [
  "anyhow",
  "clap",
@@ -9234,6 +9235,20 @@ dependencies = [
  "sha2 0.11.0",
  "tempfile",
  "unicode-normalization",
+ "zeroize",
+]
+
+[[package]]
+name = "shellrs-translate"
+version = "0.1.0"
+dependencies = [
+ "md5",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
+ "uuid",
  "zeroize",
 ]
 

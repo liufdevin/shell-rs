@@ -1,6 +1,6 @@
 [package]
 name = "shellrs"
-version = "0.1.25-beta-6"
+version = "0.1.25-beta-8"
 edition = "2024"
 publish = false
 description = "SSH client and host manager: terminal, SFTP, port forwarding"
@@ -34,11 +34,13 @@ members = [
     "crates/shellrs-mobile",
     "crates/shellrs-lan",
     "crates/shellrs-cli",
+    "crates/shellrs-translate",
 ]
-default-members = [".", "crates/shellrs-sync", "crates/shellrs-ssh", "crates/shellrs-hosts", "crates/shellrs-lan", "crates/shellrs-assistant"]
+default-members = [".", "crates/shellrs-sync", "crates/shellrs-ssh", "crates/shellrs-hosts", "crates/shellrs-lan", "crates/shellrs-assistant", "crates/shellrs-translate"]
 resolver = "3"
 
 [dependencies]
+shellrs-translate = { path = "crates/shellrs-translate" }
 tempfile = "3"
 gpui-kit = { version = "0.11.0", features = [
     # The built-in editor's syntax highlighting, for what servers hold most:

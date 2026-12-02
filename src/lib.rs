@@ -45,6 +45,7 @@ pub mod sync;
 pub mod telnet;
 pub mod terminal;
 pub mod tmux;
+pub mod translation;
 pub mod update;
 pub mod utilities;
 pub mod workspace;

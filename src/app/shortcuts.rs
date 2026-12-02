@@ -85,7 +85,7 @@ macro_rules! shortcut {
 }
 
 /// The shortcuts of 设置 › 键盘快捷键, in the order the page lists them.
-pub static SHORTCUTS: [Shortcut; 34] = [
+pub static SHORTCUTS: [Shortcut; 37] = [
     shortcut!(
         "new-host",
         "app.shortcut.new_host",
@@ -238,6 +238,15 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         DuplicateActiveTerminal
     ),
     shortcut!(
+        "switch-to-recent-terminal",
+        "app.shortcut.switch_to_recent_terminal",
+        Tabs,
+        TERMINAL,
+        "shift-tab",
+        "shift-tab",
+        SwitchToRecentTerminal
+    ),
+    shortcut!(
         "new-command-terminal",
         "app.shortcut.new_command_terminal",
         Tabs,
@@ -293,6 +302,24 @@ pub static SHORTCUTS: [Shortcut; 34] = [
         "cmd-c",
         "ctrl-shift-c",
         CopyTerminal
+    ),
+    shortcut!(
+        "translate-selection",
+        "app.shortcut.translate_selection",
+        Terminal,
+        TERMINAL,
+        "cmd-shift-t",
+        "ctrl-shift-t",
+        TranslateSelection
+    ),
+    shortcut!(
+        "translate-terminal",
+        "app.shortcut.translate_terminal",
+        Terminal,
+        TERMINAL,
+        "cmd-alt-shift-t",
+        "ctrl-alt-shift-t",
+        TranslateTerminalBuffer
     ),
     shortcut!(
         "terminal-paste",
@@ -687,6 +714,9 @@ pub fn check(
     } else if !held
         && !is_function_key(&keystroke.key)
         && !(modifiers.shift && is_editing_key(&keystroke.key))
+        && !(shortcut.id() == "switch-to-recent-terminal"
+            && modifiers.shift
+            && keystroke.key == "tab")
     {
         return Err(Refusal::NeedsModifier);
     }
@@ -732,6 +762,12 @@ pub fn check(
                 return false;
             };
             !binding.action().partial_eq(action.as_ref())
+                && !(shortcut.id() == "switch-to-recent-terminal"
+                    && keys == "shift-tab"
+                    && binding
+                        .action()
+                        .as_any()
+                        .is::<crate::terminal::SendBackTab>())
                 && pressed
                     .iter()
                     .any(|(pressed, _)| same_keystroke(pressed, first.inner()))
@@ -898,7 +934,16 @@ fn key_bindings(overrides: &ShortcutOverrides, cx: &App) -> Vec<KeyBinding> {
             .filter(|shortcut| !shortcut.is_global())
             .flat_map(|shortcut| shortcut.bindings(overrides, cx)),
     );
-    bindings.extend(fixed_context_bindings());
+    let recent_uses_backtab = Shortcut::find("switch-to-recent-terminal")
+        .and_then(|shortcut| overrides.keys(shortcut))
+        .is_some_and(|keys| same_keys(&keys, "shift-tab"));
+    bindings.extend(fixed_context_bindings().into_iter().filter(|binding| {
+        !recent_uses_backtab
+            || !binding
+                .action()
+                .as_any()
+                .is::<crate::terminal::SendBackTab>()
+    }));
     bindings
 }
 
@@ -1355,6 +1400,50 @@ mod tests {
                 shortcut.id
             );
         }
+    }
+
+    #[gpui_kit::test]
+    fn recent_terminal_can_take_backtab_and_disabling_it_restores_the_terminal_key(
+        cx: &mut TestAppContext,
+    ) {
+        let recent = shortcut("switch-to-recent-terminal");
+        let mut overrides = ShortcutOverrides::default();
+        assert_eq!(
+            check(recent, &keys("shift-tab"), &overrides, &[]),
+            Ok("shift-tab".into())
+        );
+        assert_eq!(
+            check(
+                shortcut("terminal-copy"),
+                &keys("shift-tab"),
+                &overrides,
+                &[]
+            ),
+            Err(Refusal::NeedsModifier)
+        );
+        let defaults = described(&key_bindings(&overrides, cx));
+        assert!(
+            defaults
+                .iter()
+                .any(|(_, action, _)| action == "shellrs::SwitchToRecentTerminal")
+        );
+        assert!(
+            !defaults
+                .iter()
+                .any(|(_, action, _)| action == "shellrs_terminal::SendBackTab")
+        );
+        overrides.disable(recent);
+        let disabled = described(&key_bindings(&overrides, cx));
+        assert!(
+            disabled
+                .iter()
+                .any(|(_, action, _)| action == "shellrs_terminal::SendBackTab")
+        );
+        assert!(
+            !disabled
+                .iter()
+                .any(|(_, action, _)| action == "shellrs::SwitchToRecentTerminal")
+        );
     }
 
     #[gpui_kit::test]
