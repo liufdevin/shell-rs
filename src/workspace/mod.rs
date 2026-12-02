@@ -34,6 +34,7 @@ mod sync;
 mod tabs;
 mod terminal_groups;
 mod terminal_schemes;
+mod terminal_size;
 mod terminal_split;
 mod terminal_tab_bar;
 mod title_bar;

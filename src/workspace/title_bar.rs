@@ -2,18 +2,21 @@ use gpui_kit::component::{
     ActiveTheme as _, IconName, Selectable as _, Sizable as _, TITLE_BAR_HEIGHT, TitleBar,
     button::{Button, ButtonGroup, ButtonVariants as _, DropdownButton},
     h_flex,
-    menu::PopupMenuItem,
+    menu::{DropdownMenu as _, PopupMenuItem},
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
 use crate::app::{
-    CatalogIcon, NewCmderTerminal, NewLocalTerminal, NewTemporaryConnection, OpenAdbDevices,
-    OpenFlashing, OpenLocalTerminalOptions, OpenSerialAssistant, QuickConnect, ShowCredentials,
-    ShowForwards, ShowHosts, ShowUpdate, StartLocalTerminal, ToggleHostPanel, ToggleTheme,
+    CatalogIcon, ConnectHost, NewCmderTerminal, NewHost, NewLocalTerminal, NewTemporaryConnection,
+    OpenAdbDevices, OpenFlashing, OpenLocalTerminalOptions, OpenSerialAssistant, QuickConnect,
+    ShowCredentials, ShowForwards, ShowHosts, ShowUpdate, StartLocalTerminal, ToggleHostPanel,
+    ToggleTheme,
 };
+use crate::host::{HostStore, ProtocolKind, quick_hosts};
 use crate::i18n::t;
-use crate::shared::tinted;
+use crate::serial::SerialPresence;
+use crate::shared::{HostMark, tinted};
 use crate::terminal::{LocalTerminalKind, LocalTerminalStart};
 use crate::update::UpdateBadge;
 
@@ -27,12 +30,16 @@ use super::sidebar::SidebarMode;
 /// `sidebar` is what the left dock is showing, or `None` while it is hidden;
 /// `forwards` is how many port forwards are running; `update` is the
 /// newer ShellRS waiting to be installed, when there is one.
+#[allow(clippy::too_many_arguments)]
 pub fn render_title_bar(
     sidebar: Option<SidebarMode>,
     forwards: usize,
     update: Option<UpdateBadge>,
     cmder_available: bool,
     settings: &crate::settings::AppSettings,
+    store: Entity<HostStore>,
+    serial_presence: Entity<SerialPresence>,
+    active_host: Option<SharedString>,
     target: &FocusHandle,
     cx: &App,
 ) -> TitleBar {
@@ -123,7 +130,16 @@ pub fn render_title_bar(
                                 }
                             }),
                     ),
-                ),
+                )
+                .when(sidebar != Some(SidebarMode::Hosts), |row| {
+                    row.child(
+                        h_flex()
+                            .gap_1()
+                            .on_mouse_down(MouseButton::Left, no_drag)
+                            .child(sidebar_toggle(sidebar.is_some(), target))
+                            .child(host_dropdown(store, serial_presence, active_host, target)),
+                    )
+                }),
         )
         .child(
             h_flex()
@@ -251,6 +267,96 @@ pub fn render_title_bar(
         )
 }
 
+/// The host list while the left sidebar is not showing it: saved hosts by
+/// recency, each opening its own terminal; quick connect and new host stay
+/// reachable from the same menu.
+fn host_dropdown(
+    store: Entity<HostStore>,
+    serial_presence: Entity<SerialPresence>,
+    active_host: Option<SharedString>,
+    target: &FocusHandle,
+) -> impl IntoElement {
+    let target = target.clone();
+    let quick_target = target.clone();
+    let new_target = target.clone();
+    let label = active_host
+        .map(short_host_label)
+        .unwrap_or_else(|| t!("workspace.title_bar.hosts"));
+    Button::new("host-dropdown")
+        .ghost()
+        .small()
+        .icon(CatalogIcon::Server)
+        .label(label)
+        .dropdown_caret(true)
+        .tooltip(t!("workspace.title_bar.host_dropdown_tooltip"))
+        .accessibility_label(t!("workspace.title_bar.host_dropdown_tooltip"))
+        .dropdown_menu(move |menu, _, cx| {
+            let menu = menu.item(
+                PopupMenuItem::new(t!("workspace.title_bar.quick_connect"))
+                    .icon(IconName::Search)
+                    .on_click({
+                        let quick_target = quick_target.clone();
+                        move |_, window, cx| quick_target.dispatch_action(&QuickConnect, window, cx)
+                    }),
+            );
+            let hosts = quick_hosts(store.read(cx));
+            let menu = if hosts.is_empty() {
+                menu.separator()
+                    .item(PopupMenuItem::new(t!("workspace.title_bar.no_hosts")).disabled(true))
+            } else {
+                hosts.into_iter().fold(menu.separator(), |menu, host| {
+                    let id = host.id;
+                    let presence = (host.protocol == ProtocolKind::Serial)
+                        .then(|| serial_presence.read(cx).state_for(&host.address));
+                    let dispatch = target.clone();
+                    menu.item(
+                        PopupMenuItem::element(move |_, _| {
+                            h_flex()
+                                .max_w(rems(24.))
+                                .gap_2()
+                                .child(
+                                    HostMark::new(
+                                        ("host-menu-mark", id.0),
+                                        host.name.clone(),
+                                        host.address.clone(),
+                                        host.os,
+                                    )
+                                    .protocol(host.protocol)
+                                    .when_some(presence, |mark, state| mark.serial_presence(state))
+                                    .small()
+                                    .without_tooltip(),
+                                )
+                                .child(div().min_w_0().truncate().child(host.name.clone()))
+                        })
+                        .on_click(move |_, window, cx| {
+                            dispatch.dispatch_action(&ConnectHost(id), window, cx)
+                        }),
+                    )
+                })
+            };
+            menu.separator().item(
+                PopupMenuItem::new(t!("workspace.title_bar.new_host"))
+                    .icon(IconName::Plus)
+                    .on_click({
+                        let new_target = new_target.clone();
+                        move |_, window, cx| new_target.dispatch_action(&NewHost, window, cx)
+                    }),
+            )
+        })
+}
+
+/// A host name is a label, not a paragraph: long ones keep their beginning
+/// and their end gives way to the menu's detail line.
+fn short_host_label(name: SharedString) -> SharedString {
+    const MOST: usize = 22;
+    if name.chars().count() <= MOST {
+        return name;
+    }
+    let mut short: String = name.chars().take(MOST - 1).collect();
+    short.push('…');
+    short.into()
+}
+
 fn local_terminal_button(
     id: &'static str,
     icon: CatalogIcon,
@@ -309,18 +415,12 @@ fn local_terminal_button(
 
 /// Position against the workspace, whose left edge is also the dock's,
 /// rather than against TitleBar's platform-dependent traffic-light inset.
-/// The closed dock keeps its width, so the reopen button stays put.
+/// Used while the host tree is showing. With a host dropdown the two
+/// buttons share a row in the title bar so their hitboxes stay separate.
 pub(super) fn render_sidebar_toggle(
-    open: bool,
     sidebar_width: Pixels,
     target: &FocusHandle,
 ) -> impl IntoElement {
-    let target = target.clone();
-    let label = if open {
-        t!("workspace.title_bar.hide_sidebar")
-    } else {
-        t!("workspace.title_bar.show_sidebar")
-    };
     h_flex()
         .absolute()
         .top_0()
@@ -328,19 +428,25 @@ pub(super) fn render_sidebar_toggle(
         .h(TITLE_BAR_HEIGHT)
         .pl_2()
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(
-            Button::new("toggle-hosts")
-                .ghost()
-                .small()
-                .icon(if open {
-                    IconName::PanelLeft
-                } else {
-                    IconName::PanelLeftOpen
-                })
-                .tooltip(label.clone())
-                .accessibility_label(label)
-                .on_click(move |_, window, cx| {
-                    target.dispatch_action(&ToggleHostPanel, window, cx)
-                }),
-        )
+        .child(sidebar_toggle(true, target))
+}
+
+fn sidebar_toggle(open: bool, target: &FocusHandle) -> Button {
+    let target = target.clone();
+    let label = if open {
+        t!("workspace.title_bar.hide_sidebar")
+    } else {
+        t!("workspace.title_bar.show_sidebar")
+    };
+    Button::new("toggle-hosts")
+        .ghost()
+        .small()
+        .icon(if open {
+            IconName::PanelLeft
+        } else {
+            IconName::PanelLeftOpen
+        })
+        .tooltip(label.clone())
+        .accessibility_label(label)
+        .on_click(move |_, window, cx| target.dispatch_action(&ToggleHostPanel, window, cx))
 }

@@ -286,11 +286,20 @@ impl TerminalGeometry {
 
 #[derive(Clone, Copy, Debug)]
 struct TerminalViewport {
+    window_id: WindowId,
+    window_size: Size<Pixels>,
     geometry: TerminalGeometry,
     columns: usize,
     rows: usize,
     display_offset: usize,
     cursor_bounds: Bounds<Pixels>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct HeldColumns {
+    columns: usize,
+    window_id: WindowId,
+    window_size: Size<Pixels>,
 }
 
 impl TerminalViewport {
@@ -376,6 +385,9 @@ pub struct TerminalView {
     ime_cursor_bounds: Option<Bounds<Pixels>>,
     requested_size: TerminalSize,
     pending_size: Rc<Cell<Option<TerminalSize>>>,
+    /// While the host sidebar is hidden, the terminal keeps the columns it
+    /// had with the sidebar open. A window resize clears this and adapts.
+    held_columns: Option<HeldColumns>,
     /// A selection drag is under way.
     selecting: bool,
     /// A selection drag held past the top or the bottom: how many lines
@@ -804,6 +816,7 @@ impl TerminalView {
             ime_cursor_bounds: None,
             requested_size: TerminalSize::DEFAULT,
             pending_size: Rc::default(),
+            held_columns: None,
             selecting: false,
             edge_scroll: None,
             edge_scroll_task: None,
@@ -2032,6 +2045,44 @@ impl TerminalView {
         }
     }
 
+    /// The columns the terminal last laid out, for the sidebar's
+    /// compatibility hold and for tests.
+    pub fn requested_columns(&self) -> usize {
+        self.requested_size.columns()
+    }
+
+    /// Keep the current columns while the host sidebar is hidden. The
+    /// terminal keeps its programs' layout; the wider area becomes
+    /// background. A window resize clears this through the element.
+    pub(crate) fn hold_columns(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let Some(viewport) = self.viewport else {
+            return;
+        };
+        if self.held_columns.is_some()
+            || viewport.window_id != window.window_handle().window_id()
+            || viewport.window_size != window.viewport_size()
+        {
+            return;
+        }
+        self.held_columns = Some(HeldColumns {
+            columns: self
+                .pending_size
+                .get()
+                .unwrap_or(self.requested_size)
+                .columns(),
+            window_id: viewport.window_id,
+            window_size: viewport.window_size,
+        });
+        cx.notify();
+    }
+
+    /// Give up a held width, for example when the sidebar opens again.
+    pub(crate) fn release_columns(&mut self, cx: &mut Context<Self>) {
+        if self.held_columns.take().is_some() {
+            cx.notify();
+        }
+    }
+
     fn resize(&mut self, size: TerminalSize, cx: &mut Context<Self>) {
         if size == self.requested_size {
             return;
@@ -2596,6 +2647,7 @@ impl Render for TerminalView {
             marked_selection: self.marked_selection.clone(),
             requested_size: self.requested_size,
             pending_size: self.pending_size.clone(),
+            held_columns: self.held_columns,
             line_height: font.row_height(window),
         };
 
@@ -3411,6 +3463,7 @@ struct TerminalElement {
     marked_selection: Range<usize>,
     requested_size: TerminalSize,
     pending_size: Rc<Cell<Option<TerminalSize>>>,
+    held_columns: Option<HeldColumns>,
     line_height: Pixels,
 }
 
@@ -3471,7 +3524,27 @@ impl Element for TerminalElement {
         let font_size = text_style.font_size.to_pixels(window.rem_size());
         let cell_width = font::cell_width(text_style.font(), font_size, window);
         let line_height = self.line_height;
-        let columns = ((bounds.size.width / cell_width).floor() as usize).max(2);
+        let available_columns = ((bounds.size.width / cell_width).floor() as usize).max(2);
+        let window_id = window.window_handle().window_id();
+        let window_size = window.viewport_size();
+        let stable = self
+            .held_columns
+            .filter(|held| held.window_id == window_id && held.window_size == window_size);
+        if stable.is_none()
+            && let Some(expired) = self.held_columns
+        {
+            let terminal = self.view.clone();
+            cx.defer(move |cx| {
+                terminal.update(cx, |view, cx| {
+                    if view.held_columns == Some(expired) {
+                        view.release_columns(cx);
+                    }
+                });
+            });
+        }
+        let columns = stable.map_or(available_columns, |held| {
+            held.columns.min(available_columns)
+        });
         let rows = ((bounds.size.height / line_height).floor() as usize).max(1);
         let requested_size = TerminalSize::new(
             columns,
@@ -3664,6 +3737,8 @@ impl Element for TerminalElement {
             1,
         );
         let viewport = TerminalViewport {
+            window_id,
+            window_size,
             geometry,
             columns: self.snapshot.columns,
             rows: self.snapshot.rows,

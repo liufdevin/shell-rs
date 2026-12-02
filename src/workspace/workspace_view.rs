@@ -590,6 +590,7 @@ impl Workspace {
             cx.new(|cx| crate::translation::TranslationView::new(focus_handle.clone(), cx));
 
         let mut sidebar_width = dock_area.read(cx).dock_size(DockPlacement::Left);
+        let mut sidebar_collapsed = !dock_area.read(cx).is_dock_open(DockPlacement::Left);
         let mut subscriptions = vec![
             cx.observe(&translation, |_, _, cx| cx.notify()),
             cx.observe(&tools.read(cx).monitor(), |this, _, cx| {
@@ -670,6 +671,14 @@ impl Workspace {
                 // Keep every entry point, including search and the list
                 // switches that reopen the sidebar, for the next launch.
                 let collapsed = !area.read(cx).is_dock_open(DockPlacement::Left);
+                if collapsed != sidebar_collapsed {
+                    if collapsed {
+                        this.hold_terminal_columns(window, cx);
+                    } else {
+                        this.release_terminal_columns(cx);
+                    }
+                    sidebar_collapsed = collapsed;
+                }
                 if this.settings.read(cx).settings().sidebar_collapsed != collapsed {
                     this.settings.update(cx, |store, cx| {
                         store.update(|settings| settings.sidebar_collapsed = collapsed, cx);
@@ -4135,6 +4144,12 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let open = self.dock_area.read(cx).is_dock_open(DockPlacement::Left);
+        if open {
+            self.hold_terminal_columns(window, cx);
+        } else {
+            self.release_terminal_columns(cx);
+        }
         self.dock_area.update(cx, |area, cx| {
             area.toggle_dock(DockPlacement::Left, window, cx);
         });
@@ -4229,6 +4244,7 @@ impl Workspace {
 
     fn on_focus_search(&mut self, _: &FocusSearch, window: &mut Window, cx: &mut Context<Self>) {
         if !self.dock_area.read(cx).is_dock_open(DockPlacement::Left) {
+            self.release_terminal_columns(cx);
             self.dock_area.update(cx, |area, cx| {
                 area.toggle_dock(DockPlacement::Left, window, cx);
             });
@@ -5084,6 +5100,13 @@ impl Workspace {
             };
         let status = status.with_system_info(system_info, cx);
         let sidebar = self.sidebar_showing(cx);
+        let active_host = self.tab_in_window(window).and_then(|tab| match tab {
+            CenterTab::Terminal(id) => self
+                .terminals
+                .get(&id)
+                .map(|panel| panel.read(cx).host().name.clone()),
+            _ => None,
+        });
         let running_forwards = self.forwards.read(cx).active_count();
         let tool = self.tool_showing(cx);
         let offered_tools = self.offered_tools(cx);
@@ -5394,17 +5417,21 @@ impl Workspace {
                         self.updater.read(cx).snapshot().badge(),
                         self.cmder.read(cx).directory().is_some(),
                         &self.settings.read(cx).settings(),
+                        self.store.clone(),
+                        self.serial_presence.clone(),
+                        active_host,
                         &self.focus_handle,
                         cx,
                     ))
-                    .child(render_sidebar_toggle(
-                        sidebar.is_some(),
-                        self.dock_area
-                            .read(cx)
-                            .dock_size(DockPlacement::Left)
-                            .unwrap_or_default(),
-                        &self.focus_handle,
-                    ))
+                    .when(sidebar == Some(SidebarMode::Hosts), |root| {
+                        root.child(render_sidebar_toggle(
+                            self.dock_area
+                                .read(cx)
+                                .dock_size(DockPlacement::Left)
+                                .unwrap_or_default(),
+                            &self.focus_handle,
+                        ))
+                    })
                     .child(
                         h_flex()
                             .flex_1()

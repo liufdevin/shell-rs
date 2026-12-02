@@ -9,6 +9,38 @@ use gpui_kit::component::{
 use shellrs::app::Shortcut;
 
 #[gpui_kit::test]
+fn hiding_the_host_sidebar_leaves_a_host_dropdown_in_the_title_bar(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx);
+    in_frame(cx, handle, |window, _| {
+        assert!(
+            window.try_find("host-dropdown").is_none(),
+            "the host tree is already showing"
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        let sidebar = window.find("workspace-sidebar").bounds();
+        let from = point(sidebar.right() - px(2.), sidebar.center().y);
+        window.drag(from, point(sidebar.left() + px(196.), from.y), cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
+    in_frame(cx, handle, |window, cx| {
+        let toggle = window.find("toggle-hosts").bounds();
+        let dropdown = window.find("host-dropdown").bounds();
+        assert!(window.find("show-remote-management").bounds().right() <= toggle.left());
+        assert!(toggle.right() < dropdown.left());
+        window.click("host-dropdown", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find(("host-menu-mark", 1u64)).visible());
+        window.press("escape", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("host-dropdown").is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn the_left_sidebar_width_survives_a_fresh_settings_load(cx: &mut TestAppContext) {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("settings.json");
@@ -1707,7 +1739,7 @@ fn the_sidebar_toggle_tracks_the_host_panel_edge(cx: &mut TestAppContext) {
     in_frame(cx, handle, |window, cx| {
         let button = window.find("toggle-hosts");
         assert_eq!(button.label(), Some("显示侧栏"));
-        assert_eq!(button.bounds().left(), resized.left());
+        assert!(button.bounds().right() < window.find("host-dropdown").bounds().left());
         assert!(
             !workspace
                 .read(cx)

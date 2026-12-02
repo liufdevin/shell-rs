@@ -36,6 +36,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         if !self.dock_area.read(cx).is_dock_open(DockPlacement::Left) {
+            self.release_terminal_columns(cx);
             self.dock_area.update(cx, |area, cx| {
                 area.toggle_dock(DockPlacement::Left, window, cx);
             });

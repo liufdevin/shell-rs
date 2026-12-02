@@ -270,6 +270,77 @@ async fn sidebar_resize_retains_the_complete_frame_until_synchronized_redraw_fin
 }
 
 #[gpui_kit::test]
+async fn hiding_the_host_sidebar_keeps_the_terminal_grid_until_the_window_resizes(
+    cx: &mut TestAppContext,
+) {
+    let (handle, _workspace, terminal, factory, _sender) = open_redraw(cx, false, INITIAL).await;
+    let before = cx.update(|cx| terminal.read(cx).screen_text(cx));
+    let columns = cx.update(|cx| terminal.read(cx).requested_columns());
+    let resizes = factory.resizes.lock().unwrap().len();
+
+    in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
+    in_frame(cx, handle, |_, _| {});
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("host-dropdown").is_some());
+    });
+    cx.update(|cx| {
+        assert_eq!(terminal.read(cx).requested_columns(), columns);
+        assert_eq!(terminal.read(cx).screen_text(cx), before);
+    });
+    let after = factory.resizes.lock().unwrap().clone();
+    assert_eq!(
+        after.len(),
+        resizes,
+        "hiding the sidebar must not resize the terminal: {after:?}"
+    );
+
+    cx.simulate_window_resize(handle.into(), size(px(1400.), px(800.)));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory
+            .resizes
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|size| size.columns() > columns)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn hiding_the_sidebar_preserves_a_background_serial_terminal(cx: &mut TestAppContext) {
+    let (handle, _, terminal, factory, _) = open_redraw(cx, true, INITIAL).await;
+    let columns = cx.update(|cx| terminal.read(cx).requested_columns());
+    let frame = cx.update(|cx| terminal.read(cx).screen_text(cx));
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenSettings), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("terminal-grid").is_none());
+        window.click("toggle-hosts", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::CloseSettings), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("terminal-grid").visible());
+        assert_eq!(terminal.read(cx).requested_columns(), columns);
+        assert_eq!(terminal.read(cx).screen_text(cx), frame);
+    });
+    assert!(factory.writes.lock().unwrap().is_empty());
+    // A height-only window resize also ends the hold and uses the full width.
+    cx.simulate_window_resize(handle.into(), size(px(1280.), px(720.)));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory
+            .resizes
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|size| size.columns() > columns)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn sidebar_resize_has_a_bounded_fallback_when_a_tui_stops_redrawing(cx: &mut TestAppContext) {
     let (handle, _workspace, terminal, _, sender) = open_redraw(cx, false, INITIAL).await;
     in_frame(cx, handle, |window, cx| window.click("tool-snippets", cx));
