@@ -389,7 +389,7 @@ pub(super) fn start_wait(
                     return;
                 }
                 super::console::run_console(
-                    super::console::command(&program, &tool_dir, &arguments),
+                    super::console::command(program.path(), &tool_dir, &arguments),
                     &stop,
                     sender.clone(),
                 )
