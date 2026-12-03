@@ -64,6 +64,9 @@ terminal.remote.open_sftp:
 terminal.remote.reconnect:
   zh-CN: 重新连接
   en: Reconnect
+terminal.remote.connect:
+  zh-CN: 连接
+  en: Connect
 terminal.remote.disconnect:
   zh-CN: 断开连接
   en: Disconnect

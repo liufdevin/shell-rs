@@ -155,6 +155,90 @@ fn fixture_on(address: IpAddr) -> Fixture {
 }
 
 #[test]
+fn stale_ipv6_recovers_the_device_catalog_over_paired_ipv4() {
+    let fixture = fixture();
+    let ipv4 = fixture.target.endpoint;
+    let stale = SocketAddr::new(std::net::Ipv6Addr::LOCALHOST.into(), ipv4.port());
+    let stalled = socket2::Socket::new(
+        socket2::Domain::IPV6,
+        socket2::Type::STREAM,
+        Some(socket2::Protocol::TCP),
+    )
+    .unwrap();
+    stalled.set_only_v6(true).unwrap();
+    stalled.bind(&stale.into()).unwrap();
+    stalled.listen(4).unwrap();
+    let peer = fixture.b.id();
+    let catalog = || {
+        fixture.a.request(
+            peer,
+            RemoteRequest::Devices,
+            &AtomicBool::new(false),
+            &mut |_, _| Ok(()),
+        )
+    };
+    let use_stale_address = || {
+        let mut state = fixture.a.state.lock().unwrap();
+        state.configuration.peers.get_mut(peer).unwrap().endpoint = stale;
+        // Inject loopback in place of the paired peer's private LAN interface.
+        let interface = serde_json::from_value(serde_json::json!({
+            "address": "127.0.0.1", "mac": [2, 1, 2, 3, 4, 5], "prefix": 24
+        }))
+        .unwrap();
+        state
+            .configuration
+            .wake_peers
+            .insert(peer.to_owned(), vec![interface]);
+    };
+    use_stale_address();
+    let start_time = Instant::now();
+    let devices = catalog().unwrap().devices;
+    assert!(
+        start_time.elapsed() < Duration::from_secs(3),
+        "IPv4 should connect while the stalled IPv6 handshake is still waiting"
+    );
+    assert!(
+        devices
+            .iter()
+            .any(|device| device.kind == DeviceKind::Serial)
+    );
+    assert!(devices.iter().any(|device| device.kind == DeviceKind::Adb));
+    let reloaded = Core::load_client(fixture._a_directory.path(), "A").unwrap();
+    assert_eq!(reloaded.peers()[0].endpoint, ipv4);
+    assert_eq!(reloaded.peers()[0].id, peer);
+    assert_eq!(reloaded.peers()[0].public_key, fixture.target.public_key);
+
+    // Another peer can occupy the old address after a lease changes. Only
+    // the paired IPv4 server may receive the serial or ADB open request.
+    drop(stalled);
+    let other_directory = tempfile::tempdir().unwrap();
+    let other = Core::load(other_directory.path(), "Other", Arc::new(NoCommands)).unwrap();
+    other.set_password("test password for other").unwrap();
+    let other_network = Network::start(other.clone(), stale.ip(), stale.port(), 0).unwrap();
+    assert_eq!(other_network.tcp_address, stale);
+    for (device, service) in [("serial", None), ("adb", Some("sync:"))] {
+        use_stale_address();
+        let stream = open_service(&fixture, device, service);
+        started(&stream);
+        assert_eq!(fixture.a.peers()[0].endpoint, ipv4);
+        stream.cancelled.store(true, Ordering::Release);
+        let _ = stream.worker.join().unwrap();
+    }
+    assert!(other.grants().is_empty());
+    assert!(other.active_devices().is_empty());
+
+    use_stale_address();
+    fixture.b.revoke(fixture.a.id()).unwrap();
+    assert!(
+        catalog()
+            .unwrap_err()
+            .to_string()
+            .contains("device_not_authorized")
+    );
+    assert_eq!(fixture.a.peers()[0].endpoint, stale);
+}
+
+#[test]
 fn ipv6_serial_and_adb_streams_keep_binary_data_and_independent_revocation() {
     let fixture = fixture_on(std::net::Ipv6Addr::LOCALHOST.into());
     let serial = open(&fixture, "serial");

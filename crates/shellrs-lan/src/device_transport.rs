@@ -346,7 +346,7 @@ fn stream_request(
         "invalid_device_request"
     );
     crate::transport::runtime()?.block_on(async {
-        let (session, _, accepted) = crate::transport::connect(core, device.endpoint, Some(device.id.clone()), "trusted", None, cancelled, true).await?;
+        let crate::transport::Connection { session, accepted, endpoint, .. } = crate::transport::connect(core, device.endpoint, Some(device.id.clone()), "trusted", None, cancelled, true).await?;
         let result: Result<()> = async {
             ensure!(accepted, "device_not_authorized");
             ensure!(!cancelled.load(Ordering::Acquire) && core.is_active(), "device_stream_cancelled");
@@ -374,6 +374,7 @@ fn stream_request(
                 match message {
                     Some(ChannelMsg::ExtendedData { ext: 3, data }) => {
                         ensure!(!started && data.as_ref() == b"started", "invalid_device_event");
+                        if endpoint != device.endpoint { core.remember_endpoint(&device.id, device.endpoint, endpoint)?; }
                         started = true;
                         opening = None;
                         events(DeviceEvent::Started)?;

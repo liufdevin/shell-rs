@@ -57,6 +57,8 @@ pub struct AppSettings {
     /// The left sidebar's visibility, restored on the next launch.
     pub sidebar_collapsed: bool,
     pub sidebar_width: Option<f32>,
+    /// The title bar's host dropdown order.
+    pub host_menu_sort: HostMenuSort,
     pub sidebar_download_directory: Option<std::path::PathBuf>,
     /// The right sidebar beside local terminals, switched from its tool
     /// buttons: the tool it shows, `None` while hidden. One for every local
@@ -106,6 +108,38 @@ pub struct AppSettings {
     /// 翻译: off until the user enables it. Its API keys live in the
     /// keychain, never in this file.
     pub translation: shellrs_translate::Settings,
+}
+
+/// How the title bar orders saved hosts while the host sidebar is hidden.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HostMenuSort {
+    /// The current order: connected hosts by last use, then the rest by name.
+    #[default]
+    Recent,
+    Name,
+    /// Connected hosts first, then the rest, each group by name.
+    Connection,
+}
+
+impl Choice for HostMenuSort {
+    const ALL: &'static [Self] = &[Self::Recent, Self::Name, Self::Connection];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Recent => "recent",
+            Self::Name => "name",
+            Self::Connection => "connection",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Recent => t!("workspace.title_bar.host_sort.recent"),
+            Self::Name => t!("workspace.title_bar.host_sort.name"),
+            Self::Connection => t!("workspace.title_bar.host_sort.connection"),
+        }
+    }
 }
 
 /// AI 助手's settings.
@@ -1079,6 +1113,7 @@ mod tests {
     fn background_defaults_and_invalid_values_are_normalized() {
         let settings: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!settings.host_details);
+        assert_eq!(settings.host_menu_sort, HostMenuSort::Recent);
         assert_eq!(
             settings.terminal_background,
             TerminalBackgroundSettings::default()
@@ -1124,6 +1159,7 @@ mod tests {
         check::<TerminalCursorStyle>();
         check::<FileIconStyle>();
         check::<SftpPaneLayout>();
+        check::<HostMenuSort>();
         assert_eq!(Appearance::from_key("sepia"), None);
     }
 

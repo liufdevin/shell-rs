@@ -6,7 +6,8 @@ use gpui_kit::component::{
     Placement,
     dock::{DockPlacement, InsertTarget, PanelId},
 };
-use shellrs::app::Shortcut;
+use shellrs::app::{SetHostMenuSort, Shortcut};
+use shellrs::settings::HostMenuSort;
 
 #[gpui_kit::test]
 fn hiding_the_host_sidebar_leaves_a_host_dropdown_in_the_title_bar(cx: &mut TestAppContext) {
@@ -37,6 +38,54 @@ fn hiding_the_host_sidebar_leaves_a_host_dropdown_in_the_title_bar(cx: &mut Test
     in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
     in_frame(cx, handle, |window, _| {
         assert!(window.try_find("host-dropdown").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn the_host_dropdown_can_be_sorted_by_name_or_connection(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| window.click("toggle-hosts", cx));
+
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(SetHostMenuSort(HostMenuSort::Name)), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .settings()
+                .read(cx)
+                .settings()
+                .host_menu_sort,
+            HostMenuSort::Name
+        );
+        window.click("host-dropdown", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        let db = window.find(("host-menu-row", 3u64)).bounds().top();
+        let web = window.find(("host-menu-row", 1u64)).bounds().top();
+        assert!(db < web);
+        window.press("escape", cx);
+    });
+
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(SetHostMenuSort(HostMenuSort::Connection)), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-dropdown", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .settings()
+                .read(cx)
+                .settings()
+                .host_menu_sort,
+            HostMenuSort::Connection
+        );
+        assert!(window.try_find(("host-menu-row", 4u64)).is_some());
+        window.press("escape", cx);
     });
 }
 

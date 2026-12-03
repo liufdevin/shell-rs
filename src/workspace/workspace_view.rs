@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     rc::Rc,
     sync::Arc,
@@ -37,7 +37,7 @@ use crate::app::{
     PasteTerminal, QuickConnect, ReconnectTerminal, RefreshCliIntegration, RemoveAgentSkill,
     RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal, RestartLocalTerminal,
     RestoreWindow, ReturnDetachedTab, ScrollTerminalPageDown, ScrollTerminalPageUp,
-    SelectAllTerminal, SendBreak, SendSerialHex, SetFileSizeFormat, ShowOrHideApp,
+    SelectAllTerminal, SendBreak, SendSerialHex, SetFileSizeFormat, SetHostMenuSort, ShowOrHideApp,
     StartLocalTerminal, StartTerminalRecording, StopTerminalRecording, ToggleFrontSyncBrowsing,
     ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme,
     ToolKind, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
@@ -77,8 +77,8 @@ use crate::serial::{
     SerialCommandEditorPanel,
 };
 use crate::settings::{
-    Appearance, DEFAULT_INTERFACE_FONT_SIZE, SettingsPanel, SettingsPanelEvent, SettingsStore,
-    SettingsStoreEvent, WindowSettings,
+    Appearance, DEFAULT_INTERFACE_FONT_SIZE, HostMenuSort, SettingsPanel, SettingsPanelEvent,
+    SettingsStore, SettingsStoreEvent, WindowSettings,
 };
 use crate::sftp::{
     SftpRoute, SharedLocalDirectoryProvider, SharedSftpTransportProvider, SshSftpTransportProvider,
@@ -4214,6 +4214,18 @@ impl Workspace {
         });
     }
 
+    fn on_set_host_menu_sort(
+        &mut self,
+        action: &SetHostMenuSort,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let sort: HostMenuSort = action.0;
+        self.settings.update(cx, |settings, cx| {
+            settings.update(|settings| settings.host_menu_sort = sort, cx)
+        });
+    }
+
     /// Saved like any setting; applying it lists that side of every SFTP
     /// tab again.
     fn on_toggle_hidden_files(
@@ -5107,6 +5119,19 @@ impl Workspace {
                 .map(|panel| panel.read(cx).host().name.clone()),
             _ => None,
         });
+        let connected_hosts: Rc<HashSet<HostId>> = Rc::new(
+            self.terminals
+                .values()
+                .filter(|panel| panel.read(cx).connection_state(cx).is_connected())
+                .map(|panel| panel.read(cx).host_id())
+                .chain(
+                    self.explorers
+                        .values()
+                        .filter(|panel| panel.read(cx).connection_state().is_connected())
+                        .map(|panel| panel.read(cx).host_id()),
+                )
+                .collect(),
+        );
         let running_forwards = self.forwards.read(cx).active_count();
         let tool = self.tool_showing(cx);
         let offered_tools = self.offered_tools(cx);
@@ -5207,6 +5232,7 @@ impl Workspace {
             .on_action(cx.listener(Self::on_remove_cli_command))
             .on_action(cx.listener(Self::on_install_agent_skill))
             .on_action(cx.listener(Self::on_set_file_size_format))
+            .on_action(cx.listener(Self::on_set_host_menu_sort))
             .on_action(cx.listener(Self::on_toggle_hidden_files))
             .on_action(cx.listener(Self::on_toggle_host_details))
             .on_action(cx.listener(Self::on_remove_agent_skill))
@@ -5419,6 +5445,7 @@ impl Workspace {
                         &self.settings.read(cx).settings(),
                         self.store.clone(),
                         self.serial_presence.clone(),
+                        connected_hosts,
                         active_host,
                         &self.focus_handle,
                         cx,

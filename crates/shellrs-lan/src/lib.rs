@@ -5,6 +5,7 @@ mod device_tests;
 mod device_transport;
 mod devices;
 mod discovery;
+mod endpoint;
 mod interface;
 mod password;
 mod power;
@@ -668,9 +669,19 @@ impl Core {
             .cloned()
             .ok_or_else(|| anyhow::anyhow!("device is not paired"))?;
         let catalog = matches!(request, RemoteRequest::Hosts | RemoteRequest::Devices);
-        let response = self.request_device(&device, request, cancel, output)?;
+        let response = transport::request(self, &device, true, request, cancel, output)?;
         if catalog && !cancel.load(Ordering::Acquire) {
-            self.refresh_wake(&device, cancel)?;
+            let current = self
+                .state
+                .lock()
+                .unwrap()
+                .configuration
+                .peers
+                .get(peer)
+                .cloned();
+            if let Some(current) = current {
+                self.refresh_wake(&current, cancel)?;
+            }
         }
         Ok(response)
     }
@@ -682,7 +693,7 @@ impl Core {
         output: &mut dyn FnMut(bool, &[u8]) -> io::Result<()>,
     ) -> Result<Response> {
         ensure!(self.is_active(), "LAN cooperation is unavailable or locked");
-        transport::request(self, peer, request, cancel, output)
+        transport::request(self, peer, false, request, cancel, output)
     }
 
     fn authorized(&self, id: &str, host: Option<&str>, execute: bool) -> bool {

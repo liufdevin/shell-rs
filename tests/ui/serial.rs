@@ -166,6 +166,44 @@ fn serial_store() -> (HostStore, HostId) {
 }
 
 #[gpui_kit::test]
+async fn a_serial_terminal_disconnects_and_connects_from_its_toolbar(cx: &mut TestAppContext) {
+    let (store, id) = serial_store();
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let serial = Arc::new(FixedSerialTerminalTransportProvider::new(factory.clone()));
+    let (handle, workspace) =
+        open_workspace_with_terminals(cx, store, Arc::new(FakeTerminalFactory::default()), serial);
+    connect(cx, handle, id).await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find(("serial-disconnect", 1u64)).is_some());
+        window.click(("serial-disconnect", 1u64), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) != TerminalLifecycle::Running)
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find(("serial-connect", 1u64)).is_some());
+        window.click(("serial-connect", 1u64), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        has_running_serial(&workspace, cx) && factory.starts() >= 2
+    })
+    .await;
+}
+
+fn has_running_serial(workspace: &Entity<Workspace>, cx: &App) -> bool {
+    workspace
+        .read(cx)
+        .remote_terminal(RemoteTerminalId(1))
+        .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
+}
+
+#[gpui_kit::test]
 async fn fullscreen_fit_does_not_resize_serial_text(cx: &mut TestAppContext) {
     let (store, id) = serial_store();
     let factory = Arc::new(FakeTerminalFactory::printing(

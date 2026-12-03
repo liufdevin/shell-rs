@@ -102,6 +102,18 @@ workspace.title_bar.quick_connect:
 workspace.title_bar.host_dropdown_tooltip:
   zh-CN: 选择主机并打开
   en: Choose a host to open
+workspace.title_bar.host_sort:
+  zh-CN: 排序方式
+  en: Sort by
+workspace.title_bar.host_sort.recent:
+  zh-CN: 最近使用
+  en: Recently used
+workspace.title_bar.host_sort.name:
+  zh-CN: 名称
+  en: Name
+workspace.title_bar.host_sort.connection:
+  zh-CN: 连接状态
+  en: Connection status
 workspace.title_bar.no_hosts:
   zh-CN: 暂无主机
   en: No hosts yet

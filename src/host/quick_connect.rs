@@ -25,6 +25,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 
 use crate::app::ConnectHost;
 use crate::i18n::t;
+use crate::settings::HostMenuSort;
 use crate::shared::HostMark;
 
 use super::{HostId, HostOs, HostStore, ProtocolKind};
@@ -109,6 +110,20 @@ pub fn quick_hosts(store: &HostStore) -> Vec<QuickHost> {
     rest.sort_by_key(|host| host.name.to_lowercase());
     hosts.extend(rest);
     hosts
+}
+
+/// Order the title bar's host menu without changing the quick-connect
+/// palette. The recent order is already prepared by `quick_hosts`.
+pub fn sort_quick_hosts(hosts: &mut [QuickHost], sort: HostMenuSort, online: &HashSet<HostId>) {
+    match sort {
+        HostMenuSort::Recent => {}
+        HostMenuSort::Name => {
+            hosts.sort_by_cached_key(|host| host.name.to_lowercase());
+        }
+        HostMenuSort::Connection => {
+            hosts.sort_by_cached_key(|host| (!online.contains(&host.id), host.name.to_lowercase()))
+        }
+    }
 }
 
 /// What the palette shows, which row is highlighted and which hosts have
@@ -469,7 +484,8 @@ pub fn open_quick_connect_dialog(
 #[cfg(test)]
 mod tests {
     use super::super::{AuthKind, GroupDraft, GroupId, HostDraft, HostId, HostStore};
-    use super::{QuickChoice, QuickHost, quick_hosts};
+    use super::{QuickChoice, QuickHost, quick_hosts, sort_quick_hosts};
+    use crate::settings::HostMenuSort;
 
     fn host(name: &str, address: &str, group: Option<GroupId>) -> HostDraft {
         HostDraft::new(name, address, 22, "root", AuthKind::Password, group)
@@ -491,6 +507,32 @@ mod tests {
         assert_eq!(ids, [zen, web, api, db]);
         assert_eq!(hosts[0].detail(), "root@8.138.95.125:22");
         assert_eq!(hosts[1].detail(), "公司 · root@10.0.0.1:22");
+    }
+
+    #[test]
+    fn the_title_bar_can_order_the_same_hosts_by_name_or_connection() {
+        let hosts = || vec![quick(1, "web-02"), quick(2, "DB"), quick(3, "api")];
+        let mut by_name = hosts();
+        sort_quick_hosts(
+            &mut by_name,
+            HostMenuSort::Name,
+            &std::collections::HashSet::new(),
+        );
+        assert_eq!(
+            by_name.iter().map(|host| host.id).collect::<Vec<_>>(),
+            [HostId(3), HostId(2), HostId(1)]
+        );
+
+        let mut by_connection = hosts();
+        sort_quick_hosts(
+            &mut by_connection,
+            HostMenuSort::Connection,
+            &std::collections::HashSet::from([HostId(1), HostId(2)]),
+        );
+        assert_eq!(
+            by_connection.iter().map(|host| host.id).collect::<Vec<_>>(),
+            [HostId(2), HostId(1), HostId(3)]
+        );
     }
 
     fn quick(id: u64, name: &str) -> QuickHost {

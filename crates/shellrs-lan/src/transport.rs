@@ -820,8 +820,8 @@ pub(super) struct Seen {
     blocked: bool,
 }
 pub(super) struct ClientHandler {
-    expected: Option<String>,
-    seen: Arc<Mutex<Seen>>,
+    pub(super) expected: Option<String>,
+    pub(super) seen: Arc<Mutex<Seen>>,
 }
 impl russh::client::Handler for ClientHandler {
     type Error = russh::Error;
@@ -855,6 +855,13 @@ pub(super) fn runtime() -> Result<tokio::runtime::Runtime> {
         .build()?)
 }
 
+pub(super) struct Connection {
+    pub(super) session: russh::client::Handle<ClientHandler>,
+    seen: Seen,
+    pub(super) accepted: bool,
+    pub(super) endpoint: SocketAddr,
+}
+
 pub(super) async fn connect(
     core: &Core,
     endpoint: SocketAddr,
@@ -863,43 +870,37 @@ pub(super) async fn connect(
     password: Option<&str>,
     cancelled: &AtomicBool,
     wake: bool,
-) -> Result<(russh::client::Handle<ClientHandler>, Seen, bool)> {
+) -> Result<Connection> {
     let endpoint = crate::address::normalize_endpoint(endpoint);
-    ensure!(
-        core.is_active()
-            && crate::address::valid_stored_endpoint(endpoint)
-            && is_lan(endpoint.ip()),
-        "LAN cooperation unavailable"
-    );
-    let seen = Arc::new(Mutex::new(Seen::default()));
-    let configuration = Arc::new(russh::client::Config {
-        nodelay: true,
-        inactivity_timeout: Some(Duration::from_secs(150)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        ..Default::default()
-    });
-    let stream = crate::wake::connect(
-        core,
-        endpoint,
-        expected
-            .as_deref()
-            .filter(|peer| wake && mode == "trusted" && core.has_peer(peer)),
-        cancelled,
-    )
-    .await?;
-    stream.set_nodelay(true)?;
-    let mut session = tokio::time::timeout(
-        Duration::from_secs(5),
-        russh::client::connect_stream(
-            configuration,
-            stream,
-            ClientHandler {
-                expected,
-                seen: seen.clone(),
-            },
-        ),
-    )
-    .await??;
+    let paired = expected.as_deref().filter(|_| wake && mode == "trusted");
+    let check = || -> Result<()> {
+        ensure!(
+            !cancelled.load(Ordering::Acquire) && core.is_active(),
+            "command_cancelled_or_timed_out"
+        );
+        ensure!(
+            paired.is_none_or(|peer| core.has_peer(peer)),
+            "device is not paired"
+        );
+        ensure!(!core.is_blocked(endpoint.ip()), "blocked_by_device");
+        Ok(())
+    };
+    check()?;
+    let connection = async {
+        match paired {
+            Some(peer) => crate::endpoint::connect_paired(core, peer, endpoint, cancelled).await,
+            None => crate::endpoint::handshake(core, endpoint, expected.as_deref()).await,
+        }
+    };
+    let (mut session, seen, connected_to) = tokio::select! {
+        result = connection => result?,
+        error = async { loop {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if let Err(error) = check() { break error; }
+        } } => return Err(error),
+    };
+    check()?;
+    ensure!(!core.is_blocked(connected_to.ip()), "blocked_by_device");
     let user = format!(
         "shelllf-lan-v1:{mode}:{}",
         URL_SAFE_NO_PAD.encode(core.name.as_bytes())
@@ -943,13 +944,20 @@ pub(super) async fn connect(
             return Err(error);
         }
     };
+    check()?;
+    ensure!(!core.is_blocked(connected_to.ip()), "blocked_by_device");
     let found = seen.lock().unwrap().clone();
-    Ok((session, found, accepted))
+    Ok(Connection {
+        session,
+        seen: found,
+        accepted,
+        endpoint: connected_to,
+    })
 }
 
 pub(super) fn inspect(core: &Core, endpoint: SocketAddr) -> Result<Device> {
     runtime()?.block_on(async {
-        let (session, seen, _) = connect(
+        let Connection { session, seen, .. } = connect(
             core,
             endpoint,
             None,
@@ -980,7 +988,9 @@ pub(super) fn inspect(core: &Core, endpoint: SocketAddr) -> Result<Device> {
 
 pub(super) fn request_pair(core: &Core, device: &Device) -> Result<()> {
     runtime()?.block_on(async {
-        let (session, _, accepted) = connect(
+        let Connection {
+            session, accepted, ..
+        } = connect(
             core,
             device.endpoint,
             Some(device.id.clone()),
@@ -1000,7 +1010,9 @@ pub(super) fn request_pair(core: &Core, device: &Device) -> Result<()> {
 
 pub(super) fn pair_password(core: &Core, device: &Device, password: &str) -> Result<()> {
     runtime()?.block_on(async {
-        let (session, _, accepted) = connect(
+        let Connection {
+            session, accepted, ..
+        } = connect(
             core,
             device.endpoint,
             Some(device.id.clone()),
@@ -1021,12 +1033,13 @@ pub(super) fn pair_password(core: &Core, device: &Device, password: &str) -> Res
 pub(super) fn request(
     core: &Core,
     device: &Device,
+    paired: bool,
     request: RemoteRequest,
     cancel: &AtomicBool,
     output: &mut dyn FnMut(bool, &[u8]) -> io::Result<()>,
 ) -> Result<Response> {
     runtime()?.block_on(async {
-        let (session, _, accepted) = connect(core, device.endpoint, Some(device.id.clone()), "trusted", None, cancel, matches!(request, RemoteRequest::Hosts | RemoteRequest::Devices | RemoteRequest::Execute { .. })).await?;
+        let Connection { session, accepted, endpoint, .. } = connect(core, device.endpoint, Some(device.id.clone()), "trusted", None, cancel, paired && matches!(request, RemoteRequest::Hosts | RemoteRequest::Devices | RemoteRequest::Execute { .. })).await?;
         let result: Result<Response> = async {
         ensure!(!cancel.load(Ordering::Acquire) && core.is_active(), "command_cancelled_or_timed_out");
         ensure!(accepted, "device_not_authorized");
@@ -1069,6 +1082,9 @@ pub(super) fn request(
         }
         }.await;
         let _ = tokio::time::timeout(Duration::from_secs(1), session.disconnect(russh::Disconnect::ByApplication, "complete", "en")).await;
+        if paired && result.is_ok() && endpoint != device.endpoint {
+            core.remember_endpoint(&device.id, device.endpoint, endpoint)?;
+        }
         result
     })
 }

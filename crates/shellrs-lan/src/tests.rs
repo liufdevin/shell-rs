@@ -1045,6 +1045,9 @@ fn wildcard_listeners_share_one_identity_across_both_families_and_release_all_po
     let found = crate::discovery::discover_at(&targets).unwrap();
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].id, owner.id());
+    let routes = crate::discovery::peer_endpoints_at(owner.id(), &targets).unwrap();
+    assert_eq!(routes.len(), 2);
+    assert!(routes[0].is_ipv4() && routes[1].is_ipv6());
     for endpoint in network.tcp_addresses() {
         let mut endpoint = *endpoint;
         endpoint.set_ip(if endpoint.is_ipv4() {

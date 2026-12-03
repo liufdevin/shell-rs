@@ -887,6 +887,8 @@ impl Panel for TerminalPanel {
         let host_id = self.host_id;
         let terminal_id = self.id;
         let reconnect_dispatch = self.focus_handle(cx);
+        let serial_dispatch = self.focus_handle(cx);
+        let disconnect_dispatch = self.focus_handle(cx);
         let translation_dispatch = self.focus_handle(cx);
         let translation = cx
             .try_global::<crate::translation::TranslationEnabled>()
@@ -915,17 +917,51 @@ impl Panel for TerminalPanel {
                     window.dispatch_action(Box::new(OpenExplorer(host_id)), cx)
                 })
         });
-        let reconnect = Button::new(("reconnect", terminal_id.0))
-            .icon(Icon::new(CatalogIcon::RefreshCw))
-            .tooltip(t!("terminal.remote.reconnect"))
-            .on_click(move |_, window, cx| {
-                reconnect_dispatch.dispatch_action(&ReconnectTerminal(terminal_id), window, cx)
-            });
+        let serial = self.host.kind() == ProtocolKind::Serial;
+        let connected = matches!(
+            self.lifecycle(cx),
+            TerminalLifecycle::Starting | TerminalLifecycle::Running
+        );
+        let serial_control = serial.then(|| {
+            if connected {
+                Button::new(("serial-disconnect", terminal_id.0))
+                    .icon(Icon::new(CatalogIcon::Unplug))
+                    .label(t!("terminal.remote.disconnect"))
+                    .tooltip(t!("terminal.remote.disconnect"))
+                    .on_click(move |_, window, cx| {
+                        disconnect_dispatch.dispatch_action(
+                            &DisconnectTerminal(terminal_id),
+                            window,
+                            cx,
+                        )
+                    })
+            } else {
+                Button::new(("serial-connect", terminal_id.0))
+                    .icon(Icon::new(CatalogIcon::Plug))
+                    .label(t!("terminal.remote.connect"))
+                    .tooltip(t!("terminal.remote.connect"))
+                    .on_click(move |_, window, cx| {
+                        serial_dispatch.dispatch_action(&ReconnectTerminal(terminal_id), window, cx)
+                    })
+            }
+        });
+        // A live serial line keeps the familiar 重新连接 control beside the
+        // new 断开连接 button; while it is disconnected, 连接 is the one
+        // reconnection control.
+        let reconnect = (!serial || connected).then(|| {
+            Button::new(("reconnect", terminal_id.0))
+                .icon(Icon::new(CatalogIcon::RefreshCw))
+                .tooltip(t!("terminal.remote.reconnect"))
+                .on_click(move |_, window, cx| {
+                    reconnect_dispatch.dispatch_action(&ReconnectTerminal(terminal_id), window, cx)
+                })
+        });
         Some(
             translation
                 .into_iter()
+                .chain(serial_control)
                 .chain(sftp)
-                .chain([reconnect])
+                .chain(reconnect)
                 .collect(),
         )
     }
@@ -1134,6 +1170,13 @@ impl TabMenu {
             Icon::new(CatalogIcon::RefreshCw),
             Box::new(ReconnectTerminal(id)),
         );
+        if self.running {
+            menu = menu.menu_with_icon(
+                t!("terminal.remote.disconnect"),
+                Icon::new(CatalogIcon::Unplug),
+                Box::new(DisconnectTerminal(id)),
+            );
+        }
         if self.editable && exists {
             menu = menu
                 .menu_with_icon(

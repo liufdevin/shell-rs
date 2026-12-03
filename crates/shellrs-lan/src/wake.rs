@@ -123,6 +123,7 @@ impl Core {
         let response = crate::transport::request(
             self,
             device,
+            false,
             RemoteRequest::WakeInfo,
             cancelled,
             &mut |_, _| Ok(()),
@@ -168,82 +169,54 @@ impl Drop for Waking<'_> {
     }
 }
 
-pub(super) async fn connect(
-    core: &Core,
-    endpoint: SocketAddr,
-    peer: Option<&str>,
-    cancelled: &AtomicBool,
-) -> Result<tokio::net::TcpStream> {
-    connect_with_wake(
-        core,
-        endpoint,
-        peer,
-        cancelled,
-        Duration::from_secs(45),
-        || {
-            ensure!(!endpoint.ip().is_loopback(), "wake_network_unavailable");
-            let interfaces = peer.and_then(|peer| {
-                core.state
-                    .lock()
-                    .unwrap()
-                    .configuration
-                    .wake_peers
-                    .get(peer)
-                    .cloned()
-            });
-            let Some(interfaces) = interfaces.filter(|interfaces| !interfaces.is_empty()) else {
-                bail!("wake_info_unavailable");
-            };
-            send(&interfaces)
-        },
-    )
-    .await
+impl Core {
+    pub(super) fn paired_ipv4(&self, peer: &str, port: u16) -> Vec<SocketAddr> {
+        let state = self.state.lock().unwrap();
+        state
+            .configuration
+            .wake_peers
+            .get(peer)
+            .into_iter()
+            .flatten()
+            .map(|interface| SocketAddr::new(interface.address.into(), port))
+            .collect()
+    }
+
+    pub(super) fn wake_peer(&self, peer: &str, endpoint: SocketAddr) -> Result<()> {
+        ensure!(!endpoint.ip().is_loopback(), "wake_network_unavailable");
+        let interfaces = self
+            .state
+            .lock()
+            .unwrap()
+            .configuration
+            .wake_peers
+            .get(peer)
+            .cloned()
+            .filter(|interfaces| !interfaces.is_empty())
+            .ok_or_else(|| anyhow::anyhow!("wake_info_unavailable"))?;
+        send(&interfaces)
+    }
 }
 
-async fn connect_with_wake(
+/// Retry the same verified connection after sending one wake packet sequence
+/// across concurrent requests for this peer.
+pub(super) async fn retry<T>(
     core: &Core,
-    endpoint: SocketAddr,
-    peer: Option<&str>,
+    peer: &str,
     cancelled: &AtomicBool,
     wait: Duration,
     wake: impl FnOnce() -> Result<()>,
-) -> Result<tokio::net::TcpStream> {
+    dial: impl AsyncFn() -> Result<T>,
+) -> Result<T> {
     let check = || -> Result<()> {
         ensure!(
             !cancelled.load(Ordering::Acquire) && core.is_active(),
             "command_cancelled_or_timed_out"
         );
-        if let Some(peer) = peer {
-            ensure!(core.has_peer(peer), "device is not paired");
-        }
-        ensure!(!core.is_blocked(endpoint.ip()), "blocked_by_device");
-        ensure!(
-            crate::address::is_lan(endpoint.ip()),
-            "use a local network address"
-        );
+        ensure!(core.has_peer(peer), "device is not paired");
         Ok(())
     };
     check()?;
-    let dial = || async {
-        tokio::time::timeout(
-            Duration::from_secs(3),
-            tokio::net::TcpStream::connect(endpoint),
-        )
-        .await
-        .map_err(anyhow::Error::from)?
-        .map_err(anyhow::Error::from)
-    };
-    let failure = match dial().await {
-        Ok(stream) => {
-            check()?;
-            return Ok(stream);
-        }
-        Err(error) => error,
-    };
-    check()?;
-    let Some(peer) = peer else {
-        return Err(failure);
-    };
     let owner = {
         let mut waking = core.waking.lock().unwrap();
         let count = waking.entry(peer.to_owned()).or_default();
@@ -259,7 +232,7 @@ async fn connect_with_wake(
     while tokio::time::Instant::now() < deadline {
         check()?;
         tokio::time::sleep(Duration::from_millis(250)).await;
-        if let Ok(stream) = dial().await {
+        if let Ok(Ok(stream)) = tokio::time::timeout_at(deadline, dial()).await {
             check()?;
             return Ok(stream);
         }
@@ -310,11 +283,11 @@ mod tests {
         let runtime = crate::transport::runtime().unwrap();
         runtime.block_on(async {
             let cancelled = AtomicBool::new(false);
+            let dial = async || Ok(tokio::net::TcpStream::connect(endpoint).await?);
             let mut listener = None;
-            let stream = connect_with_wake(
+            let stream = retry(
                 &core,
-                endpoint,
-                Some("paired"),
+                "paired",
                 &cancelled,
                 Duration::from_secs(2),
                 || {
@@ -322,59 +295,40 @@ mod tests {
                     listener = Some(TcpListener::bind(endpoint)?);
                     Ok(())
                 },
+                dial,
             )
             .await
             .unwrap();
             assert!(!core.is_waking());
             drop(stream);
             drop(listener);
-            let result = connect_with_wake(
+            let result = retry(
                 &core,
-                endpoint,
-                Some("paired"),
+                "paired",
                 &cancelled,
                 Duration::from_secs(2),
                 || {
                     cancelled.store(true, Ordering::Release);
                     Ok(())
                 },
+                dial,
             )
             .await;
             assert!(result.unwrap_err().to_string().contains("cancelled"));
             assert!(!core.is_waking());
             cancelled.store(false, Ordering::Release);
-            let result = connect_with_wake(
-                &core,
-                endpoint,
-                Some("paired"),
-                &cancelled,
-                Duration::ZERO,
-                || Ok(()),
-            )
-            .await;
+            let result = retry(&core, "paired", &cancelled, Duration::ZERO, || Ok(()), dial).await;
             assert!(result.unwrap_err().to_string().contains("wake_timed_out"));
             assert!(!core.is_waking());
-            assert!(
-                connect_with_wake(
-                    &core,
-                    endpoint,
-                    None,
-                    &cancelled,
-                    Duration::ZERO,
-                    || panic!("unpaired access must not wake")
-                )
-                .await
-                .is_err()
-            );
             core.forget("paired").unwrap();
             assert!(
-                connect_with_wake(
+                retry(
                     &core,
-                    endpoint,
-                    Some("paired"),
+                    "paired",
                     &cancelled,
                     Duration::ZERO,
-                    || panic!("forgotten devices must not wake")
+                    || panic!("forgotten devices must not wake"),
+                    dial
                 )
                 .await
                 .is_err()

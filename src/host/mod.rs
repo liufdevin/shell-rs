@@ -30,7 +30,9 @@ pub use import::{
     open_mobaxterm_preview, read_mobaxterm_configuration,
 };
 pub use outline::{first_matching_host, group_options, host_tree_items, matches_query};
-pub use quick_connect::{QuickChoice, QuickHost, open_quick_connect_dialog, quick_hosts};
+pub use quick_connect::{
+    QuickChoice, QuickHost, open_quick_connect_dialog, quick_hosts, sort_quick_hosts,
+};
 pub use secret_fields::SecretFields;
 pub use shellrs_hosts::*;
 pub use ssh_link::{LinkKind, SshLink, standard_url};

@@ -23,7 +23,7 @@ use crate::{
     monitor::MonitorDetail,
     processes::ProcessSort,
     services::ServiceCommand,
-    settings::{AssistantApproval, AssistantRunIn},
+    settings::{AssistantApproval, AssistantRunIn, HostMenuSort},
     terminal::{
         BackspaceKey, LocalTerminalId, LocalTerminalKind, LocalTerminalStart, RemoteTerminalId,
         TerminalFindOption,
@@ -459,6 +459,8 @@ id_actions! {
 
     /// Show the SFTP 大小 column in another format, from its title's menu.
     SetFileSizeFormat(FileSizeFormat);
+    /// Change the title bar host dropdown order.
+    SetHostMenuSort(HostMenuSort);
     /// Show the dot files of one side of the SFTP tabs, or stop showing
     /// them: that side of every tab, kept in the settings.
     ToggleHiddenFiles(PaneSide);

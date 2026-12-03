@@ -35,7 +35,7 @@ struct Advertisement {
     key: String,
 }
 
-pub fn discover() -> Result<Vec<Device>> {
+fn discovery_targets() -> Vec<SocketAddr> {
     let mut targets = vec![
         SocketAddr::new(Ipv4Addr::BROADCAST.into(), DISCOVERY_PORT),
         SocketAddr::new(Ipv4Addr::LOCALHOST.into(), DISCOVERY_PORT),
@@ -65,10 +65,31 @@ pub fn discover() -> Result<Vec<Device>> {
     }
     targets.sort();
     targets.dedup();
-    discover_at(&targets)
+    targets
+}
+
+pub fn discover() -> Result<Vec<Device>> {
+    discover_at(&discovery_targets())
+}
+
+pub(super) fn peer_endpoints(peer: &str) -> Result<Vec<SocketAddr>> {
+    peer_endpoints_at(peer, &discovery_targets())
+}
+
+pub(super) fn peer_endpoints_at(peer: &str, targets: &[SocketAddr]) -> Result<Vec<SocketAddr>> {
+    let mut endpoints: Vec<_> = scan(targets, Some(peer))?
+        .into_iter()
+        .map(|device| device.endpoint)
+        .collect();
+    endpoints.sort_by_key(SocketAddr::is_ipv6);
+    Ok(endpoints)
 }
 
 pub fn discover_at(targets: &[SocketAddr]) -> Result<Vec<Device>> {
+    scan(targets, None)
+}
+
+fn scan(targets: &[SocketAddr], peer: Option<&str>) -> Result<Vec<Device>> {
     let mut sockets = Vec::new();
     for address in [
         IpAddr::V4(Ipv4Addr::UNSPECIFIED),
@@ -113,7 +134,11 @@ pub fn discover_at(targets: &[SocketAddr]) -> Result<Vec<Device>> {
                     break;
                 };
                 if let Some(device) = advertisement(&buffer[..count], source, nonce)
-                    && !found.iter().any(|known| known.id == device.id)
+                    && peer.is_none_or(|id| id == device.id)
+                    && !found.iter().any(|known| {
+                        known.id == device.id
+                            && (peer.is_none() || known.endpoint == device.endpoint)
+                    })
                     && found.len() < 64
                 {
                     found.push(device);

@@ -1,5 +1,7 @@
+use std::{collections::HashSet, rc::Rc};
+
 use gpui_kit::component::{
-    ActiveTheme as _, IconName, Selectable as _, Sizable as _, TITLE_BAR_HEIGHT, TitleBar,
+    ActiveTheme as _, Icon, IconName, Selectable as _, Sizable as _, TITLE_BAR_HEIGHT, TitleBar,
     button::{Button, ButtonGroup, ButtonVariants as _, DropdownButton},
     h_flex,
     menu::{DropdownMenu as _, PopupMenuItem},
@@ -10,12 +12,13 @@ use gpui_kit::*;
 use crate::app::{
     CatalogIcon, ConnectHost, NewCmderTerminal, NewHost, NewLocalTerminal, NewTemporaryConnection,
     OpenAdbDevices, OpenFlashing, OpenLocalTerminalOptions, OpenSerialAssistant, QuickConnect,
-    ShowCredentials, ShowForwards, ShowHosts, ShowUpdate, StartLocalTerminal, ToggleHostPanel,
-    ToggleTheme,
+    SetHostMenuSort, ShowCredentials, ShowForwards, ShowHosts, ShowUpdate, StartLocalTerminal,
+    ToggleHostPanel, ToggleTheme,
 };
-use crate::host::{HostStore, ProtocolKind, quick_hosts};
+use crate::host::{HostId, HostStore, ProtocolKind, quick_hosts, sort_quick_hosts};
 use crate::i18n::t;
 use crate::serial::SerialPresence;
+use crate::settings::{Choice as _, HostMenuSort};
 use crate::shared::{HostMark, tinted};
 use crate::terminal::{LocalTerminalKind, LocalTerminalStart};
 use crate::update::UpdateBadge;
@@ -39,6 +42,7 @@ pub fn render_title_bar(
     settings: &crate::settings::AppSettings,
     store: Entity<HostStore>,
     serial_presence: Entity<SerialPresence>,
+    connected_hosts: Rc<HashSet<HostId>>,
     active_host: Option<SharedString>,
     target: &FocusHandle,
     cx: &App,
@@ -137,7 +141,14 @@ pub fn render_title_bar(
                             .gap_1()
                             .on_mouse_down(MouseButton::Left, no_drag)
                             .child(sidebar_toggle(sidebar.is_some(), target))
-                            .child(host_dropdown(store, serial_presence, active_host, target)),
+                            .child(host_dropdown(
+                                store,
+                                serial_presence,
+                                connected_hosts,
+                                active_host,
+                                settings.host_menu_sort,
+                                target,
+                            )),
                     )
                 }),
         )
@@ -273,7 +284,9 @@ pub fn render_title_bar(
 fn host_dropdown(
     store: Entity<HostStore>,
     serial_presence: Entity<SerialPresence>,
+    connected_hosts: Rc<HashSet<HostId>>,
     active_host: Option<SharedString>,
+    sort: HostMenuSort,
     target: &FocusHandle,
 ) -> impl IntoElement {
     let target = target.clone();
@@ -290,16 +303,53 @@ fn host_dropdown(
         .dropdown_caret(true)
         .tooltip(t!("workspace.title_bar.host_dropdown_tooltip"))
         .accessibility_label(t!("workspace.title_bar.host_dropdown_tooltip"))
-        .dropdown_menu(move |menu, _, cx| {
-            let menu = menu.item(
-                PopupMenuItem::new(t!("workspace.title_bar.quick_connect"))
-                    .icon(IconName::Search)
-                    .on_click({
-                        let quick_target = quick_target.clone();
-                        move |_, window, cx| quick_target.dispatch_action(&QuickConnect, window, cx)
-                    }),
-            );
-            let hosts = quick_hosts(store.read(cx));
+        .dropdown_menu(move |menu, window, cx| {
+            let sort_target = target.clone();
+            let menu = menu
+                .item(
+                    PopupMenuItem::new(t!("workspace.title_bar.quick_connect"))
+                        .icon(IconName::Search)
+                        .on_click({
+                            let quick_target = quick_target.clone();
+                            move |_, window, cx| {
+                                quick_target.dispatch_action(&QuickConnect, window, cx)
+                            }
+                        }),
+                )
+                .separator()
+                .submenu_with_icon(
+                    Some(Icon::new(CatalogIcon::ListFilter)),
+                    t!("workspace.title_bar.host_sort"),
+                    window,
+                    cx,
+                    move |menu, _, _| {
+                        HostMenuSort::ALL.iter().fold(menu, |menu, &choice| {
+                            let dispatch = sort_target.clone();
+                            menu.item(
+                                PopupMenuItem::new(choice.label())
+                                    .checked(choice == sort)
+                                    .on_click(move |_, window, cx| {
+                                        dispatch.dispatch_action(
+                                            &SetHostMenuSort(choice),
+                                            window,
+                                            cx,
+                                        )
+                                    }),
+                            )
+                        })
+                    },
+                );
+            let mut hosts = quick_hosts(store.read(cx));
+            let mut online = (*connected_hosts).clone();
+            online.extend(hosts.iter().filter_map(|host| {
+                (host.protocol == ProtocolKind::Serial
+                    && serial_presence
+                        .read(cx)
+                        .state_for(&host.address)
+                        .is_online())
+                .then_some(host.id)
+            }));
+            sort_quick_hosts(&mut hosts, sort, &online);
             let menu = if hosts.is_empty() {
                 menu.separator()
                     .item(PopupMenuItem::new(t!("workspace.title_bar.no_hosts")).disabled(true))
@@ -312,6 +362,8 @@ fn host_dropdown(
                     menu.item(
                         PopupMenuItem::element(move |_, _| {
                             h_flex()
+                                .id(("host-menu-row", id.0))
+                                .test_support()
                                 .max_w(rems(24.))
                                 .gap_2()
                                 .child(
