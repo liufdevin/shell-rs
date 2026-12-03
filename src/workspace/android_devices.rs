@@ -25,10 +25,10 @@ impl Workspace {
         struct RemoteDetector(crate::adb::AdbConnection);
         impl crate::adb::AdbDetector for RemoteDetector {
             fn detect(&self, _: Option<&str>) -> crate::adb::AdbDetection {
-                crate::adb::AdbDetection::Matched(self.0.clone())
+                crate::adb::AdbDetection::Matched(self.0.clone().probe_remote_boot())
             }
         }
-        self.android_manager = Some(cx.new(|cx| {
+        let manager = cx.new(|cx| {
             DeviceManager::new(
                 std::sync::Arc::new(RemoteDetector(connection)),
                 self.android_tools.clone(),
@@ -36,7 +36,8 @@ impl Workspace {
                 window,
                 cx,
             )
-        }));
+        });
+        self.set_android_manager(manager, cx);
         self.android_manager_remote = true;
         self.show_android_manager(window, cx);
     }
@@ -53,8 +54,8 @@ impl Workspace {
             self.android_manager = None;
             self.android_manager_remote = false;
         }
-        self.android_manager.get_or_insert_with(|| {
-            cx.new(|cx| {
+        if self.android_manager.is_none() {
+            let manager = cx.new(|cx| {
                 DeviceManager::new(
                     self.adb_detector.clone(),
                     self.android_tools.clone(),
@@ -62,9 +63,16 @@ impl Workspace {
                     window,
                     cx,
                 )
-            })
-        });
+            });
+            self.set_android_manager(manager, cx);
+        }
         self.show_android_manager(window, cx);
+    }
+
+    fn set_android_manager(&mut self, manager: Entity<DeviceManager>, cx: &mut Context<Self>) {
+        let assistant = self.tools.read(cx).assistant().clone();
+        assistant.update(cx, |panel, _| panel.set_device_manager(manager.downgrade()));
+        self.android_manager = Some(manager);
     }
 
     fn show_android_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {

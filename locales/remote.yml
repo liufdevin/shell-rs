@@ -21,20 +21,20 @@ remote.debug.title:
   zh-CN: 临时连接设备
   en: Connect temporary device
 remote.debug.help:
-  zh-CN: 输入服务器地址、8 位设备短 ID（或完整设备 ID）和临时调试密钥，无需登录账号即可直接投屏。
-  en: Enter the server URL, 8-character short ID (or full device ID), and temporary debug key to mirror without signing in.
+  zh-CN: 输入服务器地址、9 位数字设备 ID（兼容旧 8 位短 ID 或完整设备 ID）和 8 位访问密码，无需登录账号即可直接投屏（支持临时调试或已开通直连权限的设备）。
+  en: Enter the server URL, 9-digit device ID (or legacy 8-character / full device ID), and 8-character access password to mirror without signing in.
 remote.debug.device_id:
   zh-CN: 设备 ID
   en: Device ID
 remote.debug.key:
-  zh-CN: 临时调试密钥
-  en: Debug key
+  zh-CN: 访问密码 / 调试密钥
+  en: Access password / debug key
 remote.debug.connect:
   zh-CN: 连接投屏
   en: Connect screen
 remote.debug.required:
-  zh-CN: 请输入设备 ID 和临时调试密钥。
-  en: Enter both the device ID and the debug key.
+  zh-CN: 请输入设备 ID 和访问密码。
+  en: Enter both the device ID and the access password.
 remote.register.open:
   zh-CN: 注册账号…
   en: Register account…
@@ -81,8 +81,8 @@ remote.register.submitted:
   zh-CN: "账号 %{username} 的注册申请已提交，等待平台管理员审核。"
   en: "Registration for %{username} submitted. Waiting for administrator approval."
 remote.error.debug_unavailable:
-  zh-CN: 设备 ID 或临时调试密钥无效、已过期，或设备未开启临时调试。
-  en: The device ID or debug key is invalid, expired, or temporary debug is not active.
+  zh-CN: 设备 ID 或访问密码无效、已过期、未获批直连权限，或设备未在线。
+  en: The device ID or access password is invalid, expired, not approved for direct access, or the device is offline.
 remote.error.rate_limited:
   zh-CN: 尝试次数过多，请稍后再试。
   en: Too many attempts. Try again later.

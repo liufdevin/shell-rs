@@ -227,6 +227,11 @@ impl Runner for FakeAdb {
             .next()
             .unwrap();
         let paths = quoted(script);
+        if script.starts_with("if [ \"$(cat /proc/sys/kernel/random/boot_id)\"")
+            && self.identities.lock().unwrap().get(serial) != paths.first()
+        {
+            return Ok(format!("\0{marker}changed\n").into_bytes());
+        }
         let mut output = Vec::new();
         if script.starts_with("( cd ") {
             let path = &paths[0];
@@ -271,6 +276,8 @@ impl Runner for FakeAdb {
         } else if script.starts_with("( rm -f -- ") {
             self.entries.lock().unwrap().remove(&paths[0]);
         } else if script.starts_with("( chmod ") || script.starts_with("( :\n)") {
+        } else if script.contains("getprop ro.product.model") {
+            output.extend_from_slice(b"ShellLF-Board\n");
         } else if script.starts_with("( mkdir -- ") {
             self.entries.lock().unwrap().insert(
                 paths[0].clone(),

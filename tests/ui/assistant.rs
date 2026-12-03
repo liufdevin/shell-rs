@@ -18,7 +18,7 @@ use crate::support::*;
 
 /// web-01's terminal in front with a model service saved, and the
 /// assistant's answers coming from `transport`.
-fn open(
+pub(super) fn open(
     cx: &mut TestAppContext,
     factory: Arc<FakeTerminalFactory>,
     transport: Arc<ScriptedTransport>,
@@ -79,7 +79,7 @@ fn exited(stdout: &str) -> Result<ExecOutcome, String> {
 }
 
 /// Type `text` into the panel's composer and send it.
-fn ask(cx: &mut TestAppContext, handle: WindowHandle<Root>, text: &str) {
+pub(super) fn ask(cx: &mut TestAppContext, handle: WindowHandle<Root>, text: &str) {
     in_frame(cx, handle, |window, cx| {
         window.click("assistant-composer", cx)
     });
@@ -738,4 +738,162 @@ async fn leaving_assistant_restores_the_right_sidebar_width(cx: &mut TestAppCont
     assert_eq!(right_width(cx), Some(gpui_kit::px(420.)));
     in_frame(cx, handle, |window, cx| window.click("tool-utilities", cx));
     assert_eq!(right_width(cx), Some(gpui_kit::px(320.)));
+}
+
+#[gpui_kit::test]
+async fn a_serial_assistant_sends_once_and_returns_the_bound_reply(cx: &mut TestAppContext) {
+    let serial = Arc::new(FakeTerminalFactory::default());
+    serial
+        .serial_replies
+        .lock()
+        .unwrap()
+        .push_back(b"ShellLF board v1.2\r\nOK\r\n".to_vec());
+    let mut store = HostStore::empty();
+    shellrs::host::HostData::insert_ai_provider(
+        &mut store,
+        AiProviderDraft::new(
+            "Claude",
+            AiProtocol::Anthropic,
+            "https://api.anthropic.com",
+            ["claude-test"],
+        ),
+    );
+    let host = store.insert_unnotified(HostDraft::serial(
+        "console",
+        "COM3",
+        shellrs::host::SerialSettings::default(),
+        None,
+    ));
+    let (handle, workspace) = open_workspace_with_terminals(
+        cx,
+        store,
+        Arc::new(FakeTerminalFactory::default()),
+        Arc::new(FixedSerialTerminalTransportProvider::new(serial.clone())),
+    );
+    let transport = ScriptedTransport::new();
+    transport.push(anthropic_tool(
+        "I’ll query it.",
+        "toolu_serial",
+        "serial_exchange",
+        serde_json::json!({
+            "payload": "AT+GMR",
+            "line_ending": "cr",
+            "wait_for": "OK",
+            "quiet_ms": 100,
+            "timeout_seconds": 2
+        }),
+    ));
+    transport.push(anthropic_text("The firmware is ShellLF board v1.2."));
+    workspace.update(cx, |workspace, cx| {
+        workspace.set_assistant_services(Ok(AssistantServices::in_memory(transport.clone())), cx)
+    });
+    turn_on(cx, &workspace, true);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ConnectHost(host)), cx)
+    });
+    wait_for(cx, handle, |window| {
+        window
+            .try_find("status-connection")
+            .is_some_and(|status| status.label() == Some("已连接 console"))
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| window.click("tool-assistant", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(SetConversationApproval(AssistantApproval::Ask)),
+            cx,
+        )
+    });
+    ask(cx, handle, "What firmware version is this board running?");
+    wait_for(cx, handle, |window| {
+        window.try_find("assistant-run-c1_0").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("assistant-run-always-c1_0").is_none());
+        window.click("assistant-run-c1_0", cx)
+    });
+    wait_for(cx, handle, |_| transport.requests().len() == 2).await;
+    assert_eq!(
+        serial
+            .writes
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .last()
+            .map(Vec::as_slice),
+        Some(b"AT+GMR\r".as_slice())
+    );
+    let second = transport.requests()[1].json();
+    let result = second["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(result.contains("ShellLF board v1.2"), "{result}");
+    assert!(result.contains("ended: marker found"), "{result}");
+}
+
+#[gpui_kit::test]
+async fn an_approved_ssh_call_does_not_follow_a_reconnect(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    factory
+        .background_outcomes
+        .lock()
+        .unwrap()
+        .push_back(exited("fresh connection\n"));
+    let transport = ScriptedTransport::new();
+    transport.push(anthropic_tool(
+        "",
+        "toolu_old_connection",
+        "run_command",
+        serde_json::json!({"command": "uptime"}),
+    ));
+    transport.push(anthropic_text("The old connection changed."));
+    transport.push(anthropic_tool(
+        "",
+        "toolu_new_connection",
+        "run_command",
+        serde_json::json!({"command": "uptime"}),
+    ));
+    transport.push(anthropic_text("Fresh result."));
+    let transcript = transport.clone();
+    let (handle, _workspace) = open(cx, factory.clone(), transport);
+    in_frame(cx, handle, |window, cx| window.click("tool-assistant", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(SetConversationApproval(AssistantApproval::Ask)),
+            cx,
+        )
+    });
+    ask(cx, handle, "Check uptime");
+    wait_for(cx, handle, |window| {
+        window.try_find("assistant-run-c1_0").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ReconnectTerminal(shellrs::terminal::RemoteTerminalId(
+                INITIAL_WEB_TERMINAL,
+            ))),
+            cx,
+        )
+    });
+    wait_for(cx, handle, |_| factory.starts() >= 2).await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("assistant-run-c1_0", cx)
+    });
+    wait_for(cx, handle, |_| transcript.requests().len() == 2).await;
+    assert!(factory.background_commands.lock().unwrap().is_empty());
+    wait_for(cx, handle, |window| {
+        window.try_find("assistant-send").is_some()
+    })
+    .await;
+    ask(cx, handle, "Check the reconnected terminal");
+    wait_for(cx, handle, |window| {
+        window.try_find("assistant-run-c5_0").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("assistant-run-c5_0", cx)
+    });
+    wait_for(cx, handle, |_| transcript.requests().len() == 4).await;
+    assert_eq!(*factory.background_commands.lock().unwrap(), ["uptime"]);
 }

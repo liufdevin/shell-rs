@@ -27,14 +27,17 @@ use gpui_kit::*;
 use shellrs_assistant::{
     ApiKey, Approval, Capabilities, ConversationChoice, ConversationSummary, HostContext, Message,
     NewConversation, NoticeKind, Part, ProviderConfig, Remembered, ResultStatus, Role, RunIn,
-    Session, SessionEvent, SessionFailure, SessionSetup, ToolAnswer, ToolCall, TurnEnd, Usage,
-    command_kinds,
+    SerialFormat, SerialLineEnding, Session, SessionEvent, SessionFailure, SessionSetup,
+    ToolAnswer, ToolCall, TurnEnd, Usage, command_kinds,
 };
 
 use super::core_protocol;
 use super::describe::{provider_error, turn_end};
 use super::models_menu::{default_model, model_groups, model_items};
-use super::run::{RunningCommand, insert, read_file, run_beside, run_in_terminal, with_cwd};
+use super::run::{
+    RunningCommand, SerialRun, insert, read_file, run_adb, run_beside, run_in_terminal, run_serial,
+    with_cwd,
+};
 use super::service::AssistantService;
 use crate::analytics::Counter;
 use crate::app::AiModelChoice;
@@ -47,7 +50,7 @@ use crate::app::{
 use crate::host::{AiProvider, HostOs, HostStore};
 use crate::i18n::t;
 use crate::settings::{AssistantApproval, AssistantRunIn, Choice as _, SettingsStore};
-use crate::terminal::RemoteTerminalId;
+use crate::terminal::{RemoteTerminalId, SerialExpect};
 use crate::workspace::ToolTerminal;
 
 /// What the panel tells the workspace: what to count.
@@ -66,9 +69,20 @@ enum Phase {
 
 struct CallState {
     call: ToolCall,
+    binding: TerminalBinding,
     dangerous: bool,
     phase: Phase,
     running: Option<RunningCommand>,
+}
+
+/// The connection a model turn was started on. A tool call keeps this
+/// snapshot through approval and execution so a reconnect cannot silently
+/// move the call to a different session.
+#[derive(Clone)]
+struct TerminalBinding {
+    host: crate::host::HostId,
+    generation: Option<u64>,
+    adb: Option<crate::adb::AdbConnection>,
 }
 
 /// What the panel says under the conversation.
@@ -82,11 +96,13 @@ enum Status {
 /// A terminal's conversation.
 struct Chat {
     terminal: ToolTerminal,
+    binding: TerminalBinding,
+    capabilities: Capabilities,
     conversation: Option<ConversationSummary>,
     messages: Vec<Message>,
     session: Option<Session>,
     /// The API key is being read to start a session.
-    starting: bool,
+    starting: Option<Task<()>>,
     /// The session started and has not said `Opened` yet.
     opening: bool,
     /// What the user sent before the session could take it.
@@ -154,6 +170,7 @@ pub struct AssistantPanel {
     settings: Entity<SettingsStore>,
     service: Entity<AssistantService>,
     dispatch: FocusHandle,
+    device_manager: Option<WeakEntity<crate::adb::DeviceManager>>,
     target: Option<ToolTerminal>,
     showing: bool,
     chats: HashMap<RemoteTerminalId, Chat>,
@@ -170,6 +187,32 @@ fn language() -> &'static str {
         "Simplified Chinese"
     } else {
         "English"
+    }
+}
+
+fn chat_capabilities(terminal: &ToolTerminal, binding: &TerminalBinding) -> Capabilities {
+    Capabilities {
+        run_command: terminal.ssh,
+        read_file: terminal.ssh && !terminal.shell_only,
+        serial_exchange: terminal.serial,
+        adb: binding.adb.is_some(),
+    }
+}
+
+fn serial_line_ending(
+    format: SerialFormat,
+    ending: Option<SerialLineEnding>,
+    default: crate::serial::SerialLineEnding,
+) -> crate::serial::SerialLineEnding {
+    if format == SerialFormat::Hex {
+        return crate::serial::SerialLineEnding::None;
+    }
+    let Some(ending) = ending else { return default };
+    match ending {
+        SerialLineEnding::None => crate::serial::SerialLineEnding::None,
+        SerialLineEnding::Lf => crate::serial::SerialLineEnding::Lf,
+        SerialLineEnding::Cr => crate::serial::SerialLineEnding::Cr,
+        SerialLineEnding::CrLf => crate::serial::SerialLineEnding::CrLf,
     }
 }
 
@@ -211,6 +254,7 @@ impl AssistantPanel {
             settings,
             service,
             dispatch,
+            device_manager: None,
             target: None,
             showing: false,
             chats: HashMap::new(),
@@ -227,6 +271,15 @@ impl AssistantPanel {
         showing: bool,
         cx: &mut Context<Self>,
     ) {
+        if self.current() != target.as_ref().map(|terminal| terminal.id)
+            && let Some(chat) = self.chat_mut()
+            && chat.calls.values().any(|call| call.phase == Phase::Asking)
+        {
+            if let Some(session) = &chat.session {
+                session.stop();
+            }
+            stop_calls(chat);
+        }
         self.showing = showing;
         if let Some(terminal) = &target
             && showing
@@ -253,14 +306,36 @@ impl AssistantPanel {
         cx.notify();
     }
 
+    pub(crate) fn set_device_manager(&mut self, manager: WeakEntity<crate::adb::DeviceManager>) {
+        self.device_manager = Some(manager);
+    }
+
+    fn terminal_binding(&self, terminal: &ToolTerminal, cx: &App) -> TerminalBinding {
+        let view = terminal.view.upgrade();
+        let adb = self
+            .device_manager
+            .as_ref()
+            .and_then(WeakEntity::upgrade)
+            .and_then(|manager| manager.read(cx).manually_selected_connection())
+            .or_else(|| view.as_ref()?.read(cx).serial_service_adb(cx));
+        TerminalBinding {
+            host: terminal.host,
+            generation: view.map(|view| view.read(cx).generation(cx)),
+            adb,
+        }
+    }
+
     fn new_chat(&self, terminal: ToolTerminal, cx: &mut Context<Self>) -> Chat {
         let defaults = &self.settings.read(cx).settings().assistant;
+        let binding = self.terminal_binding(&terminal, cx);
         Chat {
+            capabilities: chat_capabilities(&terminal, &binding),
+            binding,
             terminal,
             conversation: None,
             messages: Vec::new(),
             session: None,
-            starting: false,
+            starting: None,
             opening: false,
             pending: None,
             streaming: String::new(),
@@ -350,11 +425,18 @@ impl AssistantPanel {
         let Some(chat) = self.chats.get(&id) else {
             return false;
         };
-        if chat.busy || chat.starting {
+        if chat.busy {
             return false;
         }
         let context = self.host_context(chat, cx);
+        let binding = self.terminal_binding(&chat.terminal, cx);
+        let capabilities = chat_capabilities(&chat.terminal, &binding);
         let chat = self.chats.get_mut(&id).expect("looked up above");
+        chat.binding = binding;
+        if chat.capabilities != capabilities {
+            chat.capabilities = capabilities;
+            chat.session = None;
+        }
         chat.status = None;
         chat.busy = true;
         cx.emit(AssistantPanelEvent::Count(Counter::AssistantMessage));
@@ -391,10 +473,8 @@ impl AssistantPanel {
         }
         let secrets = self.store.read(cx).secrets();
         let key = provider.key_secret();
-        if let Some(chat) = self.chats.get_mut(&id) {
-            chat.starting = true;
-        }
-        cx.spawn(async move |this, cx| {
+        let chat = self.chats.get_mut(&id).expect("looked up above");
+        chat.starting = Some(cx.spawn(async move |this, cx| {
             let key = cx
                 .background_executor()
                 .spawn(async move { secrets.get(&key).ok().flatten() })
@@ -406,8 +486,7 @@ impl AssistantPanel {
                     .map(ApiKey::new);
                 this.session_ready(id, provider, model, key, cx);
             });
-        })
-        .detach();
+        }));
     }
 
     fn session_ready(
@@ -423,7 +502,7 @@ impl AssistantPanel {
             (service.services().cloned(), service.handle().cloned())
         else {
             if let Some(chat) = self.chats.get_mut(&id) {
-                chat.starting = false;
+                chat.starting = None;
                 chat.busy = false;
                 chat.pending = None;
                 chat.status = Some(Status::Failed(t!("assistant.service.unavailable")));
@@ -442,7 +521,7 @@ impl AssistantPanel {
         let Some(chat) = self.chats.get_mut(&id) else {
             return;
         };
-        chat.starting = false;
+        chat.starting = None;
         let saved = chat.conversation.as_ref().filter(|conversation| {
             matches!(
                 services.store.conversation(&conversation.public_id),
@@ -469,11 +548,7 @@ impl AssistantPanel {
             store: services.store.clone(),
             conversation,
             language: language().into(),
-            // A bastion host's link has no SFTP beside the shell.
-            capabilities: Capabilities {
-                run_command: true,
-                read_file: !chat.terminal.shell_only,
-            },
+            capabilities: chat.capabilities,
             approval: chat.approval,
         };
         let session = Session::start(&handle, setup);
@@ -526,7 +601,7 @@ impl AssistantPanel {
                 self.on_event(id, event, cx);
             }
             if let Some(chat) = self.chats.get(&id) {
-                going |= chat.busy || chat.starting || chat.opening;
+                going |= chat.busy || chat.opening;
             }
         }
         if changed {
@@ -589,6 +664,7 @@ impl AssistantPanel {
                     call_id.clone(),
                     CallState {
                         call,
+                        binding: chat.binding.clone(),
                         dangerous,
                         phase: if needs_approval {
                             Phase::Asking
@@ -691,6 +767,10 @@ impl AssistantPanel {
         cx: &mut Context<Self>,
     ) {
         let handle = self.service.read(cx).handle().cloned();
+        let current = self
+            .chats
+            .get(&id)
+            .map(|chat| self.terminal_binding(&chat.terminal, cx));
         let Some(chat) = self.chats.get_mut(&id) else {
             return;
         };
@@ -701,16 +781,47 @@ impl AssistantPanel {
             return;
         };
         state.phase = Phase::Running;
+        let binding = &state.binding;
+        let adb = binding.adb.clone();
         let Some(view) = chat.terminal.view.upgrade() else {
             answerer.answer(
                 call_id,
                 ToolAnswer::Failed {
                     reason: t!("assistant.run.no_terminal").to_string(),
                 },
-                remember,
+                false,
             );
             return;
         };
+        if chat.terminal.host != binding.host
+            || !view.read(cx).matches_generation(binding.generation, cx)
+        {
+            answerer.answer(
+                call_id,
+                ToolAnswer::Failed {
+                    reason: t!("assistant.run.connection_changed").to_string(),
+                },
+                false,
+            );
+            return;
+        }
+        if matches!(
+            state.call,
+            ToolCall::RunAdbCommand { .. } | ToolCall::ReadAdbLogcat { .. }
+        ) && let Some(device) = &adb
+            && !current
+                .and_then(|target| target.adb)
+                .is_some_and(|current| device.same_assistant_target(&current))
+        {
+            answerer.answer(
+                call_id,
+                ToolAnswer::Failed {
+                    reason: t!("adb.device_changed").to_string(),
+                },
+                false,
+            );
+            return;
+        }
         match state.call.clone() {
             ToolCall::ReadTerminal { lines } => {
                 let text = view.read(cx).recent_text(lines, cx);
@@ -758,6 +869,160 @@ impl AssistantPanel {
                     remember,
                 ),
             },
+            ToolCall::SerialExchange {
+                payload,
+                format,
+                line_ending,
+                wait_for,
+                quiet,
+                timeout,
+            } => {
+                if !chat.terminal.serial {
+                    answerer.answer(
+                        call_id,
+                        ToolAnswer::Failed {
+                            reason: t!("assistant.run.no_serial").to_string(),
+                        },
+                        remember,
+                    );
+                    return;
+                }
+                let encoded = view.read(cx).serial_tool_message(
+                    &payload,
+                    format == SerialFormat::Hex,
+                    serial_line_ending(
+                        format,
+                        line_ending,
+                        self.settings.read(cx).serial_assistant().sender.ending,
+                    ),
+                    false,
+                    cx,
+                );
+                let expect = match wait_for.as_ref() {
+                    Some((marker, marker_format)) => view
+                        .read(cx)
+                        .serial_tool_message(
+                            marker,
+                            *marker_format == SerialFormat::Hex,
+                            crate::serial::SerialLineEnding::None,
+                            false,
+                            cx,
+                        )
+                        .map(SerialExpect::Pattern),
+                    None => Ok(SerialExpect::Any),
+                };
+                match (encoded, expect) {
+                    (Ok(sent), Ok(expect)) => {
+                        let running = run_serial(
+                            &view,
+                            SerialRun::new(Some(sent), expect, quiet, timeout, wait_for, format),
+                            (call_id.to_owned(), answerer, remember),
+                            cx,
+                        );
+                        state.running = Some(running);
+                    }
+                    (Err(reason), _) | (_, Err(reason)) => answerer.answer(
+                        call_id,
+                        ToolAnswer::Failed {
+                            reason: reason.to_string(),
+                        },
+                        remember,
+                    ),
+                }
+            }
+            ToolCall::SerialRead {
+                wait_for,
+                at_least_bytes,
+                quiet,
+                timeout,
+            } => {
+                if !chat.terminal.serial {
+                    answerer.answer(
+                        call_id,
+                        ToolAnswer::Failed {
+                            reason: t!("assistant.run.no_serial").to_string(),
+                        },
+                        remember,
+                    );
+                    return;
+                }
+                let expect = match wait_for.as_ref() {
+                    Some((marker, marker_format)) => view
+                        .read(cx)
+                        .serial_tool_message(
+                            marker,
+                            *marker_format == SerialFormat::Hex,
+                            crate::serial::SerialLineEnding::None,
+                            false,
+                            cx,
+                        )
+                        .map(SerialExpect::Pattern),
+                    None => Ok(at_least_bytes.map_or(SerialExpect::Any, SerialExpect::AtLeast)),
+                };
+                match expect {
+                    Ok(expect) => {
+                        let running = run_serial(
+                            &view,
+                            SerialRun::new(
+                                None,
+                                expect,
+                                quiet,
+                                timeout,
+                                wait_for,
+                                SerialFormat::Text,
+                            ),
+                            (call_id.to_owned(), answerer, remember),
+                            cx,
+                        );
+                        state.running = Some(running);
+                    }
+                    Err(reason) => answerer.answer(
+                        call_id,
+                        ToolAnswer::Failed {
+                            reason: reason.to_string(),
+                        },
+                        remember,
+                    ),
+                }
+            }
+            ToolCall::RunAdbCommand { command, timeout } => {
+                let Some(device) = adb else {
+                    answerer.answer(
+                        call_id,
+                        ToolAnswer::Failed {
+                            reason: t!("assistant.run.no_adb").to_string(),
+                        },
+                        remember,
+                    );
+                    return;
+                };
+                let running = run_adb(
+                    device,
+                    command,
+                    timeout,
+                    (call_id.to_owned(), answerer, remember),
+                );
+                state.running = Some(running);
+            }
+            ToolCall::ReadAdbLogcat { lines, timeout } => {
+                let Some(device) = adb else {
+                    answerer.answer(
+                        call_id,
+                        ToolAnswer::Failed {
+                            reason: t!("assistant.run.no_adb").to_string(),
+                        },
+                        remember,
+                    );
+                    return;
+                };
+                let running = run_adb(
+                    device,
+                    format!("logcat -d -t {lines}"),
+                    timeout,
+                    (call_id.to_owned(), answerer, remember),
+                );
+                state.running = Some(running);
+            }
         }
     }
 
@@ -841,6 +1106,24 @@ impl AssistantPanel {
         let Some(view) = chat.terminal.view.upgrade() else {
             return;
         };
+        if chat.terminal.host != state.binding.host
+            || !view
+                .read(cx)
+                .matches_generation(state.binding.generation, cx)
+        {
+            let answer = ToolAnswer::Failed {
+                reason: t!("assistant.run.connection_changed").to_string(),
+            };
+            let chat = self.chats.get_mut(&id).expect("looked up above");
+            if let Some(state) = chat.calls.get_mut(call_id) {
+                state.phase = Phase::Running;
+            }
+            if let Some(session) = &chat.session {
+                session.answer(call_id, answer, false);
+            }
+            cx.notify();
+            return;
+        }
         let answer = match insert(&view, &command, windows, cx) {
             Ok(()) => ToolAnswer::Inserted { command },
             Err(reason) => ToolAnswer::Failed {
@@ -873,8 +1156,10 @@ impl AssistantPanel {
                 session.stop();
             }
             stop_calls(chat);
-            if chat.starting {
+            if chat.starting.take().is_some() {
                 chat.pending = None;
+                chat.busy = false;
+                chat.status = Some(Status::Ended(TurnEnd::Stopped));
             }
         }
         cx.notify();
@@ -1198,7 +1483,7 @@ impl AssistantPanel {
     /// it and a round 发送 (停止 while a turn goes on); under the frame,
     /// where commands run, how they are approved, and the tokens used.
     fn render_footer(&self, chat: &Chat, cx: &mut Context<Self>) -> impl IntoElement {
-        let busy = chat.busy || chat.starting;
+        let busy = chat.busy;
         let empty = self.composer.read(cx).value().trim().is_empty();
         let dispatch = self.dispatch.clone();
         let usage = if chat.usage_unknown && chat.usage.total() == 0 {
@@ -1465,8 +1750,12 @@ fn always_label(call: &ToolCall) -> SharedString {
             None => t!("assistant.call.run_always_command"),
         },
         ToolCall::ReadFile { .. } => t!("assistant.call.run_always_file"),
-        // Never asked about.
-        ToolCall::ReadTerminal { .. } => SharedString::default(),
+        // These tools do not support remembered approval.
+        ToolCall::ReadTerminal { .. }
+        | ToolCall::SerialRead { .. }
+        | ToolCall::SerialExchange { .. }
+        | ToolCall::RunAdbCommand { .. }
+        | ToolCall::ReadAdbLogcat { .. } => SharedString::default(),
     }
 }
 
@@ -1564,6 +1853,29 @@ fn call_detail(
             with_cwd(text("command").unwrap_or_default(), text("cwd"))
         )),
         "read_file" => text("path").map(str::to_owned),
+        "serial_exchange" => text("payload").map(|payload| {
+            format!(
+                "{} · {}",
+                input
+                    .get("format")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("text")
+                    .to_uppercase(),
+                payload
+            )
+        }),
+        "serial_read" => Some(t!("assistant.call.serial_read").to_string()),
+        "run_adb_command" => text("command").map(|command| format!("ADB · {command}")),
+        "read_adb_logcat" => Some(
+            t!(
+                "assistant.call.read_adb_logcat",
+                lines = input
+                    .get("lines")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(200)
+            )
+            .to_string(),
+        ),
         _ => None,
     };
     let output = output.filter(|output| !output.is_empty());
@@ -1593,6 +1905,16 @@ fn call_label(name: &str, input: &serde_json::Value) -> SharedString {
         ),
         "run_command" => text("command").into(),
         "read_file" => t!("assistant.call.read_file", path = text("path")),
+        "serial_exchange" => t!("assistant.call.serial_exchange", payload = text("payload")),
+        "serial_read" => t!("assistant.call.serial_read"),
+        "run_adb_command" => t!("assistant.call.run_adb_command", command = text("command")),
+        "read_adb_logcat" => t!(
+            "assistant.call.read_adb_logcat",
+            lines = input
+                .get("lines")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(200)
+        ),
         other => other.to_owned().into(),
     }
 }
@@ -1873,25 +2195,31 @@ fn render_call(
                                     )
                                 }),
                         )
-                        .child(
-                            Button::new(SharedString::from(format!("assistant-run-always-{id}")))
+                        .when(!call.always.is_empty(), |row| {
+                            row.child(
+                                Button::new(SharedString::from(format!(
+                                    "assistant-run-always-{id}"
+                                )))
                                 .xsmall()
                                 .outline()
                                 .label(call.always.clone())
                                 .when_some(call.always_tip.clone(), |button, tip| {
                                     button.tooltip(tip)
                                 })
-                                .on_click(move |_, window, cx| {
-                                    always.dispatch_action(
-                                        &RunAssistantCall {
-                                            id: always_id.clone(),
-                                            remember: true,
-                                        },
-                                        window,
-                                        cx,
-                                    )
-                                }),
-                        )
+                                .on_click(
+                                    move |_, window, cx| {
+                                        always.dispatch_action(
+                                            &RunAssistantCall {
+                                                id: always_id.clone(),
+                                                remember: true,
+                                            },
+                                            window,
+                                            cx,
+                                        )
+                                    },
+                                ),
+                            )
+                        })
                         .when(call.command, |row| {
                             row.child(
                                 Button::new(SharedString::from(format!("assistant-insert-{id}")))
@@ -1924,4 +2252,30 @@ fn render_call(
         );
     }
     column.into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SerialFormat, SerialLineEnding, serial_line_ending};
+    use crate::serial::SerialLineEnding as Ending;
+
+    #[test]
+    fn only_text_inherits_the_serial_sender_line_ending() {
+        assert_eq!(
+            serial_line_ending(SerialFormat::Hex, None, Ending::CrLf),
+            Ending::None
+        );
+        assert_eq!(
+            serial_line_ending(SerialFormat::Text, None, Ending::CrLf),
+            Ending::CrLf
+        );
+        assert_eq!(
+            serial_line_ending(
+                SerialFormat::Text,
+                Some(SerialLineEnding::None),
+                Ending::CrLf
+            ),
+            Ending::None
+        );
+    }
 }

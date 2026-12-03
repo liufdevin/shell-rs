@@ -47,6 +47,7 @@ pub use session::{
 };
 pub use store::{ConversationSummary, Store};
 pub use tools::{
-    Capabilities, CommandAnswer, CommandEnd, DEFAULT_TIMEOUT, FILE_LIMIT, MOST_TIMEOUT,
-    OUTPUT_HEAD, OUTPUT_TAIL, Output, RanAs, ToolAnswer, ToolCall,
+    AdbAnswer, Capabilities, CommandAnswer, CommandEnd, DEFAULT_TIMEOUT, FILE_LIMIT, MOST_TIMEOUT,
+    OUTPUT_HEAD, OUTPUT_TAIL, Output, RanAs, SerialAnswer, SerialEnd, SerialFormat,
+    SerialLineEnding, ToolAnswer, ToolCall,
 };

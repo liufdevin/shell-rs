@@ -820,7 +820,12 @@ impl Conversation {
                     if remember {
                         self.remembered.remember(&call);
                     }
-                    if matches!(answer, ToolAnswer::Command(_)) {
+                    if matches!(answer, ToolAnswer::Command(_))
+                        || (matches!(
+                            call,
+                            ToolCall::SerialExchange { .. } | ToolCall::RunAdbCommand { .. }
+                        ) && !matches!(answer, ToolAnswer::Denied { .. }))
+                    {
                         ran += 1;
                     }
                     let answer = write_answer(&answer);
@@ -855,6 +860,10 @@ impl Conversation {
             ToolCall::ReadTerminal { .. } => return (false, false),
             ToolCall::RunCommand { command, .. } => is_dangerous(command),
             ToolCall::ReadFile { path } => is_sensitive(path),
+            ToolCall::SerialRead { .. } => return (false, false),
+            ToolCall::SerialExchange { .. } => true,
+            ToolCall::ReadAdbLogcat { .. } => return (false, false),
+            ToolCall::RunAdbCommand { command, .. } => is_dangerous(command),
         };
         if self.remembered.covers(call) {
             return (false, dangerous);

@@ -289,8 +289,8 @@ settings.interaction.copy_on_select:
   zh-CN: 选中复制
   en: Copy on select
 settings.interaction.copy_on_select_description:
-  zh-CN: 松开鼠标时复制选中文字。Alt + 左键拖动可块选，复制不带换行。
-  en: Copy selected text on release. Alt + left-drag selects a block and copies without line breaks.
+  zh-CN: 松开鼠标时复制选中文字。Alt + 左键拖动可块选，复制时保留换行。
+  en: Copy selected text on release. Alt + left-drag copies a rectangular selection with its line breaks.
 settings.interaction.right_click:
   zh-CN: 右键行为
   en: Right-click

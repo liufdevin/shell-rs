@@ -330,6 +330,79 @@ async fn apk_picker_and_app_selection_run_on_the_selected_android_device(cx: &mu
 }
 
 #[gpui_kit::test]
+async fn assistant_approval_detects_a_device_switch(cx: &mut TestAppContext) {
+    use shellrs_assistant::testing::{ScriptedTransport, anthropic_text, anthropic_tool};
+    let model = ScriptedTransport::new();
+    model.push(anthropic_tool(
+        "",
+        "adb1",
+        "run_adb_command",
+        serde_json::json!({"command": "uptime"}),
+    ));
+    model.push(anthropic_text("Selection changed."));
+    let (handle, workspace) =
+        super::assistant::open(cx, Arc::new(FakeTerminalFactory::default()), model.clone());
+    workspace.update(cx, |workspace, _| {
+        workspace.set_adb_detector(Arc::new(Devices(vec![("one", "First"), ("two", "Second")])));
+        workspace.set_android_tools(Arc::new(Tools::default()));
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("open-adb-devices", cx)
+    });
+    detected(cx, handle).await;
+    select(cx, handle, &["down", "enter"]);
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("android-device-select").value(),
+            Some("First（one）")
+        );
+        window.press("escape", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    in_frame(cx, handle, |window, cx| window.click("tool-assistant", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.click("assistant-approval", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("assistant-approval-ask", cx)
+    });
+    super::assistant::ask(cx, handle, "Read the device uptime");
+    cx.wait_for(handle.into(), Duration::from_secs(10), |window, _| {
+        window.try_find("assistant-run-c1_0").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("open-adb-devices", cx)
+    });
+    detected(cx, handle).await;
+    select(cx, handle, &["down", "enter"]);
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("android-device-select").value(),
+            Some("Second（two）")
+        );
+        window.press("escape", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("assistant-run-c1_0", cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(10), |_, _| {
+        model.requests().len() == 2
+    })
+    .await;
+    let response = &model.requests()[1].json()["messages"][2]["content"][0];
+    assert_eq!(response["is_error"], true);
+    assert!(
+        response["content"]
+            .as_str()
+            .unwrap()
+            .contains("设备已重启或改变"),
+        "{response}"
+    );
+}
+
+#[gpui_kit::test]
 async fn mirror_survives_dialog_close_and_stops_on_request(cx: &mut TestAppContext) {
     let tools = Arc::new(Tools::default());
     let (handle, _workspace) = open(cx, vec![("android", "Helper A133")], tools.clone());

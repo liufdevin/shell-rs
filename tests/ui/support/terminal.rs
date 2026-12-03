@@ -57,6 +57,8 @@ pub struct FakeTerminalFactory {
     pub breaks: Arc<AtomicUsize>,
     /// What a file transfer sent ([`TerminalTransportCommand::WriteData`]).
     pub data: Arc<Mutex<Vec<Vec<u8>>>>,
+    /// Replies sent for assistant serial exchanges, one per exchange.
+    pub serial_replies: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
 impl FakeTerminalFactory {
@@ -174,6 +176,7 @@ impl TerminalTransportFactory for FakeTerminalFactory {
             sftp_opens: self.sftp_opens.clone(),
             breaks: self.breaks.clone(),
             data: self.data.clone(),
+            serial_replies: self.serial_replies.clone(),
             monitor_busy: self.monitor_busy.clone(),
         })
     }
@@ -193,6 +196,7 @@ pub struct FakeTerminalTransport {
     pub sftp_opens: Arc<Mutex<Vec<usize>>>,
     pub breaks: Arc<AtomicUsize>,
     pub data: Arc<Mutex<Vec<Vec<u8>>>>,
+    pub serial_replies: Arc<Mutex<std::collections::VecDeque<Vec<u8>>>>,
 }
 
 impl TerminalTransport for FakeTerminalTransport {
@@ -275,6 +279,56 @@ impl TerminalTransport for FakeTerminalTransport {
                 TerminalTransportCommand::SerialWriteChecked { bytes, reply } => {
                     self.writes.lock().unwrap().push(bytes);
                     let _ = reply.send(Ok(()));
+                }
+                TerminalTransportCommand::SerialExchange(request) => {
+                    if let Some(bytes) = &request.bytes {
+                        self.writes
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .push(bytes.clone());
+                        events.send_blocking(TerminalTransportEvent::Output(bytes.clone()))?;
+                    }
+                    let reply_bytes = self
+                        .serial_replies
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .pop_front()
+                        .unwrap_or_default();
+                    if !reply_bytes.is_empty() {
+                        events
+                            .send_blocking(TerminalTransportEvent::Output(reply_bytes.clone()))?;
+                    }
+                    let mut received = shellrs::ssh::KeptBytes::new(shellrs::ssh::ExecLimits {
+                        head: 8 * 1024,
+                        tail: 8 * 1024,
+                    });
+                    received.push(&reply_bytes);
+                    let end = match &request.expect {
+                        shellrs::terminal::SerialExpect::Pattern(pattern)
+                            if !pattern.is_empty()
+                                && reply_bytes
+                                    .windows(pattern.len())
+                                    .any(|window| window == pattern) =>
+                        {
+                            shellrs::terminal::SerialExchangeEnd::PatternFound
+                        }
+                        shellrs::terminal::SerialExpect::AtLeast(minimum)
+                            if reply_bytes.len() >= *minimum =>
+                        {
+                            shellrs::terminal::SerialExchangeEnd::ByteCountReached
+                        }
+                        _ if reply_bytes.is_empty() => {
+                            shellrs::terminal::SerialExchangeEnd::TimedOut
+                        }
+                        _ => shellrs::terminal::SerialExchangeEnd::Idle,
+                    };
+                    let _ = request
+                        .reply
+                        .send(Ok(shellrs::terminal::SerialExchangeOutcome {
+                            sent: request.bytes,
+                            received,
+                            end,
+                        }));
                 }
                 TerminalTransportCommand::CommandGroupWrite {
                     id,

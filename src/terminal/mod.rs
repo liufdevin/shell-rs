@@ -101,6 +101,7 @@ pub(crate) use terminal_view::{SendBackTab, terminal_key_bindings};
 pub(crate) use theme::parse_mobaxterm_schemes;
 pub use theme::{TerminalColors, TerminalTheme, import_xshell_schemes};
 pub use timestamps::LineTimestamp;
+pub(crate) use transport::ActiveSerialExchange;
 pub(crate) use transport::MONITOR_PAUSED;
 pub(crate) use transport::send_event;
 pub use transport::{
@@ -108,12 +109,13 @@ pub use transport::{
     ExecRequest, ExecResult, FixedLocalTerminalTransportProvider,
     FixedRemoteTerminalTransportProvider, FixedSerialTerminalTransportProvider,
     FixedTelnetTerminalTransportProvider, HostTerminalTransports, KeptBytes,
-    LocalTerminalTransportProvider, RemoteTerminalTransportProvider,
-    SerialTerminalTransportProvider, SftpChannel, SftpChannelRequest,
-    SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
-    SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
-    SharedTerminalTransportFactory, TelnetTerminalTransportProvider, TerminalChannels,
-    TerminalTransport, TerminalTransportCommand, TerminalTransportEvent, TerminalTransportFactory,
+    LocalTerminalTransportProvider, RemoteTerminalTransportProvider, SerialExchangeEnd,
+    SerialExchangeOutcome, SerialExchangeRequest, SerialExpect, SerialTerminalTransportProvider,
+    SftpChannel, SftpChannelRequest, SharedLocalTerminalTransportProvider,
+    SharedRemoteTerminalTransportProvider, SharedSerialTerminalTransportProvider,
+    SharedTelnetTerminalTransportProvider, SharedTerminalTransportFactory,
+    TelnetTerminalTransportProvider, TerminalChannels, TerminalTransport, TerminalTransportCommand,
+    TerminalTransportEvent, TerminalTransportFactory,
 };
 pub use zmodem::{ZmodemDirection, ZmodemReply};
 pub(crate) fn encode_serial_tool(

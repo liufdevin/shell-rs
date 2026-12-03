@@ -134,9 +134,14 @@ pub fn run_screen_viewer_from_stdin() -> Result<()> {
         event_loop::{ControlFlow, EventLoop},
         window::WindowBuilder,
     };
-    use wry::WebViewBuilder;
+    use wry::{WebContext, WebViewBuilder};
 
     let title = format!("{} — {}", session.device_name, t!("remote.screen"));
+    tracing::info!(
+        url = redacted_url(&session.url),
+        device_id = %session.device_id,
+        "Opening remote screen webview"
+    );
     let event_loop = EventLoop::new();
     let window = WindowBuilder::new()
         .with_title(title)
@@ -145,7 +150,10 @@ pub fn run_screen_viewer_from_stdin() -> Result<()> {
         .build(&event_loop)
         .context("create remote screen window")?;
 
-    let mut builder = WebViewBuilder::new().with_url(&session.url);
+    let webview_dir = crate::app::data_dir().join("webview");
+    let _ = std::fs::create_dir_all(&webview_dir);
+    let mut web_context = WebContext::new(Some(webview_dir));
+    let mut builder = WebViewBuilder::new_with_web_context(&mut web_context).with_url(&session.url);
     if let Some(bearer) = &session.fallback_bearer {
         builder =
             builder.with_initialization_script(fallback_auth_script(bearer, &session.device_id));
@@ -155,6 +163,7 @@ pub fn run_screen_viewer_from_stdin() -> Result<()> {
         .context("create remote screen webview")?;
 
     event_loop.run(move |event, _, control_flow| {
+        let _keep_context = &web_context;
         *control_flow = ControlFlow::Wait;
         if let Event::WindowEvent {
             event: WindowEvent::CloseRequested,
@@ -217,7 +226,7 @@ fn fallback_auth_script(bearer: &str, device_id: &str) -> String {
     const item = document.querySelector(`[data-device-id="${{targetDeviceId}}"]`);
     if (item) {{
       item.click();
-      const connectBtn = document.querySelector('#connect-button, #connect');
+      const connectBtn = document.querySelector('#connect-device, #connect-button, #connect');
       if (connectBtn && !connectBtn.disabled) connectBtn.click();
       clearInterval(timer);
     }}
@@ -252,5 +261,11 @@ mod tests {
         let rendered = format!("{session:?}");
         assert!(!rendered.contains("secret-token"));
         assert!(!rendered.contains("super-secret-bearer"));
+    }
+
+    #[test]
+    fn fallback_auth_script_clicks_connect_device_button() {
+        let script = fallback_auth_script("tok-1", "0123456789abcdef0123456789abcdef");
+        assert!(script.contains("#connect-device"));
     }
 }

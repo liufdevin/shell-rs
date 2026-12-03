@@ -1482,7 +1482,7 @@ async fn selecting_a_path_name_keeps_adjacent_slashes_out(cx: &mut TestAppContex
 }
 
 #[gpui_kit::test]
-async fn alt_drag_block_selection_copies_without_newlines_even_with_mouse_reporting(
+async fn alt_drag_block_selection_preserves_newlines_even_with_mouse_reporting(
     cx: &mut TestAppContext,
 ) {
     use gpui_kit::{Modifiers, MouseDownEvent, MouseUpEvent};
@@ -1501,9 +1501,9 @@ async fn alt_drag_block_selection_copies_without_newlines_even_with_mouse_report
             .expect("the block-selection fixture is visible")
     });
     for (reverse, margin, copy_on_select, expected) in [
-        (false, false, true, "abcdef"),
-        (true, false, false, "abcdef"),
-        (false, true, true, "xxabcxxdef"),
+        (false, false, true, "abc\ndef"),
+        (true, false, false, "abc\ndef"),
+        (false, true, true, "xxabc\nxxdef"),
     ] {
         settings.update(cx, |settings, cx| {
             settings.update(

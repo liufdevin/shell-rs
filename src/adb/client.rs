@@ -16,6 +16,11 @@ use std::{
 
 const LIMIT: usize = 8 * 1024 * 1024;
 
+pub(crate) struct AdbCommandOutcome {
+    pub output: Vec<u8>,
+    pub exit: Option<i32>,
+}
+
 #[derive(Debug)]
 pub(super) struct PtyRequired;
 
@@ -99,6 +104,15 @@ pub struct AdbConnection {
 }
 
 impl AdbConnection {
+    /// A scan may construct a new runner for the same live transport.
+    pub(crate) fn same_assistant_target(&self, other: &Self) -> bool {
+        self.serial == other.serial
+            && self.boot_id == other.boot_id
+            && self.transport_id == other.transport_id
+            && self.server.as_ref().map(Arc::as_ptr) == other.server.as_ref().map(Arc::as_ptr)
+            && (self.boot_id.is_some() || self.transport_id.is_some() || self == other)
+    }
+
     pub(crate) fn lan_identity(&self) -> String {
         format!("{}:{:?}:{:?}", self.serial, self.transport_id, self.boot_id)
     }
@@ -245,6 +259,61 @@ impl AdbConnection {
         let mut cancelled = || cancel.load(Ordering::Acquire);
         self.verify(&mut cancelled)?;
         Ok(String::from_utf8(self.shell(command, &mut cancelled)?)?)
+    }
+
+    pub(crate) fn assistant_command(
+        &self,
+        command: &str,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<AdbCommandOutcome> {
+        let mut cancelled = || cancel.load(Ordering::Acquire);
+        let target_check = match self.boot_id() {
+            Some(expected) => format!(
+                "[ \"$(cat /proc/sys/kernel/random/boot_id)\" = {} ]",
+                quote(expected)?
+            ),
+            // ADB targets -t by transport ID, and each LAN proxy serves a
+            // single shared device. Android can deny access to boot_id.
+            None if self.transport_id.is_some() || self.server.is_some() => "true".into(),
+            None => bail!(t!("adb.identity_unavailable")),
+        };
+        let marker = format!(
+            "__shelllf_adb_assistant_{}__",
+            uuid::Uuid::new_v4().simple()
+        );
+        // Verify in the shell that will execute the command. With -s an
+        // intervening reboot could redirect a second adb invocation.
+        let wrapped = format!(
+            "if {target_check}; then ( {command}\n) 2>&1; result=$?; else result=changed; fi; printf '\\000{marker}%s\\n' \"$result\""
+        );
+        let output = self.shell_output(&wrapped, timeout, &mut cancelled)?;
+        let marker = format!("\0{marker}");
+        let offset = output
+            .windows(marker.len())
+            .rposition(|value| value == marker.as_bytes())
+            .ok_or_else(|| anyhow!(t!("adb.invalid_response")))?;
+        let status = std::str::from_utf8(&output[offset + marker.len()..])?.trim();
+        if status == "changed" {
+            bail!(t!("adb.device_changed"));
+        }
+        Ok(AdbCommandOutcome {
+            output: output[..offset].to_vec(),
+            exit: Some(
+                status
+                    .parse()
+                    .map_err(|_| anyhow!(t!("adb.invalid_response")))?,
+            ),
+        })
+    }
+
+    /// Discovery on a LAN proxy starts with just a serial number. Pin the
+    /// boot for assistant operations while the manager scans off the UI thread.
+    pub(crate) fn probe_remote_boot(mut self) -> Self {
+        if self.server.is_some() && self.boot_id.is_none() {
+            self.boot_id = self.identity(&mut || false).ok().flatten();
+        }
+        self
     }
 
     /// Recover only the already selected device for service reads. A reboot
@@ -959,6 +1028,38 @@ mod tests {
                 .is_err()
         );
         assert!(!output.exists());
+    }
+
+    #[test]
+    fn assistant_commands_are_pinned_to_the_verified_boot() {
+        let fake = Arc::new(FakeAdb::default());
+        let AdbDetection::Matched(device) = discover(fake.clone(), Some(BOARD_BOOT)).unwrap()
+        else {
+            panic!("the board must match");
+        };
+        let outcome = device
+            .assistant_command(
+                "getprop ro.product.model",
+                Duration::from_secs(2),
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+        assert_eq!(outcome.output, b"ShellLF-Board\n");
+        assert_eq!(outcome.exit, Some(0));
+
+        fake.identities
+            .lock()
+            .unwrap()
+            .insert("board".into(), OTHER_BOOT.into());
+        assert!(
+            device
+                .assistant_command(
+                    "getprop ro.product.model",
+                    Duration::from_secs(2),
+                    &AtomicBool::new(false),
+                )
+                .is_err()
+        );
     }
 
     #[test]

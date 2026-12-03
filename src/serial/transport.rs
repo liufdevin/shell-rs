@@ -13,9 +13,9 @@ use serial2::SerialPort;
 use crate::host::{DataBits, FlowControl, Parity, SerialLine, SerialSettings, StopBits};
 use crate::i18n::t;
 use crate::terminal::{
-    SerialTerminalTransportProvider, SharedTerminalTransportFactory, TerminalSize,
-    TerminalTransport, TerminalTransportCommand, TerminalTransportEvent, TerminalTransportFactory,
-    send_event,
+    ActiveSerialExchange, SerialTerminalTransportProvider, SharedTerminalTransportFactory,
+    TerminalSize, TerminalTransport, TerminalTransportCommand, TerminalTransportEvent,
+    TerminalTransportFactory, send_event,
 };
 
 /// How long a read waits before the reader looks whether to stop.
@@ -388,11 +388,21 @@ fn serve_shell(
     let mut next_line = Instant::now();
     let mut pending_input = Vec::new();
     let mut group_write = None;
+    let mut exchange: Option<ActiveSerialExchange> = None;
     let mut debug = SerialDebugCapture::default();
     let mut poll_debug = false;
     let mut isp_synced_baud = None;
     let result = (|| -> Result<()> {
         while !stop.load(Ordering::Acquire) {
+            if exchange
+                .as_ref()
+                .is_some_and(ActiveSerialExchange::is_finished)
+            {
+                exchange = None;
+            }
+            if let Some(exchange) = exchange.as_mut() {
+                exchange.poll(Instant::now());
+            }
             if Instant::now() >= next_diagnostics {
                 #[cfg(windows)]
                 {
@@ -412,6 +422,9 @@ fn serve_shell(
                 match event {
                     SerialRead::Output(bytes) => {
                         isp_synced_baud = None;
+                        if let Some(exchange) = exchange.as_mut() {
+                            exchange.receive(&bytes, Instant::now());
+                        }
                         let visible = shell.output(&bytes);
                         debug.append(&visible);
                         if !visible.is_empty()
@@ -422,6 +435,9 @@ fn serve_shell(
                         }
                     }
                     SerialRead::Lost(error) => {
+                        if let Some(exchange) = exchange.as_mut() {
+                            exchange.disconnected();
+                        }
                         send_event(events, TerminalTransportEvent::Failed(error));
                         stop.store(true, Ordering::Release);
                         break;
@@ -430,6 +446,9 @@ fn serve_shell(
             }
             if stop.load(Ordering::Acquire) {
                 break;
+            }
+            if let Some(exchange) = exchange.as_mut() {
+                exchange.poll(Instant::now());
             }
             if let Some(TerminalTransportCommand::CommandGroupWrite {
                 id,
@@ -442,7 +461,12 @@ fn serve_shell(
                     && pending_input.is_empty()
                     && shell.input(&bytes)
                     && !cancelled.load(Ordering::Acquire)
-                    && port.write_all(&bytes).is_ok();
+                    && {
+                        if let Some(active) = exchange.as_mut() {
+                            active.take_over();
+                        }
+                        port.write_all(&bytes).is_ok()
+                    };
                 send_event(
                     events,
                     TerminalTransportEvent::CommandGroupWritten { id, success },
@@ -465,6 +489,9 @@ fn serve_shell(
                 && let Some(line) = lines.pop_front()
             {
                 let line: Vec<u8> = line;
+                if let Some(active) = exchange.as_mut() {
+                    active.take_over();
+                }
                 port.write_all(&line)?;
                 next_line = Instant::now()
                     + Duration::from_millis(
@@ -477,11 +504,71 @@ fn serve_shell(
                 && let Some(script) = shell.debug_execute(request)
                 && shell.may_write_debug_command()
             {
+                if let Some(active) = exchange.as_mut() {
+                    active.take_over();
+                }
                 port.write_all(&script)?;
             }
             poll_debug = false;
             match commands.recv_timeout(Duration::from_millis(20)) {
+                Ok(TerminalTransportCommand::SerialExchange(request)) => {
+                    if exchange
+                        .as_ref()
+                        .is_some_and(|active| !active.is_finished())
+                        || shell.busy()
+                        || !pending_input.is_empty()
+                    {
+                        let _ = request
+                            .reply
+                            .send(Err(t!("serial.tool.unavailable").to_string()));
+                        continue;
+                    }
+                    // The reader may have added bytes after the normal drain
+                    // above. Forward them before installing the new exchange,
+                    // so a new read starts at the actual write boundary.
+                    loop {
+                        match received.try_recv() {
+                            Ok(SerialRead::Output(bytes)) => {
+                                isp_synced_baud = None;
+                                let visible = shell.output(&bytes);
+                                debug.append(&visible);
+                                if !visible.is_empty()
+                                    && !send_event(events, TerminalTransportEvent::Output(visible))
+                                {
+                                    stop.store(true, Ordering::Release);
+                                    break;
+                                }
+                            }
+                            Ok(SerialRead::Lost(error)) => {
+                                let _ = request.reply.send(Err(error.clone()));
+                                send_event(events, TerminalTransportEvent::Failed(error));
+                                stop.store(true, Ordering::Release);
+                                break;
+                            }
+                            Err(mpsc::TryRecvError::Empty)
+                            | Err(mpsc::TryRecvError::Disconnected) => break,
+                        }
+                    }
+                    if stop.load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let mut active = ActiveSerialExchange::new(request);
+                    let write = active.bytes_to_write().map(|bytes| {
+                        isp_synced_baud = None;
+                        shell.input(bytes);
+                        port.write_all(bytes)
+                    });
+                    if let Some(Err(error)) = write {
+                        active.fail(
+                            t!("serial.write_error", device = device, error = error).to_string(),
+                        );
+                    }
+                    exchange = Some(active);
+                }
                 Ok(TerminalTransportCommand::SerialIsp(request)) => {
+                    if let Some(exchange) = exchange.as_mut() {
+                        exchange.cancelled();
+                    }
                     if shell.busy() {
                         request.finish(Err(t!("serial.tool.unavailable").to_string()));
                         continue;
@@ -593,6 +680,9 @@ fn serve_shell(
                                 t!("serial.tool.unavailable").to_string(),
                             ));
                         }
+                        if let Some(active) = exchange.as_mut() {
+                            active.take_over();
+                        }
                         let previous = port.get_configuration()?;
                         let mut settings = previous.clone();
                         settings.set_baud_rate(requested)?;
@@ -614,11 +704,17 @@ fn serve_shell(
                     let _ = reply.send(result.map_err(|error| error.to_string()));
                 }
                 Ok(TerminalTransportCommand::WriteData(bytes)) => {
+                    if let Some(exchange) = exchange.as_mut() {
+                        exchange.take_over();
+                    }
                     isp_synced_baud = None;
                     shell.invalidate_debug_prompt();
                     port.write_all(&bytes)?;
                 }
                 Ok(TerminalTransportCommand::SerialWriteChecked { bytes, reply }) => {
+                    if let Some(exchange) = exchange.as_mut() {
+                        exchange.take_over();
+                    }
                     isp_synced_baud = None;
                     let result = if shell.busy() {
                         Err(io::Error::other(t!("serial.tool.unavailable").to_string()))
@@ -632,6 +728,9 @@ fn serve_shell(
                     group_write = Some(command)
                 }
                 Ok(TerminalTransportCommand::Write(bytes)) => {
+                    if let Some(exchange) = exchange.as_mut() {
+                        exchange.take_over();
+                    }
                     isp_synced_baud = None;
                     let debug_running = shell.debug_busy();
                     if bytes.contains(&3) {
@@ -668,15 +767,24 @@ fn serve_shell(
                 }
                 Ok(TerminalTransportCommand::SerialTransfer(request)) => {
                     if let Some(command) = shell.transfer(request) {
+                        if let Some(active) = exchange.as_mut() {
+                            active.take_over();
+                        }
                         port.write_all(&command)?;
                     }
                 }
                 Ok(TerminalTransportCommand::SendBreak) => {
+                    if let Some(active) = exchange.as_mut() {
+                        active.take_over();
+                    }
                     shell.invalidate_debug_prompt();
                     send_break(&port);
                 }
                 Ok(TerminalTransportCommand::Shutdown)
                 | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    if let Some(exchange) = exchange.as_mut() {
+                        exchange.disconnected();
+                    }
                     stop.store(true, Ordering::Release);
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
@@ -688,6 +796,9 @@ fn serve_shell(
         Ok(())
     })();
     stop.store(true, Ordering::Release);
+    if let Some(exchange) = exchange.as_mut() {
+        exchange.disconnected();
+    }
     drop(received);
     let _ = reader.join();
     let snapshot = port.snapshot();
@@ -733,6 +844,11 @@ fn reject_isp_pending(
         let error = t!("serial.tool.unavailable").to_string();
         match command {
             TerminalTransportCommand::Shutdown => shutdown = true,
+            TerminalTransportCommand::SerialExchange(request) => {
+                let _ = request
+                    .reply
+                    .send(Err(t!("serial.tool.unavailable").to_string()));
+            }
             TerminalTransportCommand::SerialWriteChecked { reply, .. }
             | TerminalTransportCommand::SetSerialBaud { reply, .. } => {
                 let _ = reply.send(Err(error));

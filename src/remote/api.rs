@@ -315,6 +315,7 @@ impl Account {
         if !status.is_success() {
             let code = value["error"].as_str().unwrap_or("request_failed");
             if [
+                "busy",
                 "client_in_use",
                 "client_acl_not_configured",
                 "client_address_pool_exhausted",
@@ -481,7 +482,10 @@ impl Account {
         device_name: &str,
     ) -> Result<super::RemoteScreenSession> {
         let base = server_url(&self.server.url)?;
-        let body = serde_json::json!({ "deviceId": device_id, "expiresIn": 300 });
+        // Request the maximum server-supported link lifetime (1 hour) so
+        // in-session WebSocket reconnects triggered by quality scaling or
+        // fallback relay switching do not fail with an expired access token.
+        let body = serde_json::json!({ "deviceId": device_id, "expiresIn": 3600 });
         match self.request("/api/client/view-links", Some(body.clone())) {
             Ok(value) => {
                 let url = screen_url_from_link_response(&base, device_id, &value)?;
@@ -493,13 +497,15 @@ impl Account {
                     fallback_bearer: None,
                 });
             }
-            Err(error) if error.to_string() == "http_404" => {}
+            // Older baijie-remote servers reject unknown POST routes with 405
+            // (Method Not Allowed) or 404 before `/api/client/view-links` existed.
+            Err(error) if matches!(error.to_string().as_str(), "http_404" | "http_405") => {}
             Err(error) => return Err(error),
         }
         // Fallback for older baijie-remote servers before `/api/client/view-links`:
         // platform admins can use `/api/platform/access-links`, and regular customers
         // verify access with `/api/view-tickets` and bootstrap the WebView session.
-        if self.catalog.role == "platform"
+        if matches!(self.catalog.role.as_str(), "admin" | "platform")
             && let Ok(value) = self.request("/api/platform/access-links", Some(body))
             && let Ok(url) = screen_url_from_link_response(&base, device_id, &value)
         {
@@ -530,18 +536,132 @@ fn screen_url_from_link_response(
     device_id: &str,
     value: &serde_json::Value,
 ) -> Result<String> {
+    // Prefer the canonical `url` returned by the server (`publicBaseUrl`),
+    // because `/ws/browser` enforces `Origin == publicOrigin`. Clients configured
+    // with a legacy alias or port (e.g. `test.szbaijie.com:8180` -> `rc.szbaijie.com`)
+    // would otherwise be rejected with HTTP 403 on WebSocket upgrade.
+    if let Some(raw_url) = value["url"].as_str().filter(|url| !url.is_empty()) {
+        let target_url = if raw_url.starts_with('/') {
+            format!("{base}{raw_url}")
+        } else {
+            raw_url.to_owned()
+        };
+        validate_screen_target_url(base, &target_url, Some(device_id))?;
+        return Ok(target_url);
+    }
     if let Some(access) = value["access"].as_str().filter(|token| !token.is_empty()) {
         return Ok(format!("{base}/#device={device_id}&access={access}"));
     }
-    let url = value["url"]
-        .as_str()
-        .filter(|url| !url.is_empty())
+    bail!("invalid_response")
+}
+
+fn validate_screen_target_url(
+    base: &str,
+    target: &str,
+    expected_device_id: Option<&str>,
+) -> Result<()> {
+    let parsed_base = Url::parse(base).map_err(|_| anyhow::anyhow!("invalid_server"))?;
+    let parsed_target = Url::parse(target).map_err(|_| anyhow::anyhow!("invalid_response"))?;
+    ensure!(
+        parsed_target.username().is_empty() && parsed_target.password().is_none(),
+        "invalid_response"
+    );
+    let target_host = parsed_target
+        .host_str()
         .ok_or_else(|| anyhow::anyhow!("invalid_response"))?;
-    if url.starts_with('/') {
-        Ok(format!("{base}{url}"))
-    } else {
-        Ok(url.to_owned())
+    let base_host = parsed_base
+        .host_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid_server"))?;
+    let target_loopback = is_loopback_host(target_host);
+    ensure!(
+        parsed_target.scheme() == "https" || (parsed_target.scheme() == "http" && target_loopback),
+        "invalid_response"
+    );
+    if parsed_base.scheme() == "https" {
+        ensure!(parsed_target.scheme() == "https", "invalid_response");
     }
+    ensure!(
+        parsed_target.origin() == parsed_base.origin() || hosts_share_site(base_host, target_host),
+        "invalid_response"
+    );
+    if let Some(expected_id) = expected_device_id {
+        let fragment = parsed_target
+            .fragment()
+            .ok_or_else(|| anyhow::anyhow!("invalid_response"))?;
+        let mut device_param = None;
+        let mut access_param = None;
+        for part in fragment.split('&') {
+            if let Some((key, val)) = part.split_once('=') {
+                match key {
+                    "device" => device_param = Some(val),
+                    "access" => access_param = Some(val),
+                    _ => {}
+                }
+            }
+        }
+        ensure!(
+            device_param.is_some_and(|id| id.eq_ignore_ascii_case(expected_id))
+                && access_param.is_some_and(|token| !token.is_empty()),
+            "invalid_response"
+        );
+    }
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    host == "localhost"
+        || host
+            .trim_matches(['[', ']'])
+            .parse::<IpAddr>()
+            .is_ok_and(|address| address.is_loopback())
+}
+
+/// Returns true when two hosts belong to the same site (identical host regardless
+/// of port, or subdomains under the same registrable domain such as
+/// `test.szbaijie.com` and `rc.szbaijie.com`). IP literals and `localhost`
+/// require an exact host match.
+fn hosts_share_site(base_host: &str, target_host: &str) -> bool {
+    if base_host.eq_ignore_ascii_case(target_host) {
+        return true;
+    }
+    let is_ip_or_local = |host: &str| {
+        host.eq_ignore_ascii_case("localhost")
+            || host.trim_matches(['[', ']']).parse::<IpAddr>().is_ok()
+    };
+    if is_ip_or_local(base_host) || is_ip_or_local(target_host) {
+        return false;
+    }
+    let registrable = |host: &str| -> Option<String> {
+        let labels: Vec<&str> = host
+            .trim_end_matches('.')
+            .split('.')
+            .filter(|label| !label.is_empty())
+            .collect();
+        if labels.len() < 2 {
+            return None;
+        }
+        let suffix2 = format!(
+            "{}.{}",
+            labels[labels.len() - 2].to_ascii_lowercase(),
+            labels[labels.len() - 1].to_ascii_lowercase()
+        );
+        const TWO_PART_PUBLIC_SUFFIXES: &[&str] = &[
+            "com.cn", "net.cn", "org.cn", "gov.cn", "edu.cn", "co.uk", "org.uk", "ac.uk", "co.jp",
+            "ne.jp", "or.jp", "com.au", "net.au", "com.hk", "com.tw", "com.sg", "co.kr", "com.br",
+        ];
+        if TWO_PART_PUBLIC_SUFFIXES.contains(&suffix2.as_str()) {
+            if labels.len() < 3 {
+                return None;
+            }
+            Some(format!(
+                "{}.{suffix2}",
+                labels[labels.len() - 3].to_ascii_lowercase()
+            ))
+        } else {
+            Some(suffix2)
+        }
+    };
+    matches!((registrable(base_host), registrable(target_host)), (Some(a), Some(b)) if a == b)
 }
 
 fn anonymous_post(base: &str, path: &str, body: serde_json::Value) -> Result<serde_json::Value> {
@@ -622,12 +742,7 @@ pub fn connect_debug_screen(
     } else {
         raw_url.to_owned()
     };
-    let parsed_base = Url::parse(&base)?;
-    let parsed_target = Url::parse(&target_url).map_err(|_| anyhow::anyhow!("invalid_response"))?;
-    ensure!(
-        parsed_target.origin() == parsed_base.origin(),
-        "invalid_response"
-    );
+    validate_screen_target_url(&base, &target_url, Some(&resolved_id))?;
     let display_name = value["shortId"]
         .as_str()
         .filter(|short| !short.is_empty())
@@ -648,7 +763,9 @@ fn format_short_id(short: &str) -> String {
         .filter(|ch| ch.is_ascii_alphanumeric())
         .map(|ch| ch.to_ascii_uppercase())
         .collect();
-    if clean.len() == 8 {
+    if clean.len() == 9 && clean.bytes().all(|b| b.is_ascii_digit()) {
+        format!("{}-{}-{}", &clean[..3], &clean[3..6], &clean[6..])
+    } else if clean.len() == 8 {
         format!("{}-{}", &clean[..4], &clean[4..])
     } else {
         short.to_owned()
@@ -1058,6 +1175,155 @@ mod tests {
         assert!(both.screen_online());
         assert!(both.lease_valid());
         assert_eq!(both.virtual_ip, Some(std::net::Ipv4Addr::new(10, 66, 0, 2)));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn screen_url_prefers_canonical_same_site_url_and_rejects_external_or_downgraded_urls() {
+        let device = "0123456789abcdef0123456789abcdef";
+        let reply = serde_json::json!({
+            "url": format!("https://rc.szbaijie.com/#device={device}&access=tok123"),
+            "deviceId": device,
+            "access": "tok123",
+            "expiresIn": 3600
+        });
+        // Legacy alias / port on the same registrable domain must follow canonical publicBaseUrl.
+        assert_eq!(
+            screen_url_from_link_response("https://test.szbaijie.com:8180", device, &reply)
+                .unwrap(),
+            format!("https://rc.szbaijie.com/#device={device}&access=tok123")
+        );
+        assert_eq!(
+            screen_url_from_link_response("https://rc.szbaijie.com:8180", device, &reply).unwrap(),
+            format!("https://rc.szbaijie.com/#device={device}&access=tok123")
+        );
+        // Relative URL still resolves against base.
+        let relative = serde_json::json!({
+            "url": format!("/#device={device}&access=tok123"),
+            "access": "tok123"
+        });
+        assert_eq!(
+            screen_url_from_link_response("https://rc.szbaijie.com", device, &relative).unwrap(),
+            format!("https://rc.szbaijie.com/#device={device}&access=tok123")
+        );
+        // Unrelated host, HTTP downgrade, or mismatched device id must be rejected.
+        for bad in [
+            format!("https://evil.example/#device={device}&access=tok123"),
+            format!("http://rc.szbaijie.com/#device={device}&access=tok123"),
+            "https://rc.szbaijie.com/#device=ffffffffffffffffffffffffffffffff&access=tok123"
+                .to_owned(),
+            format!("https://evil.com.cn/#device={device}&access=tok123"),
+        ] {
+            let reply = serde_json::json!({ "url": bad, "access": "tok123" });
+            assert!(
+                screen_url_from_link_response("https://test.szbaijie.com:8180", device, &reply)
+                    .is_err(),
+                "expected rejection for {bad}"
+            );
+        }
+        assert!(hosts_share_site("a.example.com.cn", "b.example.com.cn"));
+        assert!(!hosts_share_site("a.example.com.cn", "evil.com.cn"));
+        assert!(!hosts_share_site("127.0.0.1", "127.0.0.2"));
+    }
+
+    #[test]
+    fn format_short_id_supports_nine_digit_and_legacy_eight_char_ids() {
+        assert_eq!(format_short_id("123456789"), "123-456-789");
+        assert_eq!(format_short_id("123-456-789"), "123-456-789");
+        assert_eq!(format_short_id("7k9m2r8x"), "7K9M-2R8X");
+        assert_eq!(
+            format_short_id("0123456789abcdef0123456789abcdef"),
+            "0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn resolve_screen_requests_one_hour_ttl_and_falls_back_on_405_for_admin_role() {
+        use std::{
+            io::{Read as _, Write as _},
+            net::TcpListener,
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let expected_link = format!("{url}/#device=board01&access=admin-token");
+        let admin_link_body = serde_json::json!({
+            "url": expected_link,
+            "expiresIn": 3600
+        })
+        .to_string();
+        let worker = std::thread::spawn(move || {
+            let replies = [
+                (
+                    "200 OK",
+                    r#"{"token":"adm-tok","username":"admin","name":"平台管理员","role":"admin"}"#
+                        .to_owned(),
+                ),
+                ("200 OK", r#"{"total":0,"devices":[]}"#.to_owned()),
+                ("200 OK", r#"{"total":0,"devices":[]}"#.to_owned()),
+                ("200 OK", r#"{"networks":[]}"#.to_owned()),
+                // Older baijie-remote returns 405 on unhandled POST /api/client/view-links.
+                (
+                    "405 Method Not Allowed",
+                    r#"{"error":"Method not allowed"}"#.to_owned(),
+                ),
+                ("200 OK", admin_link_body),
+            ];
+            for (index, (status, body)) in replies.into_iter().enumerate() {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 2048];
+                while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                let header_end = bytes.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let header = String::from_utf8_lossy(&bytes[..header_end]).to_lowercase();
+                let content_len = header
+                    .lines()
+                    .find_map(|line| {
+                        line.strip_prefix("content-length:")
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                    })
+                    .unwrap_or(0);
+                while bytes.len() < header_end + content_len {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                if index == 4 {
+                    let req_body = String::from_utf8_lossy(&bytes[header_end..]);
+                    assert!(header.starts_with("post /api/client/view-links "));
+                    assert!(req_body.contains("\"expiresIn\":3600"), "body: {req_body}");
+                } else if index == 5 {
+                    assert!(header.starts_with("post /api/platform/access-links "));
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let account = Account::login(
+            Server::new("Admin".into(), url.clone(), "admin".into()),
+            "pw",
+        )
+        .unwrap();
+        let session = account.resolve_screen("board01", "开发板-01").unwrap();
+        assert_eq!(
+            session.url,
+            format!("{url}/#device=board01&access=admin-token")
+        );
+        assert!(session.fallback_bearer.is_none());
         worker.join().unwrap();
     }
 }

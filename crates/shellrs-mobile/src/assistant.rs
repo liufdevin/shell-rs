@@ -397,6 +397,12 @@ impl From<&ToolCall> for AssistantCall {
                 timeout_seconds: timeout.as_secs(),
             },
             ToolCall::ReadFile { path } => Self::ReadFile { path: path.clone() },
+            ToolCall::SerialExchange { .. }
+            | ToolCall::SerialRead { .. }
+            | ToolCall::RunAdbCommand { .. }
+            | ToolCall::ReadAdbLogcat { .. } => {
+                unreachable!("mobile assistant sessions do not offer serial or ADB tools")
+            }
         }
     }
 }
@@ -749,6 +755,8 @@ impl Core {
             capabilities: Capabilities {
                 run_command: true,
                 read_file: true,
+                serial_exchange: false,
+                adb: false,
             },
             approval: start.approval.into(),
         };
@@ -1080,6 +1088,19 @@ impl AssistantSession {
                     };
                     answerer.answer(id, answer, remember);
                 });
+            }
+            ToolCall::SerialExchange { .. }
+            | ToolCall::SerialRead { .. }
+            | ToolCall::RunAdbCommand { .. }
+            | ToolCall::ReadAdbLogcat { .. } => {
+                answerer.answer(
+                    id,
+                    ToolAnswer::Failed {
+                        reason: "Serial and ADB tools are not available in the mobile assistant"
+                            .into(),
+                    },
+                    remember,
+                );
             }
         }
     }

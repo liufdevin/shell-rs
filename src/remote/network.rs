@@ -172,6 +172,47 @@ pub(super) fn validate_grant(
     validate_grant_mode(value, client, network, NetworkMode::Tun)
 }
 
+fn profile_no_tun(profile: &toml::Value) -> Result<bool> {
+    let top = match profile.get("no_tun") {
+        Some(value) => Some(
+            value
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("invalid_profile"))?,
+        ),
+        None => None,
+    };
+    let flag = match profile.get("flags").and_then(|flags| flags.get("no_tun")) {
+        Some(value) => Some(
+            value
+                .as_bool()
+                .ok_or_else(|| anyhow::anyhow!("invalid_profile"))?,
+        ),
+        None => None,
+    };
+    if let (Some(top), Some(flag)) = (top, flag) {
+        ensure!(top == flag, "invalid_profile");
+    }
+    Ok(flag.or(top).unwrap_or(false))
+}
+
+fn is_loopback_rpc_portal(value: &str) -> bool {
+    value.is_empty()
+        || value
+            .parse::<std::net::SocketAddrV4>()
+            .is_ok_and(|addr| *addr.ip() == Ipv4Addr::LOCALHOST)
+}
+
+fn valid_config_rpc_portal(config: &serde_json::Value, mode: NetworkMode) -> bool {
+    match mode {
+        NetworkMode::Tun => config["rpc_portal"] == "127.0.0.1:15889",
+        NetworkMode::PortForward => match config.get("rpc_portal") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(serde_json::Value::String(value)) => is_loopback_rpc_portal(value),
+            Some(_) => false,
+        },
+    }
+}
+
 pub(super) fn validate_grant_mode(
     value: &serde_json::Value,
     client: &str,
@@ -221,17 +262,13 @@ pub(super) fn validate_grant_mode(
         address.parse::<Ipv4Addr>()? == ip
             && (1..=30).contains(&prefix)
             && config["role"] == "client"
-            && config["rpc_portal"] == "127.0.0.1:15889",
+            && valid_config_rpc_portal(&config, mode),
         "invalid_profile"
     );
     let profile: toml::Value =
         toml::from_str(text).map_err(|_| anyhow::anyhow!("invalid_profile"))?;
     ensure!(
-        profile
-            .get("no_tun")
-            .and_then(toml::Value::as_bool)
-            .unwrap_or(false)
-            == (mode == NetworkMode::PortForward)
+        profile_no_tun(&profile)? == (mode == NetworkMode::PortForward)
             && config
                 .get("no_tun")
                 .and_then(serde_json::Value::as_bool)
@@ -247,8 +284,8 @@ pub(super) fn validate_grant_mode(
                 .is_some_and(Vec::is_empty)
                 && config
                     .get("listeners")
-                    .and_then(serde_json::Value::as_array)
-                    .is_some_and(Vec::is_empty),
+                    .filter(|value| !value.is_null())
+                    .is_none_or(|value| value.as_array().is_some_and(Vec::is_empty)),
             "invalid_profile"
         );
     }
@@ -276,7 +313,13 @@ pub(super) fn validate_grant_mode(
         );
     }
     if let Some(rpc) = profile.get("rpc_portal") {
-        ensure!(rpc.as_str() == Some("127.0.0.1:15889"), "invalid_profile");
+        let rpc = rpc
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("invalid_profile"))?;
+        match mode {
+            NetworkMode::Tun => ensure!(rpc == "127.0.0.1:15889", "invalid_profile"),
+            NetworkMode::PortForward => ensure!(is_loopback_rpc_portal(rpc), "invalid_profile"),
+        }
     }
     if let Some(flags) = profile.get("flags") {
         for name in ["accept_dns", "enable_exit_node", "enable_vpn_portal"] {
@@ -865,6 +908,69 @@ mod tests {
         value["files"]["network.json"] = config.to_string().into();
         assert!(
             validate_grant_mode(&value, "client", "network", NetworkMode::PortForward).is_err()
+        );
+    }
+
+    #[test]
+    fn port_forward_profiles_accept_flags_no_tun_omitted_json_listeners_and_loopback_rpc() {
+        let mut value = grant();
+        let profile = "ipv4 = '10.215.0.2/24'\nrpc_portal = '127.0.0.1:0'\ndhcp = false\nlisteners = []\n\n[flags]\nno_tun = true\n";
+        let hash = Sha256::digest(profile.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>();
+        value["files"]["client.toml"] = profile.into();
+        value["profileHash"] = hash.into();
+        value["files"]["network.json"] = serde_json::json!({
+            "role": "client",
+            "virtual_ip": "10.215.0.2/24",
+            "no_tun": true
+        })
+        .to_string()
+        .into();
+        assert!(validate_grant_mode(&value, "client", "network", NetworkMode::PortForward).is_ok());
+        assert!(validate_grant(&value, "client", "network").is_err());
+
+        // Contradictory top-level and [flags] no_tun values must be rejected.
+        let mut conflicting = value.clone();
+        let conflict_profile = "ipv4 = '10.215.0.2/24'\ndhcp = false\nno_tun = false\nlisteners = []\n\n[flags]\nno_tun = true\n";
+        conflicting["files"]["client.toml"] = conflict_profile.into();
+        conflicting["profileHash"] = Sha256::digest(conflict_profile.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            .into();
+        assert!(
+            validate_grant_mode(&conflicting, "client", "network", NetworkMode::PortForward)
+                .is_err()
+        );
+
+        // Non-loopback rpc_portal must still be rejected in port_forward mode.
+        let mut bad_rpc_json = value.clone();
+        bad_rpc_json["files"]["network.json"] = serde_json::json!({
+            "role": "client",
+            "rpc_portal": "0.0.0.0:15889",
+            "virtual_ip": "10.215.0.2/24",
+            "no_tun": true
+        })
+        .to_string()
+        .into();
+        assert!(
+            validate_grant_mode(&bad_rpc_json, "client", "network", NetworkMode::PortForward)
+                .is_err()
+        );
+
+        let mut bad_rpc_toml = value;
+        let bad_toml = "ipv4 = '10.215.0.2/24'\nrpc_portal = '0.0.0.0:15889'\ndhcp = false\nlisteners = []\n\n[flags]\nno_tun = true\n";
+        bad_rpc_toml["files"]["client.toml"] = bad_toml.into();
+        bad_rpc_toml["profileHash"] = Sha256::digest(bad_toml.as_bytes())
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+            .into();
+        assert!(
+            validate_grant_mode(&bad_rpc_toml, "client", "network", NetworkMode::PortForward)
+                .is_err()
         );
     }
 

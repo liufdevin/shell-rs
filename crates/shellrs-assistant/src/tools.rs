@@ -32,6 +32,10 @@ pub struct Capabilities {
     pub run_command: bool,
     /// Files can be read over SFTP.
     pub read_file: bool,
+    /// A serial terminal can run one bounded read or write-and-read.
+    pub serial_exchange: bool,
+    /// Commands and bounded logs can run on the selected ADB device.
+    pub adb: bool,
 }
 
 /// A tool as offered to the model.
@@ -45,6 +49,10 @@ pub(crate) struct ToolSpec {
 pub(crate) const READ_TERMINAL: &str = "read_terminal";
 pub(crate) const RUN_COMMAND: &str = "run_command";
 pub(crate) const READ_FILE: &str = "read_file";
+pub(crate) const SERIAL_EXCHANGE: &str = "serial_exchange";
+pub(crate) const SERIAL_READ: &str = "serial_read";
+pub(crate) const RUN_ADB_COMMAND: &str = "run_adb_command";
+pub(crate) const READ_ADB_LOGCAT: &str = "read_adb_logcat";
 
 /// The tools offered, always in the same order: a request that offers the
 /// same tools starts the same, which its caching needs.
@@ -109,7 +117,163 @@ pub(crate) fn tool_specs(capabilities: Capabilities) -> Vec<ToolSpec> {
             }),
         });
     }
+    if capabilities.serial_exchange {
+        specs.push(ToolSpec {
+            name: SERIAL_EXCHANGE,
+            description: "Send one frame to this terminal's serial device, then read the bounded reply from that same connection. Listening starts before the write. The terminal keeps showing the bytes. This never retries the write.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "payload": {
+                        "type": "string",
+                        "description": "Text bytes, or whitespace-separated hexadecimal bytes when format is hex."
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["text", "hex"],
+                        "description": "How payload is written. Default text."
+                    },
+                    "line_ending": {
+                        "type": "string",
+                        "enum": ["none", "lf", "cr", "crlf"],
+                        "description": "Appended only to text payloads. When omitted, follow the current serial sender setting."
+                    },
+                    "wait_for": {
+                        "type": "string",
+                        "description": "Optional text or hex marker that ends the read. Matched across read chunks."
+                    },
+                    "wait_format": {
+                        "type": "string",
+                        "enum": ["text", "hex"],
+                        "description": "How wait_for is encoded. Default text."
+                    },
+                    "quiet_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 10000,
+                        "description": "When no marker is specified, finish after this long without a new byte once output has started. Default 250."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "description": "Overall read deadline. Default 5."
+                    }
+                },
+                "required": ["payload"],
+                "additionalProperties": false
+            }),
+        });
+        specs.push(ToolSpec {
+            name: SERIAL_READ,
+            description: "Read the next bounded output from this serial connection without writing anything. Use quiet_ms to finish after a pause, wait_for to stop at a marker, or at_least_bytes when a device has a fixed frame length.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "wait_for": {
+                        "type": "string",
+                        "description": "Optional text or hex marker that ends the read."
+                    },
+                    "wait_format": {
+                        "type": "string",
+                        "enum": ["text", "hex"],
+                        "description": "How wait_for is encoded. Default text."
+                    },
+                    "at_least_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 65536,
+                        "description": "End after at least this many bytes."
+                    },
+                    "quiet_ms": {
+                        "type": "integer",
+                        "minimum": 50,
+                        "maximum": 10000,
+                        "description": "When neither a marker nor a byte count is specified, finish after this long without a new byte once output has started. Default 500."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "description": "Overall read deadline. Default 5."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        });
+    }
+    if capabilities.adb {
+        specs.push(ToolSpec {
+            name: RUN_ADB_COMMAND,
+            description: "Run one Android shell command on the ADB device selected for this terminal. The device boot identity is checked before execution; the command is never moved to another device. Output is bounded.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "Android shell command, without an adb prefix or device selector."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 120,
+                        "description": "How long it may run. Default 30."
+                    }
+                },
+                "required": ["command"],
+                "additionalProperties": false
+            }),
+        });
+        specs.push(ToolSpec {
+            name: READ_ADB_LOGCAT,
+            description: "Read a finite snapshot of recent logcat lines from the selected ADB device. This does not leave a streaming log process running.",
+            schema: json!({
+                "type": "object",
+                "properties": {
+                    "lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 5000,
+                        "description": "How many recent lines to read. Default 200."
+                    },
+                    "timeout_seconds": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 60,
+                        "description": "How long the snapshot may take. Default 20."
+                    }
+                },
+                "additionalProperties": false
+            }),
+        });
+    }
     specs
+}
+
+/// How the model supplied serial bytes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialFormat {
+    Text,
+    Hex,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialLineEnding {
+    None,
+    Lf,
+    Cr,
+    CrLf,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialEnd {
+    PatternFound,
+    ByteCountReached,
+    Idle,
+    TimedOut,
+    UserTookOver,
+    Disconnected,
+    Cancelled,
 }
 
 /// A call the model made, checked against what the tool takes.
@@ -125,6 +289,28 @@ pub enum ToolCall {
     },
     ReadFile {
         path: String,
+    },
+    SerialExchange {
+        payload: String,
+        format: SerialFormat,
+        line_ending: Option<SerialLineEnding>,
+        wait_for: Option<(String, SerialFormat)>,
+        quiet: Duration,
+        timeout: Duration,
+    },
+    SerialRead {
+        wait_for: Option<(String, SerialFormat)>,
+        at_least_bytes: Option<usize>,
+        quiet: Duration,
+        timeout: Duration,
+    },
+    RunAdbCommand {
+        command: String,
+        timeout: Duration,
+    },
+    ReadAdbLogcat {
+        lines: usize,
+        timeout: Duration,
     },
 }
 
@@ -155,6 +341,30 @@ impl ToolCall {
                     .ok_or_else(|| format!("`{field}` must be a positive whole number")),
             }
         };
+        let serial_format = |field: &str| -> Result<SerialFormat, String> {
+            match text(field)?.as_deref().unwrap_or("text") {
+                "text" => Ok(SerialFormat::Text),
+                "hex" => Ok(SerialFormat::Hex),
+                _ => Err(format!("`{field}` must be text or hex")),
+            }
+        };
+        let line_ending = || -> Result<Option<SerialLineEnding>, String> {
+            match text("line_ending")?.as_deref() {
+                None => Ok(None),
+                Some("none") => Ok(Some(SerialLineEnding::None)),
+                Some("lf") => Ok(Some(SerialLineEnding::Lf)),
+                Some("cr") => Ok(Some(SerialLineEnding::Cr)),
+                Some("crlf") => Ok(Some(SerialLineEnding::CrLf)),
+                Some(_) => Err("`line_ending` must be none, lf, cr or crlf".into()),
+            }
+        };
+        let wait_for = |format: SerialFormat| -> Result<Option<(String, SerialFormat)>, String> {
+            let Some(value) = text("wait_for")?.filter(|value| !value.is_empty()) else {
+                return Ok(None);
+            };
+            validate_model_bytes(&value, format)?;
+            Ok(Some((value, format)))
+        };
         match name {
             READ_TERMINAL => Ok(Self::ReadTerminal {
                 lines: (number("lines")?.unwrap_or(DEFAULT_LINES as u64) as usize)
@@ -178,6 +388,72 @@ impl ToolCall {
                     .filter(|path| !path.trim().is_empty())
                     .ok_or_else(|| "`path` is required".to_owned())?,
             }),
+            SERIAL_EXCHANGE if capabilities.serial_exchange => {
+                let payload = text("payload")?.ok_or_else(|| "`payload` is required".to_owned())?;
+                if payload.is_empty() {
+                    return Err("`payload` must not be empty".into());
+                }
+                let format = serial_format("format")?;
+                validate_model_bytes(&payload, format)?;
+                let wait_format = serial_format("wait_format")?;
+                let line_ending = line_ending()?;
+                if format == SerialFormat::Hex
+                    && line_ending.is_some_and(|ending| ending != SerialLineEnding::None)
+                {
+                    return Err("`line_ending` applies only to text payloads".into());
+                }
+                Ok(Self::SerialExchange {
+                    payload,
+                    format,
+                    line_ending,
+                    wait_for: wait_for(wait_format)?,
+                    quiet: Duration::from_millis(
+                        number("quiet_ms")?.unwrap_or(250).clamp(50, 10_000),
+                    ),
+                    timeout: Duration::from_secs(
+                        number("timeout_seconds")?.unwrap_or(5).clamp(1, 60),
+                    ),
+                })
+            }
+            SERIAL_READ if capabilities.serial_exchange => {
+                let wait_format = serial_format("wait_format")?;
+                let at_least_bytes =
+                    number("at_least_bytes")?.map(|bytes| bytes.clamp(1, 65_536) as usize);
+                let wait_for = wait_for(wait_format)?;
+                if wait_for.is_some() && at_least_bytes.is_some() {
+                    return Err("choose either `wait_for` or `at_least_bytes`".into());
+                }
+                Ok(Self::SerialRead {
+                    wait_for,
+                    at_least_bytes,
+                    quiet: Duration::from_millis(
+                        number("quiet_ms")?.unwrap_or(500).clamp(50, 10_000),
+                    ),
+                    timeout: Duration::from_secs(
+                        number("timeout_seconds")?.unwrap_or(5).clamp(1, 60),
+                    ),
+                })
+            }
+            RUN_ADB_COMMAND if capabilities.adb => {
+                let command = text("command")?
+                    .filter(|command| !command.trim().is_empty())
+                    .ok_or_else(|| "`command` is required".to_owned())?;
+                if command.trim_start().starts_with("adb ") {
+                    return Err(
+                        "run_adb_command takes the Android command itself; omit `adb`".into(),
+                    );
+                }
+                Ok(Self::RunAdbCommand {
+                    command,
+                    timeout: Duration::from_secs(
+                        number("timeout_seconds")?.unwrap_or(30).clamp(1, 120),
+                    ),
+                })
+            }
+            READ_ADB_LOGCAT if capabilities.adb => Ok(Self::ReadAdbLogcat {
+                lines: (number("lines")?.unwrap_or(200) as usize).clamp(1, 5000),
+                timeout: Duration::from_secs(number("timeout_seconds")?.unwrap_or(20).clamp(1, 60)),
+            }),
             _ => Err(format!("there is no tool `{name}` here")),
         }
     }
@@ -187,8 +463,26 @@ impl ToolCall {
             Self::ReadTerminal { .. } => READ_TERMINAL,
             Self::RunCommand { .. } => RUN_COMMAND,
             Self::ReadFile { .. } => READ_FILE,
+            Self::SerialExchange { .. } => SERIAL_EXCHANGE,
+            Self::SerialRead { .. } => SERIAL_READ,
+            Self::RunAdbCommand { .. } => RUN_ADB_COMMAND,
+            Self::ReadAdbLogcat { .. } => READ_ADB_LOGCAT,
         }
     }
+}
+
+fn validate_model_bytes(value: &str, format: SerialFormat) -> Result<(), String> {
+    if format == SerialFormat::Text {
+        return Ok(());
+    }
+    let digits: String = value.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if digits.is_empty()
+        || !digits.len().is_multiple_of(2)
+        || !digits.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return Err("hex bytes must contain pairs of hexadecimal digits".into());
+    }
+    Ok(())
 }
 
 /// One of a command's outputs, as read: its start, its end, and how much
@@ -248,6 +542,26 @@ pub struct CommandAnswer {
     pub ran_as: Option<RanAs>,
 }
 
+/// What one serial read or write-and-read observed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SerialAnswer {
+    pub sent: Option<Vec<u8>>,
+    pub sent_format: SerialFormat,
+    pub wait_for: Option<(String, SerialFormat)>,
+    pub received: Output,
+    pub end: SerialEnd,
+}
+
+/// A command or finite log snapshot on one pinned ADB device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AdbAnswer {
+    pub device: String,
+    pub command: String,
+    pub stdout: Output,
+    pub exit: Option<i32>,
+    pub timed_out: bool,
+}
+
 /// What the app answers to a tool call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ToolAnswer {
@@ -256,6 +570,8 @@ pub enum ToolAnswer {
         full_screen: bool,
     },
     Command(Box<CommandAnswer>),
+    Serial(Box<SerialAnswer>),
+    Adb(Box<AdbAnswer>),
     File {
         text: String,
         /// How long the file is.
@@ -359,7 +675,119 @@ pub(crate) fn write_answer(answer: &ToolAnswer) -> Written {
             plain(ResultStatus::Error, format!("This call failed: {reason}"))
         }
         ToolAnswer::Command(command) => write_command(command),
+        ToolAnswer::Serial(serial) => write_serial(serial),
+        ToolAnswer::Adb(adb) => write_adb(adb),
     }
+}
+
+fn write_adb(answer: &AdbAnswer) -> Written {
+    let mut output = format!(
+        "adb device: {}\ncommand: {}\n",
+        answer.device, answer.command
+    );
+    match (answer.timed_out, answer.exit) {
+        (true, _) => {
+            output.push_str("ended: timed out; output received before the deadline follows\n")
+        }
+        (false, Some(code)) => output.push_str(&format!("exit code: {code}\n")),
+        (false, None) => output.push_str("exit code: not reported\n"),
+    }
+    output.push_str("output:\n");
+    output.push_str(&data(&write_output(&answer.stdout)));
+    Written {
+        status: if answer.timed_out || !matches!(answer.exit, None | Some(0)) {
+            ResultStatus::Error
+        } else {
+            ResultStatus::Ok
+        },
+        output,
+        exit: answer.exit.map(i64::from),
+        total_bytes: Some(answer.stdout.total()),
+        mode: None,
+    }
+}
+
+fn write_serial(answer: &SerialAnswer) -> Written {
+    let mut output = String::new();
+    match &answer.sent {
+        Some(bytes) => output.push_str(&format!(
+            "sent ({}): {}\n",
+            match answer.sent_format {
+                SerialFormat::Text => "text",
+                SerialFormat::Hex => "hex",
+            },
+            match answer.sent_format {
+                SerialFormat::Hex => hex_bytes(bytes),
+                SerialFormat::Text => redact(&String::from_utf8_lossy(bytes)),
+            }
+        )),
+        None => output.push_str("sent: nothing (read only)\n"),
+    }
+    if let Some((marker, format)) = &answer.wait_for {
+        output.push_str(&format!(
+            "waited for {} marker: {marker}\n",
+            match format {
+                SerialFormat::Text => "text",
+                SerialFormat::Hex => "hex",
+            }
+        ));
+    }
+    output.push_str(match answer.end {
+        SerialEnd::PatternFound => "ended: marker found\n",
+        SerialEnd::ByteCountReached => "ended: requested byte count reached\n",
+        SerialEnd::Idle => "ended: serial line became quiet\n",
+        SerialEnd::TimedOut => "ended: timeout; these are the bytes received before it\n",
+        SerialEnd::UserTookOver => "ended: the user input on the serial line took over\n",
+        SerialEnd::Disconnected => "ended: the serial connection closed\n",
+        SerialEnd::Cancelled => "ended: stopped by the user\n",
+    });
+    output.push_str("received:\n");
+    output.push_str(&data(&serial_output(&answer.received)));
+    Written {
+        status: match answer.end {
+            SerialEnd::PatternFound | SerialEnd::ByteCountReached | SerialEnd::Idle => {
+                ResultStatus::Ok
+            }
+            SerialEnd::UserTookOver | SerialEnd::Cancelled => ResultStatus::Cancelled,
+            SerialEnd::TimedOut | SerialEnd::Disconnected => ResultStatus::Error,
+        },
+        output,
+        exit: None,
+        total_bytes: Some(answer.received.total()),
+        mode: None,
+    }
+}
+
+fn serial_output(output: &Output) -> String {
+    let mut bytes = output.head.clone();
+    bytes.extend(output.tail.iter());
+    if looks_binary(&bytes)
+        || std::str::from_utf8(&bytes).is_err()
+        || bytes
+            .iter()
+            .any(|&byte| byte < 0x20 && !matches!(byte, b'\r' | b'\n' | b'\t' | 0x1b | 0x08))
+    {
+        if output.skipped > 0 {
+            format!(
+                "[hex] {} [… {} bytes not shown …] {}",
+                hex_bytes(&output.head),
+                output.skipped,
+                hex_bytes(&output.tail)
+            )
+        } else {
+            format!("[hex] {}", hex_bytes(&bytes))
+        }
+    } else {
+        write_output(output)
+    }
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    bytes
+        .iter()
+        .map(|byte| format!("{byte:02X}"))
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn write_command(answer: &CommandAnswer) -> Written {
@@ -544,6 +972,8 @@ mod tests {
     const ALL: Capabilities = Capabilities {
         run_command: true,
         read_file: true,
+        serial_exchange: true,
+        adb: true,
     };
 
     #[test]
@@ -579,6 +1009,8 @@ mod tests {
         let terminal_only = Capabilities {
             run_command: true,
             read_file: false,
+            serial_exchange: false,
+            adb: false,
         };
         assert!(ToolCall::parse(READ_FILE, &json!({"path": "/etc/hosts"}), terminal_only).is_err());
         let names: Vec<_> = tool_specs(terminal_only)
@@ -586,6 +1018,120 @@ mod tests {
             .map(|spec| spec.name)
             .collect();
         assert_eq!(names, [READ_TERMINAL, RUN_COMMAND]);
+    }
+
+    #[test]
+    fn serial_calls_validate_hex_and_keep_their_deadlines() {
+        let serial = Capabilities {
+            run_command: false,
+            read_file: false,
+            serial_exchange: true,
+            adb: true,
+        };
+        assert_eq!(
+            ToolCall::parse(
+                SERIAL_EXCHANGE,
+                &json!({
+                    "payload": "AT+GMR",
+                    "line_ending": "cr",
+                    "wait_for": "OK",
+                    "quiet_ms": 400,
+                    "timeout_seconds": 8
+                }),
+                serial
+            ),
+            Ok(ToolCall::SerialExchange {
+                payload: "AT+GMR".into(),
+                format: SerialFormat::Text,
+                line_ending: Some(SerialLineEnding::Cr),
+                wait_for: Some(("OK".into(), SerialFormat::Text)),
+                quiet: Duration::from_millis(400),
+                timeout: Duration::from_secs(8),
+            })
+        );
+        assert_eq!(
+            ToolCall::parse(
+                SERIAL_EXCHANGE,
+                &json!({"payload": "01 A0 FF 00", "format": "hex", "wait_for": "AA 55", "wait_format": "hex"}),
+                serial
+            ),
+            Ok(ToolCall::SerialExchange {
+                payload: "01 A0 FF 00".into(),
+                format: SerialFormat::Hex,
+                line_ending: None,
+                wait_for: Some(("AA 55".into(), SerialFormat::Hex)),
+                quiet: Duration::from_millis(250),
+                timeout: Duration::from_secs(5),
+            })
+        );
+        assert!(
+            ToolCall::parse(
+                SERIAL_EXCHANGE,
+                &json!({"payload": "0G", "format": "hex"}),
+                serial
+            )
+            .is_err()
+        );
+        assert!(
+            ToolCall::parse(
+                SERIAL_EXCHANGE,
+                &json!({"payload": "AA", "format": "hex", "line_ending": "cr"}),
+                serial
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn adb_calls_do_not_accept_the_local_adb_prefix() {
+        let adb = Capabilities {
+            run_command: false,
+            read_file: false,
+            serial_exchange: false,
+            adb: true,
+        };
+        assert_eq!(
+            ToolCall::parse(
+                RUN_ADB_COMMAND,
+                &json!({"command": "getprop ro.product.model"}),
+                adb
+            ),
+            Ok(ToolCall::RunAdbCommand {
+                command: "getprop ro.product.model".into(),
+                timeout: Duration::from_secs(30),
+            })
+        );
+        assert!(
+            ToolCall::parse(
+                RUN_ADB_COMMAND,
+                &json!({"command": "adb shell getprop"}),
+                adb
+            )
+            .is_err()
+        );
+        assert_eq!(
+            ToolCall::parse(READ_ADB_LOGCAT, &json!({"lines": 99999}), adb),
+            Ok(ToolCall::ReadAdbLogcat {
+                lines: 5000,
+                timeout: Duration::from_secs(20),
+            })
+        );
+    }
+
+    #[test]
+    fn serial_binary_replies_preserve_short_frames_and_mark_truncation() {
+        assert_eq!(
+            serial_output(&Output::whole(vec![0xff, 0x41])),
+            "[hex] FF 41"
+        );
+        assert_eq!(
+            serial_output(&Output {
+                head: vec![1],
+                tail: vec![3],
+                skipped: 42
+            }),
+            "[hex] 01 [… 42 bytes not shown …] 03"
+        );
     }
 
     #[test]

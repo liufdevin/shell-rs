@@ -123,6 +123,7 @@ pub struct DeviceManager {
     package: Entity<InputState>,
     devices: Vec<DeviceChoice>,
     selected: Option<String>,
+    manual_selection: bool,
     revision: u64,
     mirror_id: u64,
     scan: Option<Cancellation>,
@@ -227,6 +228,7 @@ impl DeviceManager {
             package,
             devices: Vec::new(),
             selected: None,
+            manual_selection: false,
             revision: 0,
             mirror_id: 0,
             scan: None,
@@ -249,19 +251,32 @@ impl DeviceManager {
             .and_then(|serial| self.devices.iter().find(|device| &device.id == serial))
     }
 
+    pub(crate) fn selected_connection(&self) -> Option<AdbConnection> {
+        self.selected().map(|device| device.device.clone())
+    }
+
+    pub(crate) fn manually_selected_connection(&self) -> Option<AdbConnection> {
+        self.manual_selection
+            .then(|| self.selected_connection())
+            .flatten()
+    }
+
     pub fn command(&mut self, command: DeviceCommand, window: &mut Window, cx: &mut Context<Self>) {
         match command {
             DeviceCommand::Refresh => self.refresh(cx),
             DeviceCommand::Select(serial) => {
-                if self.scan.is_some()
-                    || self.selected.as_ref() == Some(&serial)
-                    || !self.devices.iter().any(|device| device.id == serial)
-                {
+                if self.scan.is_some() || !self.devices.iter().any(|device| device.id == serial) {
+                    return;
+                }
+                if self.selected.as_ref() == Some(&serial) {
+                    self.manual_selection = true;
+                    cx.notify();
                     return;
                 }
                 self.revision += 1;
                 self.job = None;
                 self.selected = Some(serial);
+                self.manual_selection = true;
                 self.error = None;
                 self.status = None;
                 self.clear_apps(window, cx);
@@ -686,12 +701,17 @@ impl DeviceManager {
                 match result {
                     Ok((devices, scrcpy)) => {
                         self.devices = devices;
-                        self.selected = self
+                        let kept_selection = self
                             .selected
                             .take()
                             .filter(|id| self.devices.iter().any(|device| &device.id == id));
+                        let had_selection = kept_selection.is_some();
+                        self.selected = kept_selection;
                         if self.selected.is_none() && self.devices.len() == 1 {
                             self.selected = Some(self.devices[0].id.clone());
+                        }
+                        if !had_selection || self.selected.is_none() {
+                            self.manual_selection = false;
                         }
                         let selected = self
                             .selected
@@ -719,6 +739,7 @@ impl DeviceManager {
                     Err(error) => {
                         self.devices.clear();
                         self.selected = None;
+                        self.manual_selection = false;
                         self.picker.update(cx, |picker, cx| {
                             picker.set_selected_index(None, window, cx);
                             picker.set_items(Vec::new(), window, cx);

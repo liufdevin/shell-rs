@@ -4,7 +4,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     mpsc,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, ensure};
 use shellrs_lan::{
@@ -12,9 +12,9 @@ use shellrs_lan::{
 };
 
 use crate::terminal::{
-    SerialTerminalTransportProvider, SharedTerminalTransportFactory, TerminalSize,
-    TerminalTransport, TerminalTransportCommand, TerminalTransportEvent, TerminalTransportFactory,
-    send_event,
+    ActiveSerialExchange, SerialTerminalTransportProvider, SharedTerminalTransportFactory,
+    TerminalSize, TerminalTransport, TerminalTransportCommand, TerminalTransportEvent,
+    TerminalTransportFactory, send_event,
 };
 
 #[derive(Clone)]
@@ -73,8 +73,11 @@ impl TerminalTransport for DeviceTerminalFactory {
         )?;
         let (input, received) = mpsc::sync_channel(32);
         let cancelled = Arc::new(AtomicBool::new(false));
+        let exchange: Arc<std::sync::Mutex<Option<ActiveSerialExchange>>> =
+            Arc::new(std::sync::Mutex::new(None));
         let worker_cancelled = cancelled.clone();
         let worker_events = events.clone();
+        let worker_exchange = exchange.clone();
         let core = self.core.clone();
         let peer = self.peer.clone();
         let target = self.target.clone();
@@ -82,14 +85,38 @@ impl TerminalTransport for DeviceTerminalFactory {
             .name("shelllf-lan-terminal".into())
             .spawn(move || {
                 let mut forward = |event| {
+                    if let DeviceEvent::Output(bytes) = &event
+                        && let Some(exchange) = worker_exchange
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .as_mut()
+                    {
+                        exchange.receive(bytes, Instant::now());
+                    }
                     let event = match event {
                         DeviceEvent::Started => TerminalTransportEvent::Started,
                         DeviceEvent::Output(bytes) => TerminalTransportEvent::Output(bytes),
-                        DeviceEvent::Closed => TerminalTransportEvent::Exited {
-                            code: 0,
-                            signal: None,
-                        },
+                        DeviceEvent::Closed => {
+                            if let Some(exchange) = worker_exchange
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .as_mut()
+                            {
+                                exchange.disconnected();
+                            }
+                            TerminalTransportEvent::Exited {
+                                code: 0,
+                                signal: None,
+                            }
+                        }
                         DeviceEvent::Exited { code, signal } => {
+                            if let Some(exchange) = worker_exchange
+                                .lock()
+                                .unwrap_or_else(|error| error.into_inner())
+                                .as_mut()
+                            {
+                                exchange.disconnected();
+                            }
                             TerminalTransportEvent::Exited { code, signal }
                         }
                     };
@@ -121,11 +148,65 @@ impl TerminalTransport for DeviceTerminalFactory {
         let mut shutdown = false;
         let result = (|| -> Result<()> {
             while !worker.is_finished() {
+                if exchange
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .is_some_and(ActiveSerialExchange::is_finished)
+                {
+                    exchange
+                        .lock()
+                        .unwrap_or_else(|error| error.into_inner())
+                        .take();
+                }
+                if let Some(active) = exchange
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_mut()
+                {
+                    active.poll(Instant::now());
+                }
                 match commands.recv_timeout(Duration::from_millis(20)) {
+                    Ok(TerminalTransportCommand::SerialExchange(request)) => {
+                        if !matches!(&self.target, TerminalTarget::Device(device) if device.kind == DeviceKind::Serial)
+                        {
+                            let _ = request
+                                .reply
+                                .send(Err("This connection is not a serial line".into()));
+                            continue;
+                        }
+                        let mut slot = exchange.lock().unwrap_or_else(|error| error.into_inner());
+                        if slot.as_ref().is_some_and(|active| !active.is_finished()) {
+                            let _ = request
+                                .reply
+                                .send(Err("A serial operation is already running".into()));
+                            continue;
+                        }
+                        let mut active = ActiveSerialExchange::new(request);
+                        let write = active.bytes_to_write().map(|bytes| {
+                            for chunk in bytes.chunks(shellrs_lan::DEVICE_CHUNK) {
+                                if input.try_send(DeviceInput::Write(chunk.to_vec())).is_err() {
+                                    return Err("device_input_backpressure");
+                                }
+                            }
+                            Ok(())
+                        });
+                        if let Some(Err(reason)) = write {
+                            active.fail(reason);
+                        }
+                        *slot = Some(active);
+                    }
                     Ok(
                         TerminalTransportCommand::Write(bytes)
                         | TerminalTransportCommand::WriteData(bytes),
                     ) => {
+                        if let Some(active) = exchange
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .as_mut()
+                        {
+                            active.take_over();
+                        }
                         for chunk in bytes.chunks(shellrs_lan::DEVICE_CHUNK) {
                             ensure!(
                                 input.try_send(DeviceInput::Write(chunk.to_vec())).is_ok(),
@@ -138,8 +219,14 @@ impl TerminalTransport for DeviceTerminalFactory {
                         bytes,
                         cancelled,
                     }) => {
-                        let success = !cancelled.load(Ordering::Acquire)
-                            && input.try_send(DeviceInput::Write(bytes.to_vec())).is_ok();
+                        let success = !cancelled.load(Ordering::Acquire) && {
+                            let mut slot =
+                                exchange.lock().unwrap_or_else(|error| error.into_inner());
+                            if let Some(active) = slot.as_mut() {
+                                active.take_over();
+                            }
+                            input.try_send(DeviceInput::Write(bytes.to_vec())).is_ok()
+                        };
                         send_event(
                             &events,
                             TerminalTransportEvent::CommandGroupWritten { id, success },
@@ -157,6 +244,13 @@ impl TerminalTransport for DeviceTerminalFactory {
                     }
                     Ok(TerminalTransportCommand::SendBreak) if matches!(&self.target, TerminalTarget::Device(device) if device.kind == DeviceKind::Serial) =>
                     {
+                        if let Some(active) = exchange
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .as_mut()
+                        {
+                            active.take_over();
+                        }
                         ensure!(
                             input.try_send(DeviceInput::Break).is_ok(),
                             "device_input_backpressure"
@@ -164,6 +258,13 @@ impl TerminalTransport for DeviceTerminalFactory {
                     }
                     Ok(TerminalTransportCommand::Shutdown)
                     | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if let Some(active) = exchange
+                            .lock()
+                            .unwrap_or_else(|error| error.into_inner())
+                            .as_mut()
+                        {
+                            active.disconnected();
+                        }
                         shutdown = true;
                         break;
                     }
@@ -185,6 +286,13 @@ impl TerminalTransport for DeviceTerminalFactory {
         })();
         cancelled.store(true, Ordering::Release);
         drop(input);
+        if let Some(active) = exchange
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .as_mut()
+        {
+            active.disconnected();
+        }
         let finished = worker
             .join()
             .map_err(|_| anyhow::anyhow!("device_connection_lost"))?;

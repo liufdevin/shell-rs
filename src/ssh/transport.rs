@@ -202,6 +202,11 @@ impl SshTerminalTransport {
                     | Some(TerminalTransportCommand::SerialTransfer(_))
                     | Some(TerminalTransportCommand::ShareSerialDebug(_))
                     | Some(TerminalTransportCommand::SendBreak) => {}
+                    Some(TerminalTransportCommand::SerialExchange(request)) => {
+                        let _ = request
+                            .reply
+                            .send(Err("This connection is not a serial line".into()));
+                    }
                 },
                 () = async { side.as_mut().expect("guarded").await }, if side.is_some() => {
                     side = None;

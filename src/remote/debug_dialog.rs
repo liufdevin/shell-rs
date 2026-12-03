@@ -62,13 +62,13 @@ pub(super) fn open(
         device_id: cx.new(|cx| {
             InputState::new(window, cx)
                 .default_value(default_device_id)
-                .placeholder("7K9M-2R8X")
+                .placeholder("123-456-789")
                 .validate(|text, _| text.len() <= 64)
         }),
         key: cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("5W3P-6T4H")
+                .placeholder("7K9M-2R8X")
                 .validate(|text, _| text.len() <= 64)
         }),
         save: can_save,

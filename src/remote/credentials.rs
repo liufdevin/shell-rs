@@ -130,33 +130,34 @@ pub(super) fn perform(
             }
             reply
         }
-        Operation::OpenSavedDebugScreen(device) => {
-            match read_debug_key(&secrets, &device) {
-                Ok(Some(key)) => {
-                    let mut reply = backend.perform(Operation::OpenDebugScreen {
-                        url: device.url.clone(),
-                        device_id: device.device_id.clone(),
-                        key,
-                    });
-                    reply.keep_connection = true;
-                    if let Some(screen) = reply.screen.as_mut() {
-                        screen.device_name = device.label().to_owned();
-                    }
-                    if reply.error.as_deref().is_some_and(|code| {
-                        matches!(code, "http_401" | "http_403" | "invalid_params")
-                    }) {
-                        reply.debug_prompt = Some(device);
-                    }
-                    reply
+        Operation::OpenSavedDebugScreen(device) => match read_debug_key(&secrets, &device) {
+            Ok(Some(key)) => {
+                let mut reply = backend.perform(Operation::OpenDebugScreen {
+                    url: device.url.clone(),
+                    device_id: device.device_id.clone(),
+                    key,
+                });
+                reply.keep_connection = true;
+                if let Some(screen) = reply.screen.as_mut() {
+                    screen.device_name = device.label().to_owned();
                 }
-                result => Reply {
-                    debug_prompt: Some(device),
-                    error: result.err().map(|_| "credential_read".into()),
-                    keep_connection: true,
-                    ..Reply::default()
-                },
+                if reply.error.as_deref().is_some_and(|code| {
+                    matches!(
+                        code,
+                        "debug_unavailable" | "http_401" | "http_403" | "invalid_params"
+                    )
+                }) {
+                    reply.debug_prompt = Some(device);
+                }
+                reply
             }
-        }
+            result => Reply {
+                debug_prompt: Some(device),
+                error: result.err().map(|_| "credential_read".into()),
+                keep_connection: true,
+                ..Reply::default()
+            },
+        },
         Operation::RememberDebugScreen { device, key, save } => {
             let mut reply = backend.perform(Operation::OpenDebugScreen {
                 url: device.url.clone(),
@@ -244,7 +245,11 @@ mod tests {
                     }
                 }
                 Operation::Logout(id) => reply.logged_out = Some(id),
-                Operation::OpenDebugScreen { .. } => {}
+                Operation::OpenDebugScreen { .. } => {
+                    if self.reject.load(Ordering::SeqCst) {
+                        reply.error = Some("debug_unavailable".into());
+                    }
+                }
                 _ => panic!("unexpected network operation"),
             }
             reply
@@ -414,6 +419,16 @@ mod tests {
                 .unwrap()
                 .is_some_and(|k| k.expose() == "5W3P-6T4H")
         );
+
+        backend.reject.store(true, Ordering::SeqCst);
+        let expired = perform(
+            backend.clone(),
+            secrets.clone(),
+            Operation::OpenSavedDebugScreen(device.clone()),
+        );
+        assert_eq!(expired.error.as_deref(), Some("debug_unavailable"));
+        assert_eq!(expired.debug_prompt.as_ref(), Some(&device));
+        backend.reject.store(false, Ordering::SeqCst);
 
         let deleted = perform(
             backend,

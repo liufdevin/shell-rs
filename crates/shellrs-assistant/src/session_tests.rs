@@ -14,6 +14,8 @@ use crate::*;
 const ALL: Capabilities = Capabilities {
     run_command: true,
     read_file: true,
+    serial_exchange: false,
+    adb: false,
 };
 
 fn claude() -> ProviderConfig {

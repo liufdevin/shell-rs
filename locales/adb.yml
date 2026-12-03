@@ -17,6 +17,9 @@ adb.invalid_path:
 adb.device_changed:
   zh-CN: ADB 设备已重启或改变，请重新检测并确认目标设备。
   en: The ADB device restarted or changed. Detect and confirm it again.
+adb.identity_unavailable:
+  zh-CN: 无法确认当前 ADB 连接的身份，请重新检测设备。
+  en: Could not identify the current ADB connection. Detect the device again.
 adb.start_failed:
   zh-CN: 无法启动 adb。
   en: Could not start adb.

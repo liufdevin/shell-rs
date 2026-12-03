@@ -251,6 +251,11 @@ impl TelnetTransport {
                         | TerminalTransportCommand::OpenExec(_)
                         | TerminalTransportCommand::PromptReply { .. },
                     ) => {}
+                    Some(TerminalTransportCommand::SerialExchange(request)) => {
+                        let _ = request
+                            .reply
+                            .send(Err("This connection is not a serial line".into()));
+                    }
                 },
             }
         }

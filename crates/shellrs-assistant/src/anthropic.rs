@@ -459,6 +459,8 @@ mod tests {
         let tools = tool_specs(Capabilities {
             run_command: true,
             read_file: false,
+            serial_exchange: false,
+            adb: false,
         });
         let request = build(&Request {
             config,

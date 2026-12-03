@@ -27,7 +27,11 @@ impl Remembered {
             ToolCall::ReadFile { path } => {
                 self.keys.insert(file_key(path));
             }
-            ToolCall::ReadTerminal { .. } => {}
+            ToolCall::ReadTerminal { .. }
+            | ToolCall::SerialRead { .. }
+            | ToolCall::SerialExchange { .. }
+            | ToolCall::ReadAdbLogcat { .. }
+            | ToolCall::RunAdbCommand { .. } => {}
         }
     }
 
@@ -42,7 +46,11 @@ impl Remembered {
                     })
             }
             ToolCall::ReadFile { path } => self.keys.contains(&file_key(path)),
-            ToolCall::ReadTerminal { .. } => false,
+            ToolCall::ReadTerminal { .. }
+            | ToolCall::SerialRead { .. }
+            | ToolCall::SerialExchange { .. }
+            | ToolCall::ReadAdbLogcat { .. }
+            | ToolCall::RunAdbCommand { .. } => false,
         }
     }
 }

@@ -1,5 +1,10 @@
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+    mpsc,
+};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use async_channel::Sender;
@@ -21,6 +26,7 @@ pub enum TerminalTransportCommand {
         bytes: Vec<u8>,
         reply: mpsc::Sender<Result<(), String>>,
     },
+    SerialExchange(SerialExchangeRequest),
     SerialIsp(crate::serial::isp::IspRequest),
     CommandGroupWrite {
         id: u64,
@@ -71,6 +77,214 @@ pub(crate) const MONITOR_PAUSED: &str = "shelllf:monitor-paused";
 pub struct ExecRequest {
     pub command: String,
     pub reply: mpsc::Sender<ExecResult>,
+}
+
+/// What an assistant serial exchange waits for after an optional write.
+pub enum SerialExpect {
+    /// Any output; finish after `idle_gap` once the first bytes arrive.
+    Any,
+    /// This byte sequence, matched across separate serial reads.
+    Pattern(Vec<u8>),
+    /// At least this many received bytes.
+    AtLeast(usize),
+}
+
+/// One bounded read or write-and-read on a serial connection. The transport
+/// installs this state before writing so an immediate device reply cannot be
+/// missed.
+pub struct SerialExchangeRequest {
+    pub bytes: Option<Vec<u8>>,
+    pub expect: SerialExpect,
+    pub idle_gap: Duration,
+    pub deadline: Instant,
+    pub cancelled: Arc<AtomicBool>,
+    pub reply: mpsc::Sender<Result<SerialExchangeOutcome, String>>,
+    pub(super) reservation: Option<Arc<()>>,
+}
+
+/// Why a serial exchange stopped.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialExchangeEnd {
+    PatternFound,
+    ByteCountReached,
+    Idle,
+    TimedOut,
+    UserTookOver,
+    Disconnected,
+    Cancelled,
+}
+
+/// The wire bytes a serial exchange sent and received.
+pub struct SerialExchangeOutcome {
+    pub sent: Option<Vec<u8>>,
+    pub received: KeptBytes,
+    pub end: SerialExchangeEnd,
+}
+
+/// Mutable exchange state owned by a serial transport loop.
+pub(crate) struct ActiveSerialExchange {
+    request: SerialExchangeRequest,
+    received: KeptBytes,
+    matcher: SerialMatcher,
+    last_received: Option<Instant>,
+    finished: bool,
+}
+
+impl ActiveSerialExchange {
+    pub(crate) fn new(request: SerialExchangeRequest) -> Self {
+        let matcher = match &request.expect {
+            SerialExpect::Pattern(pattern) => SerialMatcher::new(pattern),
+            SerialExpect::Any | SerialExpect::AtLeast(_) => SerialMatcher::disabled(),
+        };
+        Self {
+            request,
+            received: KeptBytes::new(ExecLimits {
+                head: 8 * 1024,
+                tail: 8 * 1024,
+            }),
+            matcher,
+            last_received: None,
+            finished: false,
+        }
+    }
+
+    pub(crate) fn bytes_to_write(&mut self) -> Option<&[u8]> {
+        if self.request.cancelled.load(Ordering::Acquire) || Instant::now() >= self.request.deadline
+        {
+            self.request.bytes = None;
+            self.poll(Instant::now());
+            return None;
+        }
+        self.request.bytes.as_deref()
+    }
+
+    pub(crate) fn receive(&mut self, bytes: &[u8], now: Instant) {
+        self.poll(now);
+        if self.finished || bytes.is_empty() {
+            return;
+        }
+        self.last_received = Some(now);
+        self.received.push(bytes);
+        if self.matcher.feed(bytes) {
+            self.finish(SerialExchangeEnd::PatternFound);
+        } else if matches!(
+            self.request.expect,
+            SerialExpect::AtLeast(minimum) if self.received.total() >= minimum as u64
+        ) {
+            self.finish(SerialExchangeEnd::ByteCountReached);
+        }
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant) {
+        if self.finished {
+            return;
+        }
+        if self.request.cancelled.load(Ordering::Acquire) {
+            self.finish(SerialExchangeEnd::Cancelled);
+        } else if now >= self.request.deadline {
+            self.finish(SerialExchangeEnd::TimedOut);
+        } else if matches!(self.request.expect, SerialExpect::Any)
+            && self
+                .last_received
+                .is_some_and(|last| now.saturating_duration_since(last) >= self.request.idle_gap)
+        {
+            self.finish(SerialExchangeEnd::Idle);
+        }
+    }
+
+    pub(crate) fn take_over(&mut self) {
+        self.finish(SerialExchangeEnd::UserTookOver);
+    }
+
+    pub(crate) fn disconnected(&mut self) {
+        self.finish(SerialExchangeEnd::Disconnected);
+    }
+
+    pub(crate) fn cancelled(&mut self) {
+        self.finish(SerialExchangeEnd::Cancelled);
+    }
+
+    pub(crate) fn fail(&mut self, reason: impl Into<String>) {
+        if !self.finished {
+            self.finished = true;
+            self.request.reservation.take();
+            let _ = self.request.reply.send(Err(reason.into()));
+        }
+    }
+
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    fn finish(&mut self, end: SerialExchangeEnd) {
+        if self.finished {
+            return;
+        }
+        self.finished = true;
+        self.request.reservation.take();
+        let _ = self.request.reply.send(Ok(SerialExchangeOutcome {
+            sent: self.request.bytes.take(),
+            received: self.received.clone(),
+            end,
+        }));
+    }
+}
+
+struct SerialMatcher {
+    pattern: Vec<u8>,
+    prefixes: Vec<usize>,
+    matched: usize,
+    enabled: bool,
+}
+
+impl SerialMatcher {
+    fn new(pattern: &[u8]) -> Self {
+        let mut prefixes = vec![0; pattern.len()];
+        let mut matched = 0;
+        for offset in 1..pattern.len() {
+            while matched > 0 && pattern[offset] != pattern[matched] {
+                matched = prefixes[matched - 1];
+            }
+            if pattern[offset] == pattern[matched] {
+                matched += 1;
+            }
+            prefixes[offset] = matched;
+        }
+        Self {
+            pattern: pattern.to_vec(),
+            prefixes,
+            matched: 0,
+            enabled: !pattern.is_empty(),
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            pattern: Vec::new(),
+            prefixes: Vec::new(),
+            matched: 0,
+            enabled: false,
+        }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        for &byte in bytes {
+            while self.matched > 0 && byte != self.pattern[self.matched] {
+                self.matched = self.prefixes[self.matched - 1];
+            }
+            if byte == self.pattern[self.matched] {
+                self.matched += 1;
+            }
+            if self.matched == self.pattern.len() {
+                self.matched = 0;
+                return true;
+            }
+        }
+        false
+    }
 }
 
 pub use crate::ssh::{ChannelStream, ExecEnd, ExecLimits, ExecOutcome, KeptBytes, SftpChannel};
@@ -143,6 +357,11 @@ pub struct SftpChannelRequest {
 pub struct TerminalChannels(Arc<Mutex<Option<mpsc::Sender<TerminalTransportCommand>>>>);
 
 impl TerminalChannels {
+    /// Keep this connection for work that may start after the terminal reconnects.
+    pub(crate) fn current_connection(&self) -> Self {
+        Self(Arc::new(Mutex::new(self.command_sender())))
+    }
+
     pub(crate) fn command_sender(&self) -> Option<mpsc::Sender<TerminalTransportCommand>> {
         self.0
             .lock()
@@ -205,6 +424,10 @@ impl std::fmt::Debug for TerminalTransportCommand {
             Self::SerialWriteChecked { bytes, .. } => formatter
                 .debug_tuple("SerialWriteChecked")
                 .field(&bytes.len())
+                .finish(),
+            Self::SerialExchange(request) => formatter
+                .debug_tuple("SerialExchange")
+                .field(&request.bytes.as_ref().map_or(0, Vec::len))
                 .finish(),
             Self::SetSerialBaud { baud, .. } => {
                 formatter.debug_tuple("SetSerialBaud").field(baud).finish()
@@ -483,4 +706,138 @@ pub(crate) fn send_event(
     event: TerminalTransportEvent,
 ) -> bool {
     events.send_blocking(event).is_ok()
+}
+
+#[cfg(test)]
+#[test]
+fn a_pinned_file_read_never_opens_on_a_replacement_connection() {
+    let channels = TerminalChannels::default();
+    let (first, old_requests) = mpsc::channel();
+    channels.attach(first);
+    let pinned = channels.current_connection();
+    let (second, new_requests) = mpsc::channel();
+    channels.attach(second);
+    let _answer = pinned.open_sftp();
+    assert!(matches!(
+        old_requests.try_recv(),
+        Ok(TerminalTransportCommand::OpenSftp(_))
+    ));
+    assert!(matches!(
+        new_requests.try_recv(),
+        Err(mpsc::TryRecvError::Empty)
+    ));
+}
+
+#[cfg(test)]
+mod serial_exchange_tests {
+    use super::*;
+
+    fn start_exchange(
+        expect: SerialExpect,
+        idle_gap: Duration,
+        timeout: Duration,
+    ) -> (
+        ActiveSerialExchange,
+        mpsc::Receiver<Result<SerialExchangeOutcome, String>>,
+    ) {
+        let (reply, answer) = mpsc::channel();
+        let request = SerialExchangeRequest {
+            bytes: Some(b"probe".to_vec()),
+            expect,
+            idle_gap,
+            deadline: Instant::now() + timeout,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            reservation: None,
+            reply,
+        };
+        (ActiveSerialExchange::new(request), answer)
+    }
+
+    #[test]
+    fn patterns_match_across_transport_reads_and_keep_binary_output() {
+        let (mut exchange, answer) = start_exchange(
+            SerialExpect::Pattern(vec![0, 0xff]),
+            Duration::from_secs(1),
+            Duration::from_secs(3),
+        );
+        exchange.receive(&[0x41, 0], Instant::now());
+        exchange.receive(&[0xff, 0x42], Instant::now());
+        drop(exchange);
+        let outcome = answer.recv().unwrap().unwrap();
+        assert_eq!(outcome.end, SerialExchangeEnd::PatternFound);
+        assert_eq!(outcome.sent.as_deref(), Some(b"probe".as_slice()));
+        assert_eq!(outcome.received.head(), &[0x41, 0, 0xff, 0x42]);
+    }
+
+    #[test]
+    fn explicit_completion_waits_through_interpacket_pauses() {
+        for (expect, expected_end) in [
+            (
+                SerialExpect::Pattern(b"OK".to_vec()),
+                SerialExchangeEnd::PatternFound,
+            ),
+            (
+                SerialExpect::AtLeast(2),
+                SerialExchangeEnd::ByteCountReached,
+            ),
+        ] {
+            let (mut exchange, answer) =
+                start_exchange(expect, Duration::from_millis(50), Duration::from_secs(2));
+            let now = Instant::now();
+            exchange.receive(b"O", now);
+            exchange.poll(now + Duration::from_millis(100));
+            assert!(!exchange.is_finished());
+            exchange.receive(b"K", now + Duration::from_millis(200));
+            let outcome = answer.try_recv().unwrap().unwrap();
+            assert_eq!(outcome.end, expected_end);
+            assert_eq!(outcome.received.head(), b"OK");
+        }
+    }
+
+    #[test]
+    fn queued_exchange_does_not_write_after_cancellation_or_deadline() {
+        for (cancelled, timeout, end) in [
+            (true, Duration::from_secs(5), SerialExchangeEnd::Cancelled),
+            (false, Duration::ZERO, SerialExchangeEnd::TimedOut),
+        ] {
+            let (mut exchange, answer) =
+                start_exchange(SerialExpect::Any, Duration::from_millis(50), timeout);
+            exchange
+                .request
+                .cancelled
+                .store(cancelled, Ordering::Release);
+            assert!(exchange.bytes_to_write().is_none());
+            let outcome = answer.try_recv().unwrap().unwrap();
+            assert!(outcome.sent.is_none());
+            assert_eq!(outcome.end, end);
+        }
+    }
+
+    #[test]
+    fn idle_and_timeout_still_return_bytes_received_before_the_end() {
+        let now = Instant::now();
+        let (mut exchange, answer) = start_exchange(
+            SerialExpect::Any,
+            Duration::from_millis(50),
+            Duration::from_secs(1),
+        );
+        exchange.receive(b"partial", now);
+        exchange.poll(now + Duration::from_millis(51));
+        drop(exchange);
+        let outcome = answer.recv().unwrap().unwrap();
+        assert_eq!(outcome.end, SerialExchangeEnd::Idle);
+        assert_eq!(outcome.received.head(), b"partial");
+
+        let started = Instant::now();
+        let (mut exchange, answer) = start_exchange(
+            SerialExpect::AtLeast(10),
+            Duration::from_secs(3),
+            Duration::from_millis(20),
+        );
+        exchange.poll(started + Duration::from_millis(21));
+        drop(exchange);
+        let outcome = answer.recv().unwrap().unwrap();
+        assert_eq!(outcome.end, SerialExchangeEnd::TimedOut);
+        assert_eq!(outcome.received.total(), 0);
+    }
 }

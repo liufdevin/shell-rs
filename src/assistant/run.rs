@@ -10,15 +10,16 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::*;
 use shellrs_assistant::{
-    Answerer, CommandAnswer, CommandEnd, FILE_LIMIT, OUTPUT_HEAD, OUTPUT_TAIL, Output, RanAs,
-    RunIn, ToolAnswer,
+    AdbAnswer, Answerer, CommandAnswer, CommandEnd, FILE_LIMIT, OUTPUT_HEAD, OUTPUT_TAIL, Output,
+    RanAs, RunIn, SerialAnswer, SerialEnd, SerialFormat, ToolAnswer,
 };
 
 use super::describe::run_failure;
 use crate::i18n::t;
 use crate::ssh::ExecExit;
 use crate::terminal::{
-    ExecEnd, ExecLimits, ExecOutcome, KeptBytes, RunProgress, RunTiming, TerminalRun, TerminalView,
+    ExecEnd, ExecLimits, ExecOutcome, KeptBytes, RunProgress, RunTiming, SerialExchangeEnd,
+    SerialExpect, TerminalRun, TerminalView,
 };
 
 /// How much of each output is kept: what the model is sent of it.
@@ -30,16 +31,22 @@ const LIMITS: ExecLimits = ExecLimits {
 /// A command running for the assistant, to stop.
 pub(super) struct RunningCommand {
     stop: Option<Stop>,
+    _task: Option<Task<()>>,
 }
 
 enum Stop {
     Background(tokio::sync::oneshot::Sender<()>),
     Terminal(Arc<AtomicBool>),
+    Serial(Arc<AtomicBool>),
+    Adb(Arc<AtomicBool>),
 }
 
 impl RunningCommand {
     fn none() -> Self {
-        Self { stop: None }
+        Self {
+            stop: None,
+            _task: None,
+        }
     }
 
     /// Stop it: `TERM` to one beside the shell, Ctrl+C to one in it. Its
@@ -50,8 +57,69 @@ impl RunningCommand {
                 let _ = stop.send(());
             }
             Some(Stop::Terminal(stop)) => stop.store(true, Ordering::SeqCst),
+            Some(Stop::Serial(stop)) => stop.store(true, Ordering::SeqCst),
+            Some(Stop::Adb(stop)) => stop.store(true, Ordering::SeqCst),
             None => {}
         }
+    }
+}
+
+impl Drop for RunningCommand {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+pub(super) fn run_adb(
+    device: crate::adb::AdbConnection,
+    command: String,
+    timeout: Duration,
+    (id, answerer, remember): (String, Answerer, bool),
+) -> RunningCommand {
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let stopping = cancelled.clone();
+    let device_name = device.display_name().to_owned();
+    let started = std::thread::Builder::new()
+        .name("shellrs-assistant-adb".into())
+        .spawn({
+            let (id, answerer) = (id.clone(), answerer.clone());
+            move || {
+                let answer = match device.assistant_command(&command, timeout, &stopping) {
+                    Ok(outcome) => {
+                        let mut stdout = KeptBytes::new(LIMITS);
+                        stdout.push(&outcome.output);
+                        ToolAnswer::Adb(Box::new(AdbAnswer {
+                            device: device_name,
+                            command,
+                            stdout: Output {
+                                head: stdout.head().to_vec(),
+                                tail: stdout.tail(),
+                                skipped: stdout.skipped(),
+                            },
+                            exit: outcome.exit,
+                            timed_out: false,
+                        }))
+                    }
+                    Err(error) => ToolAnswer::Failed {
+                        reason: error.to_string(),
+                    },
+                };
+                answerer.answer(id, answer, remember);
+            }
+        });
+    if started.is_err() {
+        answerer.answer(
+            id,
+            ToolAnswer::Failed {
+                reason: t!("assistant.run.not_started").to_string(),
+            },
+            remember,
+        );
+        return RunningCommand::none();
+    }
+    RunningCommand {
+        stop: Some(Stop::Adb(cancelled)),
+        _task: None,
     }
 }
 
@@ -60,6 +128,133 @@ pub(super) fn with_cwd(command: &str, cwd: Option<&str>) -> String {
     match cwd {
         Some(cwd) => format!("cd -- '{}' && {command}", cwd.replace('\'', r"'\''")),
         None => command.to_owned(),
+    }
+}
+
+pub(super) struct SerialRun {
+    bytes: Option<Vec<u8>>,
+    expect: SerialExpect,
+    idle_gap: Duration,
+    timeout: Duration,
+    wait_for: Option<(String, SerialFormat)>,
+    sent_format: SerialFormat,
+}
+
+impl SerialRun {
+    pub(super) fn new(
+        bytes: Option<Vec<u8>>,
+        expect: SerialExpect,
+        idle_gap: Duration,
+        timeout: Duration,
+        wait_for: Option<(String, SerialFormat)>,
+        sent_format: SerialFormat,
+    ) -> Self {
+        Self {
+            bytes,
+            expect,
+            idle_gap,
+            timeout,
+            wait_for,
+            sent_format,
+        }
+    }
+}
+
+pub(super) fn run_serial(
+    view: &Entity<TerminalView>,
+    request: SerialRun,
+    (id, answerer, remember): (String, Answerer, bool),
+    cx: &App,
+) -> RunningCommand {
+    let SerialRun {
+        bytes,
+        expect,
+        idle_gap,
+        timeout,
+        wait_for,
+        sent_format,
+    } = request;
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let received =
+        match view
+            .read(cx)
+            .serial_exchange(bytes, expect, idle_gap, timeout, cancelled.clone(), cx)
+        {
+            Ok(received) => received,
+            Err(reason) => {
+                answerer.answer(
+                    id,
+                    ToolAnswer::Failed {
+                        reason: reason.to_string(),
+                    },
+                    remember,
+                );
+                return RunningCommand::none();
+            }
+        };
+    let deadline = Instant::now() + timeout + Duration::from_secs(2);
+    let stop = cancelled.clone();
+    let task = cx.spawn(async move |cx| {
+        loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(25))
+                .await;
+            match received.try_recv() {
+                Ok(Ok(outcome)) => {
+                    let answer = SerialAnswer {
+                        sent: outcome.sent,
+                        sent_format,
+                        wait_for,
+                        received: Output {
+                            head: outcome.received.head().to_vec(),
+                            tail: outcome.received.tail(),
+                            skipped: outcome.received.skipped(),
+                        },
+                        end: match outcome.end {
+                            SerialExchangeEnd::PatternFound => SerialEnd::PatternFound,
+                            SerialExchangeEnd::ByteCountReached => SerialEnd::ByteCountReached,
+                            SerialExchangeEnd::Idle => SerialEnd::Idle,
+                            SerialExchangeEnd::TimedOut => SerialEnd::TimedOut,
+                            SerialExchangeEnd::UserTookOver => SerialEnd::UserTookOver,
+                            SerialExchangeEnd::Disconnected => SerialEnd::Disconnected,
+                            SerialExchangeEnd::Cancelled => SerialEnd::Cancelled,
+                        },
+                    };
+                    answerer.answer(id, ToolAnswer::Serial(Box::new(answer)), remember);
+                    break;
+                }
+                Ok(Err(reason)) => {
+                    answerer.answer(id, ToolAnswer::Failed { reason }, remember);
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    answerer.answer(
+                        id,
+                        ToolAnswer::Failed {
+                            reason: t!("assistant.run.connection_changed").to_string(),
+                        },
+                        remember,
+                    );
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) if Instant::now() >= deadline => {
+                    cancelled.store(true, Ordering::SeqCst);
+                    answerer.answer(
+                        id,
+                        ToolAnswer::Failed {
+                            reason: t!("assistant.run.serial_unresponsive").to_string(),
+                        },
+                        false,
+                    );
+                    break;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+    });
+    RunningCommand {
+        stop: Some(Stop::Serial(stop)),
+        _task: Some(task),
     }
 }
 
@@ -105,6 +300,7 @@ pub(super) fn run_beside(
     });
     RunningCommand {
         stop: Some(Stop::Background(stop)),
+        _task: None,
     }
 }
 
@@ -219,6 +415,7 @@ pub(super) fn run_in_terminal(
     }
     RunningCommand {
         stop: Some(Stop::Terminal(stop)),
+        _task: None,
     }
 }
 
@@ -231,7 +428,7 @@ pub(super) fn read_file(
     (id, answerer, remember): (String, Answerer, bool),
     cx: &App,
 ) {
-    let channels = view.read(cx).channels(cx);
+    let channels = view.read(cx).channels(cx).current_connection();
     runtime.spawn(async move {
         let answer = match crate::sftp::read_file_start(&channels, &path, FILE_LIMIT as u64).await {
             Ok(start) => ToolAnswer::File {

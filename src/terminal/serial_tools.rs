@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
 const CAPTURE_LIMIT: usize = 8192;
@@ -62,6 +63,7 @@ pub(crate) struct SerialToolState {
     pub(crate) capturing: bool,
     captured: VecDeque<u8>,
     rule: Option<ReplyRule>,
+    exchange: Weak<()>,
     received: u64,
     replies: u64,
     paused: bool,
@@ -79,6 +81,19 @@ pub(crate) struct SerialToolSnapshot {
 }
 
 impl SerialToolState {
+    pub(crate) fn reserve_exchange(&mut self) -> Option<Arc<()>> {
+        if self.rule.is_some() || self.exchange_active() {
+            return None;
+        }
+        let reservation = Arc::new(());
+        self.exchange = Arc::downgrade(&reservation);
+        Some(reservation)
+    }
+
+    pub(crate) fn exchange_active(&self) -> bool {
+        self.exchange.strong_count() != 0
+    }
+
     pub(crate) fn stop(&mut self) {
         self.capturing = false;
         self.rule = None;

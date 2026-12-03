@@ -2,6 +2,7 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::{Arc, atomic::AtomicBool, mpsc};
 use std::time::Duration;
 
 use alacritty_terminal::index::{Column, Line, Point as TerminalPoint, Side};
@@ -48,10 +49,10 @@ use super::mouse::{self, MouseReport, ReportButton, ReportKind};
 use super::scrollbar::ScrollbackHandle;
 use super::search::{SearchMark, SearchOptions, SearchPosition, TerminalFindOption};
 use super::{
-    BackspaceKey, MiddleClick, RightClick, SearchDirection, SharedTerminalTransportFactory,
-    TerminalColors, TerminalEngine, TerminalEvent, TerminalFont, TerminalInput, TerminalInputEvent,
-    TerminalInteraction, TerminalLifecycle, TerminalSize, TerminalSnapshot, TerminalStatus,
-    TerminalTheme, ZmodemReply,
+    BackspaceKey, MiddleClick, RightClick, SearchDirection, SerialExchangeOutcome, SerialExpect,
+    SharedTerminalTransportFactory, TerminalColors, TerminalEngine, TerminalEvent, TerminalFont,
+    TerminalInput, TerminalInputEvent, TerminalInteraction, TerminalLifecycle, TerminalSize,
+    TerminalSnapshot, TerminalStatus, TerminalTheme, ZmodemReply,
 };
 
 pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
@@ -1107,6 +1108,20 @@ impl TerminalView {
         self.engine.read(cx).serial_tool_send_checked(bytes)
     }
 
+    pub(crate) fn serial_exchange(
+        &self,
+        bytes: Option<Vec<u8>>,
+        expect: SerialExpect,
+        idle_gap: Duration,
+        timeout: Duration,
+        cancelled: Arc<AtomicBool>,
+        cx: &App,
+    ) -> Result<mpsc::Receiver<Result<SerialExchangeOutcome, String>>, SharedString> {
+        self.engine
+            .read(cx)
+            .serial_exchange(bytes, expect, idle_gap, timeout, cancelled)
+    }
+
     pub(crate) fn serial_tool_rule(
         &mut self,
         rule: Option<(&str, &str, bool)>,
@@ -1244,6 +1259,10 @@ impl TerminalView {
     /// Which connection the terminal is on: counts up with every reconnect.
     pub fn generation(&self, cx: &App) -> u64 {
         self.engine.read(cx).generation()
+    }
+
+    pub(crate) fn matches_generation(&self, expected: Option<u64>, cx: &App) -> bool {
+        expected == Some(self.generation(cx))
     }
 
     /// The folder the shell last reported on this connection, if it has.

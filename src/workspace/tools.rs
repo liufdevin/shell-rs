@@ -251,7 +251,7 @@ impl Workspace {
                     .filter(|tool| {
                         (!tool.is_local() || *tool == ToolKind::Utilities)
                             && (!self.lan_serial_transports.contains_key(&terminal.host)
-                                || *tool == ToolKind::Utilities)
+                                || matches!(tool, ToolKind::Utilities | ToolKind::Assistant))
                             && shown.shows(*tool)
                             && tool.works_on(os)
                             && (*tool != ToolKind::Logs || terminal.device_logs.enabled)
@@ -276,10 +276,12 @@ impl Workspace {
                                         | ToolKind::Connections
                                         | ToolKind::Monitor
                                         | ToolKind::Logs
+                                        | ToolKind::Assistant
                                 ))
                             && !(shell_only && tool.runs_commands())
-                            // Not beside Telnet or a serial line.
-                            && (*tool != ToolKind::Assistant || terminal.ssh)
+                            // Not beside Telnet. SSH and serial lines have
+                            // their own scoped assistant tools.
+                            && (*tool != ToolKind::Assistant || terminal.ssh || terminal.serial)
                     })
                     .collect()
             }

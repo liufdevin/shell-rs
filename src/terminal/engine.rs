@@ -48,9 +48,9 @@ use super::session_io::{
 };
 use super::zmodem::{Fed, Shown, Zmodem, ZmodemControl, ZmodemDirection, ZmodemReply};
 use super::{
-    ExecRequest, ExecResult, SharedTerminalTransportFactory, TerminalChannels, TerminalColors,
-    TerminalInteraction, TerminalLifecycle, TerminalSize, TerminalStatus, TerminalTheme,
-    TerminalTransportCommand, TerminalTransportEvent,
+    ExecRequest, ExecResult, SerialExchangeOutcome, SerialExpect, SharedTerminalTransportFactory,
+    TerminalChannels, TerminalColors, TerminalInteraction, TerminalLifecycle, TerminalSize,
+    TerminalStatus, TerminalTheme, TerminalTransportCommand, TerminalTransportEvent,
 };
 
 pub type AlacrittyTerm = Term<TerminalEventProxy>;
@@ -342,12 +342,12 @@ impl TerminalEngine {
         if rule.is_some() {
             self.serial_tool_ready()?;
         }
-        self.runtime
-            .serial_tool
-            .lock()
-            .unwrap()
-            .get_or_insert_with(Default::default)
-            .configure(rule);
+        let mut tools = self.runtime.serial_tool.lock().unwrap();
+        let state = tools.get_or_insert_with(Default::default);
+        if rule.is_some() && state.exchange_active() {
+            return Err(t!("serial.tool.unavailable"));
+        }
+        state.configure(rule);
         Ok(())
     }
 
@@ -399,6 +399,44 @@ impl TerminalEngine {
             .commands
             .send(TerminalTransportCommand::Write(bytes))
             .map_err(|_| t!("serial.tool.unavailable"))
+    }
+
+    pub(crate) fn serial_exchange(
+        &self,
+        bytes: Option<Vec<u8>>,
+        expect: SerialExpect,
+        idle_gap: Duration,
+        timeout: Duration,
+        cancelled: Arc<AtomicBool>,
+    ) -> Result<mpsc::Receiver<Result<SerialExchangeOutcome, String>>, SharedString> {
+        self.serial_tool_ready()?;
+        if self.command_group_status().is_active() {
+            return Err(t!("serial.tool.unavailable"));
+        }
+        let reservation = self
+            .runtime
+            .serial_tool
+            .lock()
+            .unwrap()
+            .get_or_insert_with(Default::default)
+            .reserve_exchange()
+            .ok_or_else(|| t!("serial.tool.unavailable"))?;
+        let (reply, answer) = mpsc::channel();
+        self.runtime
+            .commands
+            .send(TerminalTransportCommand::SerialExchange(
+                super::SerialExchangeRequest {
+                    bytes,
+                    expect,
+                    idle_gap,
+                    deadline: Instant::now() + timeout,
+                    cancelled,
+                    reply,
+                    reservation: Some(reservation),
+                },
+            ))
+            .map_err(|_| t!("serial.tool.unavailable"))?;
+        Ok(answer)
     }
 
     pub(crate) fn serial_tool_baud(
@@ -1375,7 +1413,7 @@ impl TerminalEngine {
     }
 
     pub fn selection_text(&self) -> Option<String> {
-        selected_text(&self.runtime.term.lock())
+        self.runtime.term.lock().selection_to_string()
     }
 
     /// The last lines of output, to draw again when the terminal next
@@ -2864,14 +2902,6 @@ fn end_overdue_sync_timestamps(
     overdue
 }
 
-fn selected_text(term: &AlacrittyTerm) -> Option<String> {
-    let mut text = term.selection_to_string()?;
-    if term.selection.as_ref()?.ty == SelectionType::Block {
-        text.retain(|character| character != '\n' && character != '\r');
-    }
-    Some(text)
-}
-
 /// Select the scrollback and the screen, from the first line with text to
 /// the last; the blank lines around them would only copy as empty lines.
 /// With no text at all, nothing.
@@ -3925,9 +3955,9 @@ mod tests {
     }
 
     #[test]
-    fn block_selection_copies_only_the_rectangle_without_line_breaks() {
+    fn block_selection_preserves_row_breaks_and_empty_rows() {
         let mut term = test_term(20, 4);
-        feed(&mut term, "xxab  zz\r\nxx你c zz\r\nxxde  zz".as_bytes());
+        feed(&mut term, "xxab  zz\r\nxx    zz\r\nxx你c zz".as_bytes());
         for (start, start_side, end, end_side) in [
             ((0, 2), Side::Left, (2, 5), Side::Right),
             ((2, 5), Side::Right, (0, 2), Side::Left),
@@ -3941,16 +3971,16 @@ mod tests {
                 .as_mut()
                 .unwrap()
                 .update(Point::new(Line(end.0), Column(end.1)), end_side);
-            assert_eq!(super::selected_text(&term).as_deref(), Some("ab你cde"));
+            assert_eq!(term.selection_to_string().as_deref(), Some("ab\n\n你c"));
         }
         term.selection.as_mut().unwrap().ty = SelectionType::Simple;
-        assert!(super::selected_text(&term).unwrap().contains('\n'));
+        assert!(term.selection_to_string().unwrap().contains('\n'));
         term.selection = Some(Selection::new(
             SelectionType::Block,
             Point::new(Line(0), Column(0)),
             Side::Left,
         ));
-        assert_eq!(super::selected_text(&term), None);
+        assert_eq!(term.selection_to_string(), None);
     }
 
     #[test]

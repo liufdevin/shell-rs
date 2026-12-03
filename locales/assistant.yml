@@ -82,6 +82,18 @@ assistant.call.read_terminal:
 assistant.call.read_file:
   zh-CN: 读取文件 %{path}
   en: Read %{path}
+assistant.call.serial_exchange:
+  zh-CN: 向串口发送 %{payload}
+  en: Send to serial %{payload}
+assistant.call.serial_read:
+  zh-CN: 读取串口输出
+  en: Read serial output
+assistant.call.run_adb_command:
+  zh-CN: ADB · %{command}
+  en: ADB · %{command}
+assistant.call.read_adb_logcat:
+  zh-CN: 读取 ADB logcat 最近 %{lines} 行
+  en: Read the last %{lines} ADB logcat lines
 assistant.call.asking:
   zh-CN: 等你确认
   en: Waiting for you
@@ -101,8 +113,8 @@ assistant.call.cancelled:
   zh-CN: 已取消
   en: Cancelled
 assistant.call.dangerous:
-  zh-CN: 这条命令可能删除、改写或停止服务器上的东西，请看清再执行。
-  en: This command may delete, overwrite or stop things on the server. Check it before you run it.
+  zh-CN: 这个操作可能删除、改写、停止设备或服务器上的东西，请看清再执行。
+  en: This operation may delete, overwrite or stop something on the device or server. Check it before you run it.
 assistant.call.run:
   zh-CN: 执行
   en: Run
@@ -193,6 +205,18 @@ assistant.run.not_connected:
 assistant.run.no_terminal:
   zh-CN: 终端已经关闭
   en: The terminal was closed
+assistant.run.connection_changed:
+  zh-CN: 终端连接已经变化，这次操作没有执行
+  en: The terminal connection changed, so this call did not run
+assistant.run.serial_unresponsive:
+  zh-CN: 等待串口操作结果超时，已请求停止。请检查设备状态。
+  en: Timed out waiting for the serial operation and requested cancellation. Check the device state.
+assistant.run.no_serial:
+  zh-CN: 当前终端不是串口
+  en: This terminal is not a serial connection
+assistant.run.no_adb:
+  zh-CN: 当前终端没有已匹配的 ADB 设备
+  en: This terminal has no matched ADB device
 assistant.run.no_files:
   zh-CN: 这里不能读取文件
   en: Files can’t be read here
