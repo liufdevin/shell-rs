@@ -824,6 +824,7 @@ impl Render for RemotePanel {
                     let dispatch_menu = self.dispatch.clone();
                     let screen_online = device.screen_online();
                     let has_ssh = device.lease_valid();
+                    let ssh_ready = service.ssh_target(&server_id, &device_id).is_some();
                     let subtitle = match (screen_online, has_ssh) {
                         (true, true) => device
                             .virtual_ip
@@ -834,14 +835,31 @@ impl Render for RemotePanel {
                         }
                         (false, true) => device
                             .virtual_ip
-                            .map(|ip| ip.to_string())
-                            .unwrap_or_else(|| t!("remote.screen_offline").to_string()),
+                            .map(|ip| format!("{} · {ip}", t!("remote.ssh_online")))
+                            .unwrap_or_else(|| t!("remote.ssh_online").to_string()),
                         (false, false) => t!("remote.screen_offline").to_string(),
+                    };
+                    let double_click = if screen_online {
+                        Command::Screen {
+                            server: server_id.clone(),
+                            device: device_id.clone(),
+                        }
+                    } else if ssh_ready {
+                        Command::Ssh {
+                            server: server_id.clone(),
+                            device: device_id.clone(),
+                            user: "root".into(),
+                        }
+                    } else {
+                        Command::Devices(server_id.clone())
                     };
                     let menu_server = server_id.clone();
                     let menu_device = device_id.clone();
                     let btn_server = server_id.clone();
                     let btn_device = device_id.clone();
+                    let ssh_btn_server = server_id.clone();
+                    let ssh_btn_device = device_id.clone();
+                    let dispatch_ssh_btn = self.dispatch.clone();
                     rows = rows.child(
                         div().pl_4().child(
                             ListItem::new(SharedString::from(format!(
@@ -851,10 +869,7 @@ impl Render for RemotePanel {
                             .on_click(move |event, window, cx| {
                                 dispatch_click.dispatch_action(
                                     &RemoteAction(if event.click_count() == 2 {
-                                        Command::Screen {
-                                            server: server_id.clone(),
-                                            device: device_id.clone(),
-                                        }
+                                        double_click.clone()
                                     } else {
                                         Command::Select(row_key.clone())
                                     }),
@@ -867,13 +882,19 @@ impl Render for RemotePanel {
                                     .gap_2()
                                     .items_center()
                                     .min_w_0()
-                                    .child(Icon::new(CatalogIcon::Monitor).small().text_color(
-                                        if screen_online {
+                                    .child(
+                                        Icon::new(if !screen_online && has_ssh {
+                                            CatalogIcon::Terminal
+                                        } else {
+                                            CatalogIcon::Monitor
+                                        })
+                                        .small()
+                                        .text_color(if screen_online || has_ssh {
                                             cx.theme().success
                                         } else {
                                             cx.theme().muted_foreground
-                                        },
-                                    ))
+                                        }),
+                                    )
                                     .child(
                                         v_flex()
                                             .flex_1()
@@ -892,17 +913,17 @@ impl Render for RemotePanel {
                                                     .child(subtitle),
                                             ),
                                     )
-                                    .child(
-                                        Button::new(SharedString::from(format!(
-                                            "remote-sidebar-screen-{btn_server}-{btn_device}"
-                                        )))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(CatalogIcon::Monitor)
-                                        .tooltip(t!("remote.screen"))
-                                        .disabled(busy)
-                                        .on_click(
-                                            move |_, window, cx| {
+                                    .when(screen_online, |row| {
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "remote-sidebar-screen-{btn_server}-{btn_device}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(CatalogIcon::Monitor)
+                                            .tooltip(t!("remote.screen"))
+                                            .disabled(busy)
+                                            .on_click(move |_, window, cx| {
                                                 dispatch_btn.dispatch_action(
                                                     &RemoteAction(Command::Screen {
                                                         server: btn_server.clone(),
@@ -911,15 +932,50 @@ impl Render for RemotePanel {
                                                     window,
                                                     cx,
                                                 )
-                                            },
-                                        ),
-                                    ),
+                                            }),
+                                        )
+                                    })
+                                    .when(!screen_online && has_ssh, |row| {
+                                        let ssh_command = if ssh_ready {
+                                            Command::Ssh {
+                                                server: ssh_btn_server.clone(),
+                                                device: ssh_btn_device.clone(),
+                                                user: "root".into(),
+                                            }
+                                        } else {
+                                            Command::Devices(ssh_btn_server.clone())
+                                        };
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "remote-sidebar-ssh-{ssh_btn_server}-{ssh_btn_device}"
+                                            )))
+                                            .ghost()
+                                            .xsmall()
+                                            .icon(CatalogIcon::Terminal)
+                                            .tooltip(if ssh_ready {
+                                                t!("remote.ssh")
+                                            } else {
+                                                t!("remote.show_devices")
+                                            })
+                                            .disabled(busy)
+                                            .on_click(move |_, window, cx| {
+                                                dispatch_ssh_btn.dispatch_action(
+                                                    &RemoteAction(ssh_command.clone()),
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                        )
+                                    }),
                             )
                             .context_menu(move |menu, _, _| {
                                 sidebar_device_menu(
                                     menu.action_context(dispatch_menu.clone()),
                                     &menu_server,
                                     &menu_device,
+                                    screen_online,
+                                    has_ssh,
+                                    ssh_ready,
                                     busy,
                                 )
                             }),
@@ -1228,21 +1284,42 @@ fn server_menu(
         .item(item(t!("common.delete"), Command::Delete(id.into()), busy))
 }
 
-fn sidebar_device_menu(menu: PopupMenu, server_id: &str, device_id: &str, busy: bool) -> PopupMenu {
+fn sidebar_device_menu(
+    mut menu: PopupMenu,
+    server_id: &str,
+    device_id: &str,
+    screen_online: bool,
+    has_ssh: bool,
+    ssh_ready: bool,
+    busy: bool,
+) -> PopupMenu {
     let item = |label: SharedString, command: Command, disabled: bool| {
         PopupMenuItem::new(label)
             .action(Box::new(RemoteAction(command)))
             .disabled(disabled)
     };
+    if screen_online {
+        menu = menu.item(item(
+            t!("remote.screen"),
+            Command::Screen {
+                server: server_id.into(),
+                device: device_id.into(),
+            },
+            busy,
+        ));
+    }
+    if has_ssh {
+        menu = menu.item(item(
+            t!("remote.ssh"),
+            Command::Ssh {
+                server: server_id.into(),
+                device: device_id.into(),
+                user: "root".into(),
+            },
+            busy || !ssh_ready,
+        ));
+    }
     menu.item(item(
-        t!("remote.screen"),
-        Command::Screen {
-            server: server_id.into(),
-            device: device_id.into(),
-        },
-        busy,
-    ))
-    .item(item(
         t!("remote.show_devices"),
         Command::Devices(server_id.into()),
         busy,

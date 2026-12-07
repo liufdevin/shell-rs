@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashSet,
     net::{IpAddr, Ipv4Addr},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -158,15 +158,31 @@ pub struct Device {
     pub network_id: String,
     #[serde(default)]
     pub expires_at: u64,
+    #[serde(skip)]
+    lease_deadline: Option<Instant>,
 }
 
 impl Device {
+    pub(super) fn anchor_lease(&mut self, server_now_ms: u64, received_at: Instant) {
+        let remaining_ms = self
+            .expires_at
+            .saturating_sub(server_now_ms)
+            .min(365 * 24 * 60 * 60 * 1000);
+        self.lease_deadline = received_at.checked_add(Duration::from_millis(remaining_ms));
+    }
+
     pub fn lease_valid(&self) -> bool {
+        if !self.enabled || self.virtual_ip.is_none() {
+            return false;
+        }
+        if let Some(deadline) = self.lease_deadline {
+            return Instant::now() < deadline;
+        }
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|time| time.as_millis() as u64)
             .unwrap_or(u64::MAX);
-        self.enabled && self.virtual_ip.is_some() && self.expires_at > now
+        self.expires_at > now
     }
 
     /// Whether the remote screen service reports this device as currently online.
@@ -281,6 +297,16 @@ impl Account {
         body: Option<serde_json::Value>,
         timeout: Duration,
     ) -> Result<serde_json::Value> {
+        self.request_with_server_time(path, body, timeout)
+            .map(|(value, _)| value)
+    }
+
+    fn request_with_server_time(
+        &self,
+        path: &str,
+        body: Option<serde_json::Value>,
+        timeout: Duration,
+    ) -> Result<(serde_json::Value, Option<u64>)> {
         let url = format!("{}{path}", server_url(&self.server.url)?);
         let mut request = if body.is_some() {
             self.client.post(url)
@@ -303,6 +329,11 @@ impl Account {
             .send()
             .map_err(|_| anyhow::anyhow!("server_unreachable"))?;
         let status = response.status();
+        let server_now_ms = response
+            .headers()
+            .get(reqwest::header::DATE)
+            .and_then(|value| value.to_str().ok())
+            .and_then(parse_http_date_ms);
         let bytes = {
             use std::io::Read as _;
             let mut bytes = Vec::new();
@@ -321,6 +352,7 @@ impl Account {
                 "client_address_pool_exhausted",
                 "network_disabled",
                 "no_authorized_devices",
+                "not_configured",
                 "not_ready",
             ]
             .contains(&code)
@@ -329,7 +361,7 @@ impl Account {
             }
             bail!("http_{}", status.as_u16());
         }
-        Ok(value)
+        Ok((value, server_now_ms))
     }
 
     pub fn refresh(&mut self, online_only: bool) -> Result<()> {
@@ -339,7 +371,7 @@ impl Account {
         let mut addresses = HashSet::new();
 
         // 1. Fetch screen-capable devices via `/api/devices` (does not require SSH).
-        // Older servers or mock endpoints that do not expose `/api/devices` return 404
+        // Older servers or mock endpoints that do not expose `/api/devices` return 404/405
         // and fall through to `/api/client/ssh/devices`.
         let mut screen_endpoint_ok = false;
         let mut offset = 0usize;
@@ -349,8 +381,8 @@ impl Account {
             } else {
                 format!("/api/devices?limit=100&offset={offset}")
             };
-            match self.request(&query, None) {
-                Ok(page) => {
+            match self.request_with_server_time(&query, None, Duration::from_secs(20)) {
+                Ok((page, _)) => {
                     screen_endpoint_ok = true;
                     let total = page["total"]
                         .as_u64()
@@ -370,6 +402,14 @@ impl Account {
                             !device.device_id.is_empty() && device.device_id.len() <= 256,
                             "invalid_response"
                         );
+                        // `/api/devices` only reports screen presence and static metadata,
+                        // never an active SSH lease. Clear SSH lease fields until step 2
+                        // confirms them from `/api/client/ssh/devices`.
+                        device.virtual_ip = None;
+                        device.network_id.clear();
+                        device.enabled = false;
+                        device.expires_at = 0;
+                        device.lease_deadline = None;
                         if !index_by_id.contains_key(&device.device_id) {
                             index_by_id.insert(device.device_id.clone(), devices.len());
                             devices.push(device);
@@ -380,7 +420,10 @@ impl Account {
                     }
                     ensure!(offset <= 10000, "invalid_response");
                 }
-                Err(error) if offset == 0 && error.to_string() == "http_404" => {
+                Err(error)
+                    if offset == 0
+                        && matches!(error.to_string().as_str(), "http_404" | "http_405") =>
+                {
                     break;
                 }
                 Err(error) => return Err(error),
@@ -388,18 +431,30 @@ impl Account {
         }
 
         // 2. Fetch SSH-authorized devices and merge their virtual IP / lease info.
-        // If `/api/devices` already succeeded and the account has no SSH access, do
-        // not fail the whole refresh.
+        // If `/api/devices` already succeeded and the account/server does not expose SSH,
+        // degrade gracefully instead of failing the whole refresh.
         let mut ssh_offset = 0usize;
         loop {
-            let page = match self.request(
+            let (page, server_now_ms) = match self.request_with_server_time(
                 &format!("/api/client/ssh/devices?limit=100&offset={ssh_offset}"),
                 None,
+                Duration::from_secs(20),
             ) {
-                Ok(page) => page,
-                Err(_) if screen_endpoint_ok && ssh_offset == 0 => break,
+                Ok(result) => result,
+                Err(error)
+                    if screen_endpoint_ok
+                        && ssh_offset == 0
+                        && is_ssh_unavailable_error(&error.to_string()) =>
+                {
+                    tracing::warn!(
+                        %error,
+                        "SSH device catalog unavailable; showing screen catalog only"
+                    );
+                    break;
+                }
                 Err(error) => return Err(error),
             };
+            let received_at = Instant::now();
             let total = page["total"]
                 .as_u64()
                 .filter(|total| *total <= 10000)
@@ -420,6 +475,9 @@ impl Account {
                 );
                 uuid::Uuid::parse_str(&device.network_id)
                     .map_err(|_| anyhow::anyhow!("invalid_device_response"))?;
+                if let Some(server_now) = server_now_ms {
+                    device.anchor_lease(server_now, received_at);
+                }
                 if device.lease_valid() {
                     ensure!(
                         addresses.insert((device.network_id.clone(), device.virtual_ip.unwrap())),
@@ -431,6 +489,7 @@ impl Account {
                         existing.network_id = device.network_id;
                         existing.enabled = device.enabled;
                         existing.expires_at = device.expires_at;
+                        existing.lease_deadline = device.lease_deadline;
                         if existing.display_name.is_empty() {
                             existing.display_name = device.display_name;
                         }
@@ -441,6 +500,10 @@ impl Account {
                             existing.customer_name = device.customer_name;
                         }
                     } else {
+                        // `/api/client/ssh/devices` hardcodes `"status": "online"` to indicate
+                        // SSH presence, never remote screen mirroring. Clear it so SSH-only
+                        // devices are not misclassified as screen-online.
+                        device.status.clear();
                         index_by_id.insert(device.device_id.clone(), devices.len());
                         devices.push(device);
                     }
@@ -463,7 +526,13 @@ impl Account {
                 }
                 networks
             }
-            Err(_) if screen_endpoint_ok => Vec::new(),
+            Err(error) if screen_endpoint_ok && is_ssh_unavailable_error(&error.to_string()) => {
+                tracing::warn!(
+                    %error,
+                    "SSH network catalog unavailable; continuing without SSH networks"
+                );
+                Vec::new()
+            }
             Err(error) => return Err(error),
         };
         self.catalog.devices = devices;
@@ -529,6 +598,23 @@ impl Account {
             fallback_bearer: Some(self.token.as_str().to_owned()),
         })
     }
+}
+
+fn parse_http_date_ms(header: &str) -> Option<u64> {
+    let parsed = chrono::DateTime::parse_from_rfc2822(header.trim()).ok()?;
+    u64::try_from(parsed.timestamp_millis()).ok()
+}
+
+fn is_ssh_unavailable_error(code: &str) -> bool {
+    matches!(
+        code,
+        "http_403"
+            | "http_404"
+            | "http_405"
+            | "not_configured"
+            | "no_authorized_devices"
+            | "network_disabled"
+    )
 }
 
 fn screen_url_from_link_response(
@@ -1324,6 +1410,192 @@ mod tests {
             format!("{url}/#device=board01&access=admin-token")
         );
         assert!(session.fallback_bearer.is_none());
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn http_date_header_parses_rfc7231_gmt_timestamps() {
+        assert_eq!(
+            parse_http_date_ms("Thu, 01 Jan 2026 00:00:00 GMT"),
+            Some(1_767_225_600_000)
+        );
+        assert_eq!(parse_http_date_ms("not-a-date"), None);
+    }
+
+    #[test]
+    fn refresh_keeps_ssh_only_devices_under_local_clock_skew_and_clears_screen_status() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server_date = "Thu, 01 Jan 2026 00:00:00 GMT";
+        let server_now_ms = 1_767_225_600_000u64;
+        let network_id = "11111111-2222-3333-4444-555555555555";
+        let login_body = r#"{"token":"tok","name":"Demo","username":"op","role":"customer"}"#;
+        let screen_body = serde_json::json!({
+            "total": 1,
+            "devices": [
+                {
+                    "deviceId": "screen-only-01",
+                    "displayName": "仅投屏板子",
+                    "customerName": "Demo",
+                    "virtualIp": "10.66.0.99",
+                    "status": "ready",
+                    "enabled": 1
+                }
+            ]
+        })
+        .to_string();
+        let ssh_body = serde_json::json!({
+            "total": 2,
+            "devices": [
+                {
+                    "deviceId": "ssh-only-02",
+                    "displayName": "仅SSH板子",
+                    "customerName": "Demo",
+                    "virtualIp": "10.66.0.12",
+                    "status": "online",
+                    "enabled": true,
+                    "networkId": network_id,
+                    "expiresAt": server_now_ms + 300_000
+                },
+                {
+                    "deviceId": "ssh-expired-03",
+                    "displayName": "已过期SSH板子",
+                    "customerName": "Demo",
+                    "virtualIp": "10.66.0.13",
+                    "status": "online",
+                    "enabled": true,
+                    "networkId": network_id,
+                    "expiresAt": server_now_ms - 10_000
+                }
+            ]
+        })
+        .to_string();
+        let net_body = serde_json::json!({
+            "networks": [
+                {
+                    "networkId": network_id,
+                    "name": "Lab",
+                    "subnet": "10.66.0.0/24",
+                    "enabled": true,
+                    "deviceCount": 1
+                }
+            ]
+        })
+        .to_string();
+        let worker = std::thread::spawn(move || {
+            for (expected_prefix, body) in [
+                ("post /api/auth/login ", login_body.to_owned()),
+                ("get /api/devices?online=1&limit=100&offset=0 ", screen_body),
+                ("get /api/client/ssh/devices?limit=100&offset=0 ", ssh_body),
+                ("get /api/client/ssh/networks ", net_body),
+            ] {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 1024];
+                while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                let header = String::from_utf8_lossy(&bytes).to_lowercase();
+                assert!(header.starts_with(expected_prefix), "got: {header}");
+                write!(
+                    stream,
+                    "HTTP/1.1 200 OK\r\nDate: {server_date}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let server = Server::new("Demo".into(), url, "op".into());
+        let account = Account::login(server, "pw").unwrap();
+        assert_eq!(account.catalog.devices.len(), 2);
+
+        let screen_only = account
+            .catalog
+            .devices
+            .iter()
+            .find(|d| d.device_id == "screen-only-01")
+            .unwrap();
+        assert!(screen_only.screen_online());
+        assert!(!screen_only.lease_valid());
+        assert_eq!(screen_only.virtual_ip, None);
+
+        let ssh_only = account
+            .catalog
+            .devices
+            .iter()
+            .find(|d| d.device_id == "ssh-only-02")
+            .unwrap();
+        assert!(!ssh_only.screen_online());
+        assert!(ssh_only.lease_valid());
+        assert!(ssh_only.is_online());
+        assert_eq!(
+            ssh_only.virtual_ip,
+            Some(std::net::Ipv4Addr::new(10, 66, 0, 12))
+        );
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn refresh_degrades_only_for_ssh_unavailable_errors_and_surfaces_rate_limit() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let worker = std::thread::spawn(move || {
+            let replies = [
+                (
+                    "200 OK",
+                    r#"{"token":"tok","name":"Demo","username":"op","role":"customer"}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"total":1,"devices":[{"deviceId":"scr-1","displayName":"屏","status":"ready"}]}"#,
+                ),
+                ("409 Conflict", r#"{"error":"not_configured"}"#),
+                ("409 Conflict", r#"{"error":"not_configured"}"#),
+                // Second refresh: SSH endpoint returns 429 busy; must not be swallowed.
+                (
+                    "200 OK",
+                    r#"{"total":1,"devices":[{"deviceId":"scr-1","displayName":"屏","status":"ready"}]}"#,
+                ),
+                ("429 Too Many Requests", r#"{"error":"busy"}"#),
+            ];
+            for (status, body) in replies {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let mut buffer = [0; 1024];
+                while !bytes.windows(4).any(|w| w == b"\r\n\r\n") {
+                    let read = stream.read(&mut buffer).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                }
+                write!(
+                    stream,
+                    "HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            }
+        });
+        let server = Server::new("Demo".into(), url, "op".into());
+        let mut account = Account::login(server, "pw").unwrap();
+        assert_eq!(account.catalog.devices.len(), 1);
+        assert!(account.catalog.networks.is_empty());
+
+        let err = account.refresh(true).unwrap_err();
+        assert_eq!(err.to_string(), "busy");
         worker.join().unwrap();
     }
 }

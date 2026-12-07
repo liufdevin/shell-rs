@@ -413,6 +413,8 @@ impl Render for CatalogDialog {
                 );
                 let page = self.page.min(count.div_ceil(20).max(1) - 1);
                 for device in devices.iter().skip(page * 20).take(20) {
+                    let screen_online = device.screen_online();
+                    let has_ssh = device.lease_valid();
                     let allowed = service
                         .ssh_target(&self.server.id, &device.device_id)
                         .is_some();
@@ -450,19 +452,27 @@ impl Render for CatalogDialog {
                                             .gap_4()
                                             .flex_wrap()
                                             .text_sm()
-                                            .when(device.screen_online(), |row| {
+                                            .when(screen_online, |row| {
                                                 row.child(
                                                     div()
                                                         .text_color(cx.theme().success)
                                                         .child(t!("remote.screen_online")),
                                                 )
                                             })
+                                            .when(has_ssh, |row| {
+                                                row.child(
+                                                    div()
+                                                        .text_color(cx.theme().success)
+                                                        .child(t!("remote.ssh_online")),
+                                                )
+                                            })
                                             .when(!device.customer_name.is_empty(), |row| {
                                                 row.child(device.customer_name.clone())
                                             })
                                             .child(
-                                                device
-                                                    .virtual_ip
+                                                has_ssh
+                                                    .then_some(device.virtual_ip)
+                                                    .flatten()
                                                     .map(|ip| ip.to_string())
                                                     .unwrap_or_else(|| {
                                                         t!("remote.no_ssh").to_string()
@@ -530,19 +540,21 @@ impl Render for CatalogDialog {
                                 )
                                 .ghost(),
                             )
-                            .child(
-                                self.action(
-                                    format!("remote-screen-{}", device.device_id),
-                                    t!("remote.screen"),
-                                    Command::Screen {
-                                        server: self.server.id.clone(),
-                                        device: device.device_id.clone(),
-                                    },
-                                    busy,
+                            .when(screen_online, |row| {
+                                row.child(
+                                    self.action(
+                                        format!("remote-screen-{}", device.device_id),
+                                        t!("remote.screen"),
+                                        Command::Screen {
+                                            server: self.server.id.clone(),
+                                            device: device.device_id.clone(),
+                                        },
+                                        busy,
+                                    )
+                                    .icon(CatalogIcon::Monitor)
+                                    .outline(),
                                 )
-                                .icon(CatalogIcon::Monitor)
-                                .outline(),
-                            )
+                            })
                             .child(
                                 self.action(
                                     format!("remote-ssh-{}", device.device_id),

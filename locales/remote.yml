@@ -446,6 +446,9 @@ remote.show_all_devices:
 remote.screen_online:
   zh-CN: 投屏在线
   en: Screen online
+remote.ssh_online:
+  zh-CN: SSH 在线
+  en: SSH online
 remote.screen_offline:
   zh-CN: 离线
   en: Offline

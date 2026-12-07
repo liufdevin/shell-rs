@@ -193,6 +193,9 @@ impl Backend for FakeRemote {
                         device.virtual_ip =
                             Some(format!("10.215.0.{}", index + 11).parse().unwrap());
                         device.network_id = if index == 0 { "one" } else { "two" }.into();
+                        if index == 0 {
+                            device.status = "online".into();
+                        }
                         device.enabled = true;
                         device.expires_at = 4102444800000;
                         catalog.devices.push(device);
@@ -2277,5 +2280,77 @@ async fn network_mode_selector_defaults_to_forwarding_and_can_reconnect_using_tu
     );
     in_frame(cx, handle, |window, _| {
         assert!(!enabled(&window.find("remote-connect-one")));
+    });
+}
+
+#[gpui_kit::test]
+async fn ssh_only_devices_appear_and_hide_screen_mirroring_buttons(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    cx.simulate_window_resize(handle.into(), size(px(1000.), px(750.)));
+    let backend = Arc::new(FakeRemote::default());
+    let server = Server::new(
+        "Test".into(),
+        "https://example.test".into(),
+        "operator".into(),
+    );
+    cx.update(|cx| {
+        workspace
+            .read(cx)
+            .remote_management()
+            .clone()
+            .update(cx, |service, cx| service.set_backend(backend.clone(), cx));
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("show-remote-management", cx)
+    });
+    dispatch(
+        cx,
+        handle,
+        Command::SaveLogin(server.clone(), Secret::new("test password"), false),
+    );
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        workspace
+            .read(cx)
+            .remote_management()
+            .read(cx)
+            .is_logged_in(&server.id)
+            && window
+                .try_find(format!("remote-sidebar-device-{}-board-01", server.id))
+                .is_some()
+    })
+    .await;
+
+    // In the sidebar: screen-capable board-00 has the screen button; SSH-only board-01
+    // hides the screen button and exposes the SSH/devices quick button instead.
+    in_frame(cx, handle, |window, cx| {
+        assert!(
+            window
+                .try_find(format!("remote-sidebar-screen-{}-board-00", server.id))
+                .is_some()
+        );
+        assert!(
+            window
+                .try_find(format!("remote-sidebar-screen-{}-board-01", server.id))
+                .is_none()
+        );
+        assert!(
+            window
+                .try_find(format!("remote-sidebar-ssh-{}-board-01", server.id))
+                .is_some()
+        );
+        window.click(format!("remote-sidebar-ssh-{}-board-01", server.id), cx);
+    });
+
+    // Clicking the SSH-only sidebar button before connecting a network opens the device catalog,
+    // where board-01 is visible with its screen button hidden while board-00 keeps it.
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("remote-device-board-01").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("remote-screen-board-00").is_some());
+        assert!(window.try_find("remote-screen-board-01").is_none());
+        assert!(window.try_find("remote-ssh-board-01").is_some());
+        window.press("escape", cx);
     });
 }
