@@ -1,0 +1,271 @@
+_version: 2
+rk_flashing.title:
+  zh-CN: RK固件烧录
+  en: RK firmware flashing
+rk_flashing.settings.enabled:
+  zh-CN: 启用RK固件烧录
+  en: Enable RK firmware flashing
+rk_flashing.settings.description:
+  zh-CN: 在标题栏显示瑞芯微固件烧录入口，使用 Windows 版 upgrade_tool 烧录整包 IMG 固件。
+  en: Show RK firmware flashing in the title bar. Uses Windows upgrade_tool to flash complete IMG firmware packages.
+rk_flashing.driver.title:
+  zh-CN: 瑞芯微烧录驱动
+  en: Rockchip flashing driver
+rk_flashing.driver.check:
+  zh-CN: 检测驱动
+  en: Check driver
+rk_flashing.driver.checking:
+  zh-CN: 正在检测驱动…
+  en: Checking driver…
+rk_flashing.driver.description:
+  zh-CN: 只读检查系统已安装的瑞芯微 Rockusb 烧录驱动包，无需连接开发板，不会安装或卸载驱动。ADB 驱动不能代替 Rockusb 烧录驱动。
+  en: Check installed Rockchip Rockusb driver packages without connecting a board. No drivers are installed or removed. An ADB driver cannot replace the Rockusb flashing driver.
+rk_flashing.driver.installed:
+  zh-CN: 已检测到瑞芯微 Rockusb 烧录驱动包
+  en: Rockchip Rockusb driver package detected
+rk_flashing.driver.missing:
+  zh-CN: 未检测到瑞芯微 Rockusb 烧录驱动包
+  en: Rockchip Rockusb driver package not detected
+rk_flashing.driver.failed:
+  zh-CN: 驱动检测失败，请重新检测
+  en: Driver check failed. Try again.
+rk_flashing.driver.windows_only:
+  zh-CN: 瑞芯微烧录驱动检测仅支持 Windows。
+  en: Rockchip driver detection is only available on Windows.
+rk_flashing.driver.worker_stopped:
+  zh-CN: 驱动检测线程意外退出，请重新检测。
+  en: The driver-check worker stopped unexpectedly. Check again.
+rk_flashing.tool.ready:
+  zh-CN: "工具已就绪：%{path}"
+  en: "Tools ready: %{path}"
+rk_flashing.tool.open:
+  zh-CN: 打开目录
+  en: Open folder
+rk_flashing.tool.open_failed:
+  zh-CN: "打开工具目录失败：%{error}"
+  en: "Failed to open tool folder: %{error}"
+rk_flashing.firmware:
+  zh-CN: 整包固件
+  en: Firmware package
+rk_flashing.firmware_updated:
+  zh-CN: "固件时间：%{time}"
+  en: "Updated: %{time}"
+rk_flashing.meta.size:
+  zh-CN: 文件大小
+  en: File size
+rk_flashing.meta.format:
+  zh-CN: 镜像格式
+  en: Format
+rk_flashing.meta.mode:
+  zh-CN: 烧录方式
+  en: Mode
+rk_flashing.meta.format_rkfw:
+  zh-CN: RKFW 整包
+  en: RKFW package
+rk_flashing.meta.format_invalid:
+  zh-CN: 非 RKFW 整包
+  en: Not RKFW
+rk_flashing.meta.format_missing:
+  zh-CN: 文件不存在
+  en: Missing
+rk_flashing.meta.mode_uf:
+  zh-CN: 整包烧录 (UF)
+  en: Full image (UF)
+rk_flashing.meta.mode_di:
+  zh-CN: 指定分区 (DI)
+  en: Selected partitions (DI)
+rk_flashing.mode.full:
+  zh-CN: 整包烧录
+  en: Full image
+rk_flashing.mode.full_desc:
+  zh-CN: 按固件一次写入整包，包含分区表和全部分区
+  en: Write the whole package, including the partition table and every partition
+rk_flashing.mode.partitions:
+  zh-CN: 指定分区
+  en: Selected partitions
+rk_flashing.mode.partitions_desc:
+  zh-CN: 使用同一份整包固件，只写入勾选的分区
+  en: Use the same package and write only the selected partitions
+rk_flashing.partitions.title:
+  zh-CN: 烧录分区
+  en: Partitions to flash
+rk_flashing.partitions.selected:
+  zh-CN: 已选 %{selected} / %{total} 个
+  en: "%{selected} of %{total} selected"
+rk_flashing.partitions.all:
+  zh-CN: 全选
+  en: Select all
+rk_flashing.partitions.invert:
+  zh-CN: 反选
+  en: Invert
+rk_flashing.partitions.clear:
+  zh-CN: 清空
+  en: Clear
+rk_flashing.partitions.hint:
+  zh-CN: 只写入勾选的分区，不会重写分区表，也不会执行整盘擦除。写入前会核对设备上的同名分区及容量。
+  en: Writes only the selected partitions. It does not rewrite the partition table or erase the whole disk. The device's matching partition and capacity are checked before writing.
+rk_flashing.partitions.unavailable:
+  zh-CN: 当前固件没有可单独烧录的分区
+  en: This firmware has no individually flashable partitions
+rk_flashing.partitions.reading:
+  zh-CN: 正在读取整包分区…
+  en: Reading package partitions…
+rk_flashing.partitions.read_failed:
+  zh-CN: 分区读取意外结束，请重新选择固件
+  en: Partition inspection stopped unexpectedly. Choose the firmware again.
+rk_flashing.partitions.loader_wait:
+  zh-CN: 未能在原 USB 位置确认 Loader 设备，已停止分区写入
+  en: Could not confirm the Loader device at the original USB location. Partition writing stopped.
+rk_flashing.partitions.invalid:
+  zh-CN: 无法解析整包固件，请确认是带 RKFW/RKAF 结构的 update.img。
+  en: Could not read the firmware package. Use an update.img with RKFW/RKAF structure.
+rk_flashing.partitions.empty_selection:
+  zh-CN: 请至少勾选一个要烧录的分区
+  en: Select at least one partition to flash
+rk_flashing.partitions.preparing:
+  zh-CN: 正在从整包固件提取所选分区…
+  en: Extracting the selected partitions from the package…
+rk_flashing.partitions.current:
+  zh-CN: "正在写入 %{name}（%{number}/%{total}）"
+  en: "Writing %{name} (%{number}/%{total})"
+rk_flashing.partitions.writing:
+  zh-CN: 正在烧录所选分区，请勿断开设备
+  en: Flashing selected partitions; keep the board connected
+rk_flashing.partitions.loader_failed:
+  zh-CN: "写入分区前下载 Loader 失败：%{details}"
+  en: "Could not download the loader before writing partitions: %{details}"
+rk_flashing.partitions.loader_missing:
+  zh-CN: 设备处于 Maskrom 模式，但这份固件里没有 Loader，无法开始分区写入
+  en: The device is in Maskrom mode, but this package contains no loader, so partition writing cannot start
+rk_flashing.partitions.device_table:
+  zh-CN: 无法读取设备分区表
+  en: Could not read the device partition table
+rk_flashing.partitions.device_table_failed:
+  zh-CN: "无法读取设备分区表：%{details}"
+  en: "Could not read the device partition table: %{details}"
+rk_flashing.partitions.target_mismatch:
+  zh-CN: "设备上没有唯一匹配且容量足够的 %{name} 分区，已停止写入"
+  en: "The device has no single matching %{name} partition with enough space. Writing stopped."
+rk_flashing.phase.ready:
+  zh-CN: 就绪
+  en: Ready
+rk_flashing.phase.waiting:
+  zh-CN: 等待设备
+  en: Waiting
+rk_flashing.phase.multiple:
+  zh-CN: 多台设备
+  en: Multiple devices
+rk_flashing.phase.writing:
+  zh-CN: 正在烧录
+  en: Flashing
+rk_flashing.phase.stopping:
+  zh-CN: 正在停止
+  en: Stopping
+rk_flashing.phase.stopped:
+  zh-CN: 已停止
+  en: Stopped
+rk_flashing.phase.failed:
+  zh-CN: 烧录失败
+  en: Failed
+rk_flashing.progress.preparing:
+  zh-CN: 准备写入…
+  en: Preparing…
+rk_flashing.guide.title:
+  zh-CN: 烧录说明
+  en: Flashing guide
+rk_flashing.drop_hint:
+  zh-CN: 支持直接将整包 .img 固件拖入此页面
+  en: Drop a complete .img firmware package onto this page
+rk_flashing.description:
+  zh-CN: 烧录瑞芯微整包固件（update.img）。成功后自动等待下一台开发板。
+  en: Flash a complete Rockchip firmware package (update.img). After completion, wait for the next board.
+rk_flashing.choose_tool:
+  zh-CN: 选择工具目录…
+  en: Choose tool folder…
+rk_flashing.choose_firmware:
+  zh-CN: 选择整包固件…
+  en: Choose firmware package…
+rk_flashing.no_firmware:
+  zh-CN: 尚未选择整包 IMG 固件
+  en: No IMG firmware package selected
+rk_flashing.tool_missing:
+  zh-CN: 未找到 upgrade_tool.exe，请选择解压后的 Windows 版 upgrade_tool 工具目录。
+  en: upgrade_tool.exe was not found. Choose the extracted Windows upgrade_tool folder.
+rk_flashing.start:
+  zh-CN: 开始烧录
+  en: Start flashing
+rk_flashing.stop:
+  zh-CN: 停止
+  en: Stop
+rk_flashing.ready:
+  zh-CN: 选择整包固件后，点击开始烧录
+  en: Choose a firmware package, then start flashing
+rk_flashing.ready_selected:
+  zh-CN: 固件已就绪，点击开始烧录
+  en: Firmware is ready. Start flashing.
+rk_flashing.waiting:
+  zh-CN: 等待开发板进入 Loader 或 Maskrom 模式
+  en: Waiting for a board in Loader or Maskrom mode
+rk_flashing.connection_hint:
+  zh-CN: 先安装 Rockusb 驱动，再按开发板说明进入烧录模式。一次仅连接一台待烧录设备；烧录会覆盖设备固件，请勿断电或拔线。
+  en: Install the Rockusb driver and enter flashing mode as instructed by your board vendor. Connect one target at a time. Flashing overwrites device firmware; keep power and USB connected.
+rk_flashing.multiple_devices:
+  zh-CN: 检测到 %{count} 台设备，请仅保留一台待烧录设备
+  en: "%{count} devices detected. Keep only one target connected."
+rk_flashing.writing:
+  zh-CN: 正在烧录整包固件，请勿断开设备
+  en: Flashing firmware package; keep the board connected
+rk_flashing.writing_device:
+  zh-CN: "开始烧录设备：%{device}"
+  en: "Flashing device: %{device}"
+rk_flashing.success:
+  zh-CN: 上一台烧录成功，可接入下一台
+  en: Previous flash succeeded. Connect the next board.
+rk_flashing.failed:
+  zh-CN: 上一台烧录失败，请查看日志，排查后重新接入设备
+  en: Previous flash failed. Check the log and reconnect the board after resolving the issue.
+rk_flashing.stopping:
+  zh-CN: 正在停止，等待烧录工具退出
+  en: Stopping; waiting for the flashing tool to exit
+rk_flashing.stopped:
+  zh-CN: 已停止等待或烧录
+  en: Waiting or flashing stopped
+rk_flashing.stop_title:
+  zh-CN: 停止RK固件烧录？
+  en: Stop RK firmware flashing?
+rk_flashing.interruption:
+  zh-CN: 关闭后将停止监听并终止烧录工具。如果设备正在写入，中断可能导致无法启动，需要重新进入 Loader 或 Maskrom 模式烧录。
+  en: This stops listening and terminates the flashing tool. Interrupting a write may leave the board unable to boot; re-enter Loader or Maskrom mode to flash it again.
+rk_flashing.quit_unsaved:
+  zh-CN: 退出会停止RK固件烧录，写入中断可能导致设备无法启动。以下文件的未保存更改也会丢失：%{files}
+  en: "Quitting stops RK firmware flashing. Interrupted writes may leave the board unable to boot. Unsaved changes will also be lost: %{files}"
+rk_flashing.invalid_firmware:
+  zh-CN: 请选择带 RKFW 标识的瑞芯微整包 IMG 固件，不支持单独分区镜像。
+  en: Choose a complete Rockchip IMG package with an RKFW header. Individual partition images are not supported.
+rk_flashing.source_changed:
+  zh-CN: 固件文件发生变化，已停止监听。请确认打包完成后重新开始烧录。
+  en: The firmware file changed. Listening stopped. Wait for packaging to finish, then start flashing again.
+rk_flashing.devices_invalid:
+  zh-CN: 无法解析 Rockusb 设备列表，请检查驱动和 upgrade_tool 版本。
+  en: Could not read the Rockusb device list. Check the driver and upgrade_tool version.
+rk_flashing.list_failed:
+  zh-CN: "读取 Rockusb 设备失败，请检查驱动和工具：%{details}"
+  en: "Could not list Rockusb devices. Check the driver and tool: %{details}"
+rk_flashing.busy:
+  zh-CN: 上一个RK烧录任务尚未退出，请稍后重新开始。
+  en: The previous RK flashing task is still exiting. Try again shortly.
+rk_flashing.command_interrupted:
+  zh-CN: 烧录工具已取消或运行超时，请检查设备后重试。
+  en: The flashing tool was cancelled or timed out. Check the board and try again.
+rk_flashing.worker_ended:
+  zh-CN: 烧录任务意外结束，请重新开始。
+  en: The flashing task ended unexpectedly. Start again.
+rk_flashing.copy_log:
+  zh-CN: 复制日志
+  en: Copy log
+rk_flashing.elapsed:
+  zh-CN: "耗时 %{seconds} 秒"
+  en: "Elapsed: %{seconds}s"
+rk_flashing.stage_progress:
+  zh-CN: 当前烧录阶段进度
+  en: Current flashing stage progress

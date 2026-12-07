@@ -185,7 +185,9 @@ gpui_kit::actions!(
         ShowSerialAssistant,
         /// Open the firmware flashing tab.
         OpenFlashing,
+        OpenRkFlashing,
         CheckFlashingDriver,
+        CheckRkFlashingDriver,
         /// Open the new-credential dialog.
         NewCredential,
         /// Open the new-credential dialog at a key it generates.
@@ -236,6 +238,7 @@ gpui_kit::actions!(
         CloseSettings,
         /// Close the firmware flashing tab.
         CloseFlashing,
+        CloseRkFlashing,
         CloseSerialAssistant,
         CloseSerialCommandEditor,
         /// Increase the application base font (interface zoom).
@@ -340,6 +343,7 @@ id_actions! {
     AdbDeviceAction(crate::adb::DeviceCommand);
     DeviceLogAction(crate::device_logs::DeviceLogCommand);
     FlashingAction(crate::flashing::FlashingCommand);
+    RkFlashingAction(crate::rk_flashing::RkFlashingCommand);
     /// Ask where a new local or Cmder terminal starts, and whether it opens
     /// in an administrator window.
     OpenLocalTerminalOptions(LocalTerminalKind);
@@ -697,6 +701,7 @@ pub enum CenterTab {
     Settings,
     /// There is at most one firmware flashing tab.
     Flashing,
+    RkFlashing,
     SerialAssistant,
     SerialCommandEditor,
     Editor(EditorId),

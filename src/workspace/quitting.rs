@@ -20,6 +20,33 @@ impl Workspace {
     /// for a last round.
     pub(super) fn ask_before_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let unsaved = self.all_unsaved_files(cx);
+        if self.rk_flashing_needs_confirmation(cx) {
+            crate::app::bring_forward(window, cx);
+            if !window.has_active_dialog(cx) {
+                let this = cx.weak_entity();
+                let description = if unsaved.is_empty() {
+                    t!("rk_flashing.interruption")
+                } else {
+                    t!("rk_flashing.quit_unsaved", files = describe_files(&unsaved))
+                };
+                confirm_danger(
+                    t!("rk_flashing.stop_title"),
+                    Some(description),
+                    t!("flashing.quit"),
+                    Rc::new(move |_, cx| {
+                        let held = this
+                            .update(cx, |this, cx| this.sync_before_quit(cx))
+                            .unwrap_or(false);
+                        if !held {
+                            cx.quit();
+                        }
+                    }),
+                    window,
+                    cx,
+                );
+            }
+            return true;
+        }
         if self.flashing_needs_confirmation(cx) {
             crate::app::bring_forward(window, cx);
             let description = if unsaved.is_empty() {

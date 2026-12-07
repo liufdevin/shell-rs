@@ -154,12 +154,17 @@ os_icons! {
 pub const ADB_ICON: &str = "icons/brand/adb.svg";
 pub const SERIAL_ICON: &str = "icons/serial.svg";
 pub const FLASHING_ICON: &str = "icons/flashing.svg";
+pub const RK_FLASHING_ICON: &str = "icons/rk_flashing.svg";
 
 const BRAND_ICONS: &[(&str, &[u8])] = &[
     (SERIAL_ICON, include_bytes!("../../assets/icons/serial.svg")),
     (
         FLASHING_ICON,
         include_bytes!("../../assets/icons/flashing.svg"),
+    ),
+    (
+        RK_FLASHING_ICON,
+        include_bytes!("../../assets/icons/rk_flashing.svg"),
     ),
     (ADB_ICON, include_bytes!("../../assets/icons/brand/adb.svg")),
     (
@@ -256,12 +261,25 @@ mod tests {
     }
 
     #[test]
-    fn firmware_flashing_has_its_rocket_mark() {
+    fn firmware_flashing_has_its_allwinner_mark() {
         let bytes = AppAssets
             .load(super::FLASHING_ICON)
             .unwrap()
             .expect("in the bundle");
-        assert!(String::from_utf8_lossy(&bytes).contains("<title>Firmware flashing</title>"));
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("<title>Allwinner firmware flashing</title>")
+        );
+    }
+
+    #[test]
+    fn rk_flashing_has_its_rockchip_mark() {
+        let bytes = AppAssets
+            .load(super::RK_FLASHING_ICON)
+            .unwrap()
+            .expect("in the bundle");
+        assert!(
+            String::from_utf8_lossy(&bytes).contains("<title>Rockchip firmware flashing</title>")
+        );
     }
 
     #[test]

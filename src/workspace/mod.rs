@@ -26,6 +26,7 @@ mod notices;
 mod projects;
 mod quitting;
 mod recent_hosts;
+mod rk_flashing;
 mod serial_files;
 mod sidebar;
 mod snippets;

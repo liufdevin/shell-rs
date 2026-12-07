@@ -162,9 +162,10 @@ impl Workspace {
             CenterTab::Settings => self
                 .settings_tab()
                 .map(|panel| (PanelId::from(panel.entity_id()), panel.clone().into())),
-            CenterTab::Flashing | CenterTab::SerialAssistant | CenterTab::SerialCommandEditor => {
-                None
-            }
+            CenterTab::Flashing
+            | CenterTab::RkFlashing
+            | CenterTab::SerialAssistant
+            | CenterTab::SerialCommandEditor => None,
         }
         .filter(|(panel, _)| self.dock_area.read(cx).panel(*panel).is_some())
     }
@@ -299,7 +300,10 @@ impl Workspace {
                     self.transfer_out(panel.clone(), &area, window, cx);
                 }
             }
-            CenterTab::Flashing | CenterTab::SerialAssistant | CenterTab::SerialCommandEditor => {}
+            CenterTab::Flashing
+            | CenterTab::RkFlashing
+            | CenterTab::SerialAssistant
+            | CenterTab::SerialCommandEditor => {}
         }
         cx.notify();
     }
@@ -475,6 +479,7 @@ impl Workspace {
                             }
                         }
                         CenterTab::Flashing
+                        | CenterTab::RkFlashing
                         | CenterTab::SerialAssistant
                         | CenterTab::SerialCommandEditor => {}
                     }

@@ -18,7 +18,9 @@ mod window_hiding;
 
 pub use actions::*;
 pub use app_icon::show_logo_when_unbundled;
-pub use assets::{ADB_ICON, AppAssets, CatalogIcon, DOCKER_ICON, FLASHING_ICON, SERIAL_ICON};
+pub use assets::{
+    ADB_ICON, AppAssets, CatalogIcon, DOCKER_ICON, FLASHING_ICON, RK_FLASHING_ICON, SERIAL_ICON,
+};
 pub use computer::computer_name;
 pub use keystrokes::{parse_keys, unparse_keys};
 pub use paths::{

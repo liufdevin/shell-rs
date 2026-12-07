@@ -209,6 +209,39 @@ mod tests {
     use crate::settings::{AppSettings, Appearance, InterfaceLanguage};
 
     #[test]
+    fn rk_flashing_preferences_are_independent_and_persist_across_reloads() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let tools = directory.path().join("RKTools");
+        let firmware = directory.path().join("update.img");
+        let (mut store, _) = super::SettingsStore::load(path.clone());
+        assert!(!store.settings().rk_flashing_enabled);
+        store
+            .update_unnotified(|settings| {
+                settings.rk_flashing_enabled = true;
+                settings.rk_flashing_tool_directory = Some(tools.clone());
+                settings.rk_flashing_firmware_path = Some(firmware.clone());
+                settings.rk_flashing_partition_mode = true;
+                settings.rk_flashing_selected_partitions = vec!["boot".into(), "rootfs".into()];
+            })
+            .unwrap()
+            .unwrap();
+        let (store, problem) = super::SettingsStore::load(path);
+        assert!(problem.is_none());
+        assert!(store.settings().rk_flashing_enabled);
+        assert_eq!(store.settings().rk_flashing_tool_directory, Some(tools));
+        assert_eq!(store.settings().rk_flashing_firmware_path, Some(firmware));
+        assert!(store.settings().rk_flashing_partition_mode);
+        assert_eq!(
+            store.settings().rk_flashing_selected_partitions,
+            ["boot", "rootfs"]
+        );
+        assert!(!store.settings().flashing_enabled);
+        assert!(store.settings().flashing_tool_directory.is_none());
+        assert!(store.settings().flashing_firmware_path.is_none());
+    }
+
+    #[test]
     fn flashing_is_opt_in_and_the_tool_directory_survives_reloading() {
         let defaults: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!defaults.flashing_enabled);

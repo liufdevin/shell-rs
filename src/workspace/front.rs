@@ -55,6 +55,7 @@ impl Workspace {
             CenterTab::LocalTerminal(_)
             | CenterTab::Settings
             | CenterTab::Flashing
+            | CenterTab::RkFlashing
             | CenterTab::SerialAssistant => true,
             CenterTab::SerialCommandEditor => true,
         };

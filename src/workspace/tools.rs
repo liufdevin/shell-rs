@@ -434,6 +434,7 @@ impl Workspace {
             CenterTab::LocalTerminal(_)
             | CenterTab::Settings
             | CenterTab::Flashing
+            | CenterTab::RkFlashing
             | CenterTab::SerialAssistant
             | CenterTab::SerialCommandEditor => return None,
         };

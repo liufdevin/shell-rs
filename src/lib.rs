@@ -33,6 +33,7 @@ pub mod netstat;
 pub mod processes;
 pub mod project;
 pub mod remote;
+pub mod rk_flashing;
 pub mod secrets;
 pub mod serial;
 pub mod services;

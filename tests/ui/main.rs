@@ -37,6 +37,7 @@ mod processes;
 mod projects;
 mod quit;
 mod remote_management;
+mod rk_flashing;
 mod serial;
 mod serial_maintenance;
 mod serial_presence;

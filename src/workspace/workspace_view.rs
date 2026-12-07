@@ -217,6 +217,7 @@ pub struct Workspace {
     settings_tab: Option<Entity<SettingsPanel>>,
     /// The firmware flashing tab, while it is open. There is only ever one.
     flashing_tab: Option<Entity<FlashingPanel>>,
+    pub(super) rk_flashing_tab: Option<Entity<crate::rk_flashing::RkFlashingPanel>>,
     serial_assistant_tab: Option<Entity<SerialAssistantPanel>>,
     serial_command_editor: Option<Entity<SerialCommandEditorPanel>>,
     /// What the settings tab edits; the workspace applies it to the window.
@@ -975,6 +976,7 @@ impl Workspace {
             front_saved_terminal,
             settings_tab: None,
             flashing_tab: None,
+            rk_flashing_tab: None,
             serial_assistant_tab: None,
             serial_command_editor: None,
             settings,
@@ -1425,6 +1427,10 @@ impl Workspace {
                 .map(|panel| panel.read(cx).focus_handle(cx)),
             CenterTab::Flashing => self
                 .flashing_tab
+                .as_ref()
+                .map(|panel| panel.read(cx).focus_handle(cx)),
+            CenterTab::RkFlashing => self
+                .rk_flashing_tab
                 .as_ref()
                 .map(|panel| panel.read(cx).focus_handle(cx)),
             CenterTab::SerialAssistant => self
@@ -2775,6 +2781,18 @@ impl Workspace {
         }
     }
 
+    fn on_check_rk_flashing_driver(
+        &mut self,
+        _: &crate::app::CheckRkFlashingDriver,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(settings) = &self.settings_tab {
+            let driver = settings.read(cx).rk_flashing_driver_check().clone();
+            driver.update(cx, |driver, cx| driver.check(cx));
+        }
+    }
+
     pub(super) fn flashing_needs_confirmation(&self, cx: &mut App) -> bool {
         self.flashing_tab.as_ref().is_some_and(|panel| {
             panel.update(cx, |panel, cx| {
@@ -3257,6 +3275,9 @@ impl Workspace {
             }
             CenterTab::Settings => self.on_close_settings(&CloseSettings, window, cx),
             CenterTab::Flashing => self.on_close_flashing(&CloseFlashing, window, cx),
+            CenterTab::RkFlashing => {
+                self.on_close_rk_flashing(&crate::app::CloseRkFlashing, window, cx)
+            }
             CenterTab::SerialAssistant => {
                 self.on_close_serial_assistant(&CloseSerialAssistant, window, cx)
             }
@@ -3292,6 +3313,10 @@ impl Workspace {
             }
             CenterTab::Flashing => {
                 let panel = self.flashing_tab.as_ref()?;
+                (panel.read(cx).tab_group(), panel.entity_id())
+            }
+            CenterTab::RkFlashing => {
+                let panel = self.rk_flashing_tab.as_ref()?;
                 (panel.read(cx).tab_group(), panel.entity_id())
             }
             CenterTab::SerialAssistant => {
@@ -3340,6 +3365,12 @@ impl Workspace {
                     .as_ref()
                     .filter(|panel| is(panel.entity_id()))
                     .map(|_| CenterTab::Flashing)
+            })
+            .or_else(|| {
+                self.rk_flashing_tab
+                    .as_ref()
+                    .filter(|panel| is(panel.entity_id()))
+                    .map(|_| CenterTab::RkFlashing)
             })
             .or_else(|| {
                 self.serial_assistant_tab
@@ -3535,6 +3566,7 @@ impl Workspace {
             CenterTab::Explorer(_)
             | CenterTab::Settings
             | CenterTab::Flashing
+            | CenterTab::RkFlashing
             | CenterTab::SerialCommandEditor
             | CenterTab::Editor(_) => None,
         }
@@ -5218,8 +5250,12 @@ impl Workspace {
             .on_action(cx.listener(Self::on_lock_app))
             .on_action(cx.listener(Self::on_open_settings))
             .on_action(cx.listener(Self::on_open_flashing))
+            .on_action(cx.listener(Self::on_open_rk_flashing))
+            .on_action(cx.listener(Self::on_rk_flashing_action))
+            .on_action(cx.listener(Self::on_close_rk_flashing))
             .on_action(cx.listener(Self::on_flashing_action))
             .on_action(cx.listener(Self::on_check_flashing_driver))
+            .on_action(cx.listener(Self::on_check_rk_flashing_driver))
             .on_action(cx.listener(Self::on_close_flashing))
             .on_action(cx.listener(Self::on_open_serial_assistant))
             .on_action(cx.listener(Self::on_open_serial_command_editor))

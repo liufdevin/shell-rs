@@ -54,6 +54,11 @@ pub struct AppSettings {
     pub flashing_recent_firmwares: Vec<PathBuf>,
     pub flashing_selected_partitions: Vec<String>,
     pub flashing_log_width: Option<f32>,
+    pub rk_flashing_enabled: bool,
+    pub rk_flashing_tool_directory: Option<PathBuf>,
+    pub rk_flashing_firmware_path: Option<PathBuf>,
+    pub rk_flashing_partition_mode: bool,
+    pub rk_flashing_selected_partitions: Vec<String>,
     /// The left sidebar's visibility, restored on the next launch.
     pub sidebar_collapsed: bool,
     pub sidebar_width: Option<f32>,
@@ -873,6 +878,20 @@ impl AppSettings {
             self.translation.target = shellrs_translate::Language::Chinese;
         }
         self.terminal_background = self.terminal_background.normalized();
+        self.rk_flashing_tool_directory = self
+            .rk_flashing_tool_directory
+            .filter(|path| path.is_absolute());
+        self.rk_flashing_firmware_path = self.rk_flashing_firmware_path.filter(|path| {
+            path.is_absolute()
+                && path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
+        });
+        let mut seen_rk_partitions = std::collections::HashSet::new();
+        self.rk_flashing_selected_partitions
+            .retain(|name| !name.trim().is_empty() && seen_rk_partitions.insert(name.clone()));
+        self.rk_flashing_selected_partitions.truncate(256);
         self.flashing_firmware_path = self.flashing_firmware_path.filter(|path| {
             path.is_absolute()
                 && path

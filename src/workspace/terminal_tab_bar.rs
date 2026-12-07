@@ -194,6 +194,12 @@ fn unread(panel: &Arc<dyn BasePanelView>, cx: &App) -> bool {
     if let Ok(flashing) = panel.view().downcast::<FlashingPanel>() {
         return flashing.read(cx).has_unread_output();
     }
+    if let Ok(flashing) = panel
+        .view()
+        .downcast::<crate::rk_flashing::RkFlashingPanel>()
+    {
+        return flashing.read(cx).has_unread_output();
+    }
     false
 }
 

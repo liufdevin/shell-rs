@@ -37,7 +37,10 @@ pub fn close_tab_items(
 
     let menu = if matches!(
         tab,
-        CenterTab::Flashing | CenterTab::SerialAssistant | CenterTab::SerialCommandEditor
+        CenterTab::Flashing
+            | CenterTab::RkFlashing
+            | CenterTab::SerialAssistant
+            | CenterTab::SerialCommandEditor
     ) {
         menu
     } else {
@@ -70,6 +73,7 @@ fn close_action(tab: CenterTab) -> Box<dyn Action> {
         CenterTab::LocalTerminal(id) => Box::new(CloseLocalTerminal(id)),
         CenterTab::Settings => Box::new(CloseSettings),
         CenterTab::Flashing => Box::new(CloseFlashing),
+        CenterTab::RkFlashing => Box::new(crate::app::CloseRkFlashing),
         CenterTab::SerialAssistant => Box::new(CloseSerialAssistant),
         CenterTab::SerialCommandEditor => Box::new(CloseSerialCommandEditor),
         CenterTab::Editor(id) => Box::new(CloseEditor(id)),

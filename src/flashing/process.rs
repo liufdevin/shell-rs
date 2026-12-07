@@ -134,15 +134,29 @@ fn burn_arguments(
                 .into(),
         );
     } else {
-        arguments.extend([
-            OsString::from("-e"),
-            OsString::from(mode.flag()),
-            OsString::from("--parts"),
-            OsString::from("all"),
-        ]);
+        // Do not pass `--parts all` alongside `-e 10/11/12`: PhoenixConsole 2.1.0 sets
+        // `dev_mode = 0` (product mode) whenever `--parts all` is present, overriding
+        // upgrade mode (`dev_mode = 1`). On firmware with usbtool 1.0.0.2/1.0.0.3 (such as
+        // T153), USBProproc_libview.dll then promotes `(dev_mode = 0, erase = 1)` from
+        // `-e 11` (logical erase) into `erase = 18` (full erase), wiping private/security
+        // partitions, and turns `-e 10` into product-mode `-e 0`.
+        // Stale `image_dl.para` files from prior `--parts` runs are removed before launch.
+        arguments.extend([OsString::from("-e"), OsString::from(mode.flag())]);
     }
     arguments.extend([OsString::from("-p"), firmware.as_os_str().to_owned()]);
     Ok(arguments)
+}
+
+const PARTITION_CONFIG_FILE: &str = "image_dl.para";
+
+fn clear_partition_config(tool_dir: &Path) -> Result<(), String> {
+    match std::fs::remove_file(tool_dir.join(PARTITION_CONFIG_FILE)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(format!(
+            "Cannot clear stale {PARTITION_CONFIG_FILE} in tool folder: {error}"
+        )),
+    }
 }
 
 pub(super) fn inspect_firmware(
@@ -379,6 +393,9 @@ pub(super) fn start_wait(
         };
         let program = super::compatibility::prepare_console(&tool_dir).and_then(|program| {
             super::tool_conflict::check()?;
+            if partitions.is_none() {
+                clear_partition_config(&tool_dir)?;
+            }
             Ok(program)
         });
         let result = match program {
@@ -388,11 +405,15 @@ pub(super) fn start_wait(
                     let _ = sender.send(RunEvent::SourceChanged(observation));
                     return;
                 }
-                super::console::run_console(
+                let run_result = super::console::run_console(
                     super::console::command(program.path(), &tool_dir, &arguments),
                     &stop,
                     sender.clone(),
-                )
+                );
+                if partitions.is_some() {
+                    let _ = clear_partition_config(&tool_dir);
+                }
+                run_result
             }
             Err(error) => Err(error),
         };
@@ -551,7 +572,10 @@ fn reboot_to_efex(target_serial: Option<String>, stop: &AtomicBool) -> Result<Ad
 
 #[cfg(test)]
 mod tests {
-    use super::{burn_arguments, decode, is_tool_dir, parse_usb_devices, tool_dir};
+    use super::{
+        PARTITION_CONFIG_FILE, burn_arguments, clear_partition_config, decode, is_tool_dir,
+        parse_usb_devices, tool_dir,
+    };
     use crate::flashing::EraseMode;
 
     #[test]
@@ -568,7 +592,10 @@ mod tests {
             assert!(args.windows(2).any(|pair| pair == ["-o", "8"]));
             assert!(args.windows(2).any(|pair| pair == ["-e", mode.flag()]));
             assert_eq!(args.last(), Some(&"firmware with spaces.img"));
-            assert!(args.windows(2).any(|pair| pair == ["--parts", "all"]));
+            // Full-firmware upgrade modes must never pass `--parts all`, because
+            // PhoenixConsole 2.1.0 forces `dev_mode = 0` (product mode) when `--parts all`
+            // is present, which turns `-e 11` (logical erase) into full erase on usbtool 1.0.0.2+.
+            assert!(!args.contains(&"--parts"));
         }
         let args = burn_arguments(firmware, EraseMode::EraseAll, Some(&[0, 3])).unwrap();
         let args = args
@@ -579,6 +606,17 @@ mod tests {
         assert!(!args.contains(&"-e"));
         assert!(!args.contains(&"--erase-all"));
         assert!(burn_arguments(firmware, EraseMode::EraseAll, Some(&[])).is_err());
+    }
+
+    #[test]
+    fn clear_partition_config_removes_stale_file_and_ignores_missing() {
+        let directory = tempfile::tempdir().unwrap();
+        clear_partition_config(directory.path()).unwrap();
+        let config = directory.path().join(PARTITION_CONFIG_FILE);
+        std::fs::write(&config, "BOOT,ROOTFS\n").unwrap();
+        assert!(config.exists());
+        clear_partition_config(directory.path()).unwrap();
+        assert!(!config.exists());
     }
 
     #[test]

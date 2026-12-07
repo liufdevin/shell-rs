@@ -6,6 +6,9 @@ One section per version, titled `## [version]`, optionally followed by a date. E
 
 ## [0.1.22]
 
+- Add an independent Windows RK firmware flashing tab, enabled in Application settings. Flash complete IMG packages with upgrade_tool 2.46, show actual stage progress, elapsed time and logs, wait for the next board after completion, and remember the tool folder and firmware path.
+- Add selected-partition flashing to the RK tab: list partitions from the same IMG package, verify each device partition and its capacity before writing, never rewrite the partition table, and remember selections by name.
+
 - Drop files and folders on SSH terminals to upload with SFTP and open Files in the right sidebar. Use the directory reported at drop time, or confirm the destination when no trusted directory is known. Serial and Telnet drops continue to use `rz`.
 
 - Rename Allwinner flashing to “AW firmware flashing” throughout the title bar, tab, settings and confirmation text, distinguishing it from future flashing backends.

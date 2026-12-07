@@ -11,9 +11,9 @@ use gpui_kit::*;
 
 use crate::app::{
     CatalogIcon, ConnectHost, NewCmderTerminal, NewHost, NewLocalTerminal, NewTemporaryConnection,
-    OpenAdbDevices, OpenFlashing, OpenLocalTerminalOptions, OpenSerialAssistant, QuickConnect,
-    SetHostMenuSort, ShowCredentials, ShowForwards, ShowHosts, ShowUpdate, StartLocalTerminal,
-    ToggleHostPanel, ToggleTheme,
+    OpenAdbDevices, OpenFlashing, OpenLocalTerminalOptions, OpenRkFlashing, OpenSerialAssistant,
+    QuickConnect, SetHostMenuSort, ShowCredentials, ShowForwards, ShowHosts, ShowUpdate,
+    StartLocalTerminal, ToggleHostPanel, ToggleTheme,
 };
 use crate::host::{HostId, HostStore, ProtocolKind, quick_hosts, sort_quick_hosts};
 use crate::i18n::t;
@@ -49,6 +49,7 @@ pub fn render_title_bar(
 ) -> TitleBar {
     let dark = cx.theme().is_dark();
     let devices = target.clone();
+    let rk_flashing = target.clone();
     let serial_assistant = target.clone();
     let cmder = target.clone();
     let (mode, quick, temporary, new_local, theme, show_update, flashing) = (
@@ -192,6 +193,21 @@ pub fn render_title_bar(
                             .accessibility_label(t!("flashing.title"))
                             .on_click(move |_, window, cx| {
                                 flashing.dispatch_action(&OpenFlashing, window, cx)
+                            }),
+                    )
+                })
+                .when(cfg!(windows) && settings.rk_flashing_enabled, |row| {
+                    row.child(
+                        Button::new("open-rk-flashing")
+                            .ghost()
+                            .small()
+                            .w_6()
+                            .px_1()
+                            .child(crate::rk_flashing::RkFlashingMark)
+                            .tooltip(t!("rk_flashing.title"))
+                            .accessibility_label(t!("rk_flashing.title"))
+                            .on_click(move |_, window, cx| {
+                                rk_flashing.dispatch_action(&OpenRkFlashing, window, cx)
                             }),
                     )
                 })

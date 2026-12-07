@@ -67,6 +67,7 @@ pub enum SettingsPanelEvent {
 pub struct SettingsPanel {
     store: Entity<SettingsStore>,
     flashing_driver_check: Entity<crate::flashing::DriverCheck>,
+    rk_flashing_driver_check: Entity<crate::rk_flashing::DriverCheck>,
     /// The hosts' store, for AI 助手's model services, which sync with
     /// the hosts.
     hosts: Entity<HostStore>,
@@ -98,7 +99,7 @@ pub struct SettingsPanel {
     restarts: u64,
     focus_handle: FocusHandle,
     tab_group: Option<WeakEntity<TabGroup>>,
-    _subscriptions: [Subscription; 8],
+    _subscriptions: [Subscription; 9],
     _font_scan: Task<()>,
     _lock_subscription: Option<Subscription>,
 }
@@ -120,6 +121,7 @@ impl SettingsPanel {
         let shortcuts = cx.new(|cx| ShortcutsEditor::new(store.clone(), window, cx));
         let local_shell = cx.new(|cx| LocalShellEditor::new(store.clone(), cmder, window, cx));
         let flashing_driver_check = cx.new(|_| crate::flashing::DriverCheck::default());
+        let rk_flashing_driver_check = cx.new(|_| crate::rk_flashing::DriverCheck::default());
         let subscriptions = [
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&hosts, |_, _, cx| cx.notify()),
@@ -129,6 +131,7 @@ impl SettingsPanel {
             cx.observe(&integration, |_, _, cx| cx.notify()),
             cx.observe(&sync, |_, _, cx| cx.notify()),
             cx.observe(&flashing_driver_check, |_, _, cx| cx.notify()),
+            cx.observe(&rk_flashing_driver_check, |_, _, cx| cx.notify()),
         ];
         // Loading every family takes a moment the first time; the process
         // keeps the answer, so later tabs have it at once.
@@ -154,6 +157,7 @@ impl SettingsPanel {
             _lock_subscription: lock_subscription,
             store,
             flashing_driver_check,
+            rk_flashing_driver_check,
             hosts,
             integration,
             sync,
@@ -181,6 +185,10 @@ impl SettingsPanel {
 
     pub fn flashing_driver_check(&self) -> &Entity<crate::flashing::DriverCheck> {
         &self.flashing_driver_check
+    }
+
+    pub fn rk_flashing_driver_check(&self) -> &Entity<crate::rk_flashing::DriverCheck> {
+        &self.rk_flashing_driver_check
     }
 
     pub fn set_lan(
@@ -1296,6 +1304,58 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                 )
                 .description(driver.message())
                 .keywords(keywords(t!("flashing.driver.title"))),
+            ]),
+        );
+    }
+    if cfg!(windows) {
+        let store = panel.store.clone();
+        let driver = panel.rk_flashing_driver_check.read(cx);
+        let checking = driver.is_checking();
+        groups.push(
+            SettingGroup::new().title(t!("rk_flashing.title")).items([
+                SettingItem::new(
+                    t!("rk_flashing.settings.enabled"),
+                    SettingField::render(move |options, _, cx| {
+                        let enabled = store.read(cx).settings().rk_flashing_enabled;
+                        let writer = store.clone();
+                        Switch::new("rk-flashing-enabled")
+                            .with_size(options.size())
+                            .accessibility_label(t!("rk_flashing.settings.enabled"))
+                            .checked(enabled)
+                            .on_change(move |enabled, _, cx| {
+                                writer.update(cx, |store, cx| {
+                                    store.update(
+                                        |settings| settings.rk_flashing_enabled = *enabled,
+                                        cx,
+                                    )
+                                });
+                            })
+                    }),
+                )
+                .description(t!("rk_flashing.settings.description"))
+                .keywords(keywords(t!("rk_flashing.title"))),
+                SettingItem::new(
+                    t!("rk_flashing.driver.title"),
+                    SettingField::render(move |options, _, _| {
+                        Button::new("rk-flashing-driver-check")
+                            .outline()
+                            .with_size(options.size())
+                            .label(if checking {
+                                t!("rk_flashing.driver.checking")
+                            } else {
+                                t!("rk_flashing.driver.check")
+                            })
+                            .disabled(checking)
+                            .on_click(|_, window, cx| {
+                                window.dispatch_action(
+                                    Box::new(crate::app::CheckRkFlashingDriver),
+                                    cx,
+                                )
+                            })
+                    }),
+                )
+                .description(driver.message())
+                .keywords(keywords(t!("rk_flashing.driver.title"))),
             ]),
         );
     }
