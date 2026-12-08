@@ -99,6 +99,22 @@ pub struct HostData {
     pub route: Route,
     pub notes: String,
     pub terminal_encoding: Option<String>,
+    /// Whether an SSH host also offers its server the old algorithms
+    /// (允许旧算法). A copy an older version wrote has none, which reads as
+    /// `false`, and an older version keeps it as it is.
+    pub legacy_algorithms: bool,
+    /// What the Backspace key sends. A copy an older version wrote has none,
+    /// which reads as DEL, and an older version keeps it as it is.
+    pub backspace: Backspace,
+}
+
+/// What the Backspace key sends: DEL, as most terminals do, or Ctrl+H,
+/// which some network devices want.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backspace {
+    #[default]
+    Delete,
+    ControlH,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -286,6 +302,7 @@ spelled!(CredentialKind { Password = "password", Key = "key", Agent = "agent" })
 spelled!(Auth { Password = "password", NoPassword = "no-password", Credential = "credential" });
 spelled!(ProxyKind { Http = "http", Socks5 = "socks5" });
 spelled!(ForwardKind { Local = "local", Remote = "remote", Dynamic = "dynamic" });
+spelled!(Backspace { Delete = "delete", ControlH = "control-h" });
 spelled!(AiProtocol {
     Anthropic = "anthropic",
     OpenAi = "openai",
@@ -434,6 +451,13 @@ fn parse_host(key: &RecordKey, r: &Reader) -> Result<HostData, String> {
     if (auth == Auth::Credential) != username.is_none() {
         return Err("a user name goes with sign-in of the host's own".into());
     }
+    let legacy_algorithms = r.later(|r| r.flag("legacy_algorithms"), "legacy_algorithms", false)?
+        && protocol == Protocol::Ssh;
+    let backspace = r.later(
+        |r| r.spelled("backspace", Backspace::parse),
+        "backspace",
+        Backspace::Delete,
+    )?;
     let route = match r.string("route")?.as_str() {
         "direct" => Route::Direct,
         "jump" => {
@@ -483,6 +507,8 @@ fn parse_host(key: &RecordKey, r: &Reader) -> Result<HostData, String> {
             }
             _ => return Err("unknown terminal encoding".into()),
         },
+        legacy_algorithms,
+        backspace,
     })
 }
 
@@ -556,6 +582,8 @@ fn known_fields(kind: &Kind) -> &'static [&'static str] {
             "proxy",
             "notes",
             "terminal_encoding",
+            "legacy_algorithms",
+            "backspace",
         ],
         Kind::Bookmark => &["host", "path", "sort_order"],
         Kind::Forward => &[
@@ -645,6 +673,8 @@ fn fields(data: &RecordData) -> Vec<(&'static str, Value)> {
             if let Some(encoding) = &host.terminal_encoding {
                 out.push(("terminal_encoding", json!(encoding)));
             }
+            out.push(("legacy_algorithms", json!(host.legacy_algorithms)));
+            out.push(("backspace", json!(host.backspace.as_str())));
             out
         }
         RecordData::Bookmark(bookmark) => vec![
@@ -798,6 +828,21 @@ impl Reader<'_> {
         }
     }
 
+    /// A field added in a later version: `default` when absent, parsed when
+    /// present so a damaged value is still refused.
+    fn later<T>(
+        &self,
+        read: impl FnOnce(&Self) -> Result<T, String>,
+        key: &str,
+        default: T,
+    ) -> Result<T, String> {
+        if self.0.contains_key(key) {
+            read(self)
+        } else {
+            Ok(default)
+        }
+    }
+
     /// A secret's `value`: not empty, and no longer than a key file.
     fn secret(&self) -> Result<Secret, String> {
         let value = self.name("value")?;
@@ -838,6 +883,8 @@ pub(crate) mod tests {
             route: Route::Direct,
             notes: String::new(),
             terminal_encoding: None,
+            legacy_algorithms: false,
+            backspace: Backspace::Delete,
         }
     }
 
@@ -1065,7 +1112,8 @@ pub(crate) mod tests {
             json!({
                 "name": "web", "address": "10.0.0.1", "port": 22, "group": null,
                 "sort_order": 0, "protocol": "ssh", "auth": "password",
-                "username": "root", "credential": null, "route": "direct", "notes": ""
+                "username": "root", "credential": null, "route": "direct", "notes": "",
+                "legacy_algorithms": false, "backspace": "delete"
             })
         );
     }
@@ -1206,6 +1254,67 @@ pub(crate) mod tests {
             .1;
         assert!(telnet.fits(&Capabilities::ALL).is_ok());
         assert!(telnet.fits(&Capabilities { telnet: false }).is_err());
+    }
+
+    #[test]
+    fn a_host_allows_old_algorithms() {
+        let key = RecordKey::new(Kind::Host, "h9");
+        let allowing = HostData {
+            legacy_algorithms: true,
+            ..ssh_host("web")
+        };
+        let written = write_into(&RecordData::Host(allowing.clone()), None);
+        assert_eq!(written["legacy_algorithms"], json!(true));
+        assert_eq!(parse(&key, &written), Ok(RecordData::Host(allowing)));
+
+        // A copy an older version wrote does not.
+        let mut old = written.clone();
+        old.remove("legacy_algorithms");
+        assert_eq!(parse(&key, &old), Ok(RecordData::Host(ssh_host("web"))));
+
+        // Only an SSH host does.
+        let telnet = samples()
+            .into_iter()
+            .find(|(key, _)| key.id == "h2")
+            .unwrap()
+            .1;
+        let mut telnet = write_into(&telnet, None);
+        telnet.insert("legacy_algorithms".into(), json!(true));
+        let Ok(RecordData::Host(telnet)) = parse(&key, &telnet) else {
+            panic!("a Telnet host allowing old algorithms is damaged");
+        };
+        assert!(!telnet.legacy_algorithms);
+
+        for wrong in [json!(null), json!(1), json!("true")] {
+            let mut fields = written.clone();
+            fields.insert("legacy_algorithms".into(), wrong.clone());
+            assert!(parse(&key, &fields).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_host_says_what_backspace_sends() {
+        let key = RecordKey::new(Kind::Host, "h9");
+        let sending = HostData {
+            backspace: Backspace::ControlH,
+            ..ssh_host("web")
+        };
+        let written = write_into(&RecordData::Host(sending.clone()), None);
+        assert_eq!(written["backspace"], json!("control-h"));
+        assert_eq!(parse(&key, &written), Ok(RecordData::Host(sending)));
+
+        let mut old = written.clone();
+        old.remove("backspace");
+        let Ok(RecordData::Host(older)) = parse(&key, &old) else {
+            panic!("an older copy is damaged");
+        };
+        assert_eq!(older.backspace, Backspace::Delete);
+
+        for wrong in [json!(null), json!("^H"), json!(8)] {
+            let mut fields = written.clone();
+            fields.insert("backspace".into(), wrong.clone());
+            assert!(parse(&key, &fields).is_err(), "{wrong}");
+        }
     }
 
     #[test]

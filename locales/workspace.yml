@@ -268,6 +268,15 @@ workspace.copied:
 workspace.copied_id:
   zh-CN: 已复制 ID %{id}
   en: Copied ID %{id}
+workspace.legacy_algorithms.title:
+  zh-CN: 服务器只支持旧算法
+  en: The server supports only old algorithms
+workspace.legacy_algorithms.message:
+  zh-CN: 「%{name}」的服务器只支持 ShellRS 默认不用的旧加密或密钥交换算法。允许后连接这台主机时会加上它们。
+  en: The server of “%{name}” supports only old ciphers or key exchanges, which ShellRS doesn’t use by default. Once allowed, connections to this host offer them too.
+workspace.legacy_algorithms.allow:
+  zh-CN: 允许旧算法并重新连接
+  en: Allow and reconnect
 workspace.link.open_failed:
   zh-CN: 无法打开链接
   en: Couldn’t open the link

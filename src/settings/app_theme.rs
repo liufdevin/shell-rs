@@ -7,9 +7,13 @@
 //! its dark theme with the grays lifted off black.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
-use gpui_kit::component::{ThemeConfig, ThemeMode, ThemeRegistry, try_parse_color};
+use gpui_kit::component::{
+    ThemeConfig, ThemeMode, ThemeRegistry, highlighter::HighlightTheme, try_parse_color,
+};
 use gpui_kit::*;
+use serde_json::json;
 
 use crate::terminal::TerminalTheme;
 
@@ -269,6 +273,128 @@ fn contrast(a: Rgba, b: Rgba) -> f32 {
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
 }
 
+/// The editor's syntax and surface colors derived from the active terminal
+/// theme, so editing a file matches the terminal's palette in both light and
+/// dark appearances.
+pub(super) fn editor_highlight_theme(theme: &TerminalTheme) -> Arc<HighlightTheme> {
+    let background = theme.background().to_rgb();
+    let foreground = theme.foreground().to_rgb();
+    let fg_contrast = contrast(foreground, background);
+    let syntax_floor = (fg_contrast * 0.65).min(4.0);
+    let muted_floor = (fg_contrast * 0.45).min(3.2);
+
+    let readable = |color: Rgba| ensure_contrast(color, background, foreground, syntax_floor);
+    let red = readable(theme.indexed(1).to_rgb());
+    let green = readable(theme.indexed(2).to_rgb());
+    let yellow = readable(theme.indexed(3).to_rgb());
+    let blue = readable(theme.indexed(4).to_rgb());
+    let magenta = readable(theme.indexed(5).to_rgb());
+    let cyan = readable(theme.indexed(6).to_rgb());
+    let orange = readable(mix(red, yellow, 0.45));
+
+    let muted_t = least_reaching(background, foreground, 0.45, muted_floor);
+    let muted = mix(background, foreground, muted_t);
+    let punctuation = mix(background, foreground, muted_t.max(0.72));
+    let active_line = mix(background, foreground, 0.06);
+    let mut invisible = muted;
+    invisible.a = 0.45;
+
+    let color_only = |color: Rgba| json!({ "color": hex(color) });
+    let italic = |color: Rgba| json!({ "color": hex(color), "font_style": "italic" });
+    let bold = |color: Rgba| json!({ "color": hex(color), "font_weight": 700 });
+
+    let syntax: serde_json::Map<String, serde_json::Value> = [
+        ("attribute", color_only(yellow)),
+        ("boolean", color_only(orange)),
+        ("comment", italic(muted)),
+        ("comment.doc", italic(muted)),
+        ("constant", color_only(orange)),
+        ("constructor", color_only(yellow)),
+        ("embedded", color_only(foreground)),
+        ("emphasis", json!({ "font_style": "italic" })),
+        ("emphasis.strong", json!({ "font_weight": 700 })),
+        ("enum", color_only(yellow)),
+        ("function", color_only(blue)),
+        ("hint", color_only(muted)),
+        ("keyword", color_only(magenta)),
+        ("label", color_only(magenta)),
+        ("link_text", color_only(blue)),
+        ("link_uri", italic(cyan)),
+        ("number", color_only(orange)),
+        ("operator", color_only(cyan)),
+        ("predictive", color_only(muted)),
+        ("preproc", color_only(magenta)),
+        ("primary", color_only(foreground)),
+        ("property", color_only(cyan)),
+        ("punctuation", color_only(punctuation)),
+        ("punctuation.bracket", color_only(punctuation)),
+        ("punctuation.delimiter", color_only(punctuation)),
+        ("punctuation.list_marker", color_only(cyan)),
+        ("punctuation.special", color_only(cyan)),
+        ("string", color_only(green)),
+        ("string.escape", color_only(cyan)),
+        ("string.regex", color_only(cyan)),
+        ("string.special", color_only(cyan)),
+        ("string.special.symbol", color_only(orange)),
+        ("tag", color_only(red)),
+        ("tag.doctype", color_only(magenta)),
+        ("text.code.span", color_only(green)),
+        ("text.literal", color_only(green)),
+        ("title", bold(blue)),
+        ("type", color_only(yellow)),
+        ("variable", color_only(foreground)),
+        ("variable.special", color_only(red)),
+        ("variant", color_only(yellow)),
+    ]
+    .into_iter()
+    .map(|(key, value)| (key.to_owned(), value))
+    .collect();
+
+    let highlight: HighlightTheme = serde_json::from_value(json!({
+        "name": theme.name(),
+        "appearance": theme.mode(),
+        "style": {
+            "editor.background": hex(background),
+            "editor.foreground": hex(foreground),
+            "editor.active_line.background": hex(active_line),
+            "editor.line_number": hex(muted),
+            "editor.active_line_number": hex(foreground),
+            "editor.invisible": hex(invisible),
+            "editor.gutter.background": hex(background),
+            "error": hex(red),
+            "warning": hex(yellow),
+            "info": hex(blue),
+            "success": hex(green),
+            "hint": hex(cyan),
+            "created": hex(green),
+            "modified": hex(yellow),
+            "deleted": hex(red),
+            "syntax": serde_json::Value::Object(syntax),
+        }
+    }))
+    .expect("editor highlight theme JSON matches HighlightTheme schema");
+
+    Arc::new(highlight)
+}
+
+/// Nudges an ANSI color toward the theme's foreground only when its contrast
+/// against the background falls below `target`.
+fn ensure_contrast(color: Rgba, background: Rgba, foreground: Rgba, target: f32) -> Rgba {
+    if contrast(color, background) >= target {
+        return color;
+    }
+    let (mut low, mut high) = (0.0_f32, 1.0_f32);
+    for _ in 0..24 {
+        let mid = (low + high) / 2.;
+        if contrast(mix(color, foreground, mid), background) >= target {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    mix(color, foreground, high)
+}
+
 /// `#rrggbbaa`, as gpui-kit reads it.
 fn hex(color: Rgba) -> String {
     let byte = |value: f32| (value.clamp(0., 1.) * 255.).round() as u8;
@@ -286,7 +412,9 @@ mod tests {
     use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
     use gpui_kit::{App, Rgba, TestAppContext, rgb};
 
-    use super::{READABLE_CONTRAST, ansi_of_hue, contrast, ui_theme, ui_theme_name};
+    use super::{
+        READABLE_CONTRAST, ansi_of_hue, contrast, editor_highlight_theme, ui_theme, ui_theme_name,
+    };
     use crate::terminal::TerminalTheme;
 
     fn color(value: u32) -> Rgba {
@@ -392,5 +520,60 @@ mod tests {
             assert_close(app.selection.to_rgb(), color(0x1d4ed8), "selection");
             assert_close(app.danger.to_rgb(), color(0xf87171), "danger");
         });
+    }
+
+    #[test]
+    fn editor_highlight_theme_follows_every_terminal_theme_with_readable_syntax() {
+        for theme in TerminalTheme::all() {
+            let highlight = editor_highlight_theme(theme);
+            let bg = theme.background().to_rgb();
+            let fg = theme.foreground().to_rgb();
+            assert_close(
+                highlight.style.editor_background.unwrap().to_rgb(),
+                bg,
+                theme.name(),
+            );
+            assert_close(
+                highlight.style.editor_foreground.unwrap().to_rgb(),
+                fg,
+                theme.name(),
+            );
+            let keyword = highlight
+                .style
+                .syntax
+                .style("keyword")
+                .and_then(|s| s.color)
+                .expect("keyword color")
+                .to_rgb();
+            let string = highlight
+                .style
+                .syntax
+                .style("string")
+                .and_then(|s| s.color)
+                .expect("string color")
+                .to_rgb();
+            let comment = highlight
+                .style
+                .syntax
+                .style("comment")
+                .and_then(|s| s.color)
+                .expect("comment color")
+                .to_rgb();
+            let floor = (contrast(fg, bg) * 0.65).min(4.0) - 0.1;
+            assert!(
+                contrast(keyword, bg) >= floor,
+                "{}: keyword contrast {:.2} < {floor:.2}",
+                theme.name(),
+                contrast(keyword, bg)
+            );
+            assert!(
+                contrast(string, bg) >= floor,
+                "{}: string contrast {:.2} < {floor:.2}",
+                theme.name(),
+                contrast(string, bg)
+            );
+            assert_ne!(keyword, string, "{}: distinct token colors", theme.name());
+            assert_ne!(comment, fg, "{}: comments are muted", theme.name());
+        }
     }
 }

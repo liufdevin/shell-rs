@@ -606,6 +606,8 @@ impl TerminalEngine {
         io.serial.store(serial_name.is_some(), Ordering::Release);
         io.receive_hex.store(modes.receive_hex, Ordering::Release);
         io.send_hex.store(modes.send_hex, Ordering::Release);
+        io.backspace
+            .store(modes.backspace.as_u8(), Ordering::Release);
         if let Some(log) = log {
             match Recording::daily(log, modes.receive_hex) {
                 Ok(recording) => io.set_recording(recording),
@@ -810,6 +812,9 @@ impl TerminalEngine {
             TerminalUiEventKind::Prompt(prompt) => {
                 return Some(TerminalEvent::PromptRequested(prompt));
             }
+            TerminalUiEventKind::NeedsLegacyAlgorithms => {
+                return Some(TerminalEvent::NeedsLegacyAlgorithms);
+            }
             TerminalUiEventKind::HostOs(os) => {
                 return Some(TerminalEvent::HostOsDetected(os));
             }
@@ -862,6 +867,10 @@ impl TerminalEngine {
             send_hex: self.sends_hex(),
             backspace: self.backspace_key(),
         }
+    }
+
+    pub(super) fn is_serial(&self) -> bool {
+        self.serial_name.is_some()
     }
 
     pub(super) fn backspace_key(&self) -> BackspaceKey {
@@ -1816,6 +1825,9 @@ pub enum TerminalEvent {
     Started,
     PromptRequested(ConnectionPrompt),
     HostOsDetected(HostOs),
+    /// The connection failed on a server of old algorithms only, which
+    /// the login did not offer (issue #4); the failure follows.
+    NeedsLegacyAlgorithms,
     /// Something to show the user while they look elsewhere.
     Notice(TerminalNotice),
     /// The shell reported another folder than the last one.
@@ -2106,6 +2118,11 @@ impl TerminalRuntime {
                         }
                         TerminalTransportEvent::Prompt(prompt) => {
                             parser.proxy.send(TerminalUiEventKind::Prompt(prompt));
+                        }
+                        TerminalTransportEvent::NeedsLegacyAlgorithms => {
+                            parser
+                                .proxy
+                                .send(TerminalUiEventKind::NeedsLegacyAlgorithms);
                         }
                         TerminalTransportEvent::Exited { code, signal } => {
                             parser_command_group
@@ -2457,6 +2474,8 @@ enum TerminalUiEventKind {
         signal: Option<String>,
     },
     Failed(String),
+    /// See [`TerminalTransportEvent::NeedsLegacyAlgorithms`].
+    NeedsLegacyAlgorithms,
     Prompt(ConnectionPrompt),
     HostOs(HostOs),
     Latency(Latency),

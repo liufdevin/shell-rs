@@ -130,6 +130,23 @@ impl SftpTransport for AdbTransport {
                     let result = worker.write_file(&path, bytes, expected);
                     worker.emit(SftpEvent::FileWritten { request_id, result });
                 }
+                SftpCommand::FetchFile {
+                    request_id,
+                    path,
+                    local,
+                } => {
+                    let result = worker.fetch_file(&path, &local);
+                    worker.emit(SftpEvent::FileFetched { request_id, result });
+                }
+                SftpCommand::WriteFileFrom {
+                    request_id,
+                    path,
+                    local,
+                    expected,
+                } => {
+                    let result = worker.write_file_from(&path, &local, expected);
+                    worker.emit(SftpEvent::FileWritten { request_id, result });
+                }
                 SftpCommand::Resume => match worker.verify() {
                     Ok(()) => {
                         let reconnected = !worker.connected;
@@ -661,6 +678,40 @@ impl Worker {
                 .ok_or_else(|| SaveFailure::Failed(t!("adb.invalid_response").to_string()))
         };
         write(self)
+    }
+
+    fn fetch_file(&mut self, path: &RemotePath, local: &Path) -> Result<FileStamp, ReadFailure> {
+        let metadata = self
+            .metadata(path)
+            .map_err(|error| ReadFailure::Failed(error.to_string()))?
+            .ok_or(ReadFailure::NotFile)?;
+        if metadata.kind() != EntryKind::File {
+            return Err(ReadFailure::NotFile);
+        }
+        self.pull_file(path, local, None)
+            .map_err(|error| ReadFailure::Failed(error.to_string()))?;
+        Ok(FileStamp::of(&metadata))
+    }
+
+    fn write_file_from(
+        &mut self,
+        path: &RemotePath,
+        local: &Path,
+        expected: Option<FileStamp>,
+    ) -> Result<FileStamp, SaveFailure> {
+        let current = self
+            .metadata(path)
+            .map_err(|error| SaveFailure::Failed(error.to_string()))?;
+        if expected.is_some() && current.as_ref().map(FileStamp::of) != expected {
+            return Err(SaveFailure::Changed);
+        }
+        self.push_file(local, path, current.as_ref().map(FileStamp::of))
+            .map_err(|error| SaveFailure::Failed(error.to_string()))?;
+        self.metadata(path)
+            .map_err(|error| SaveFailure::Failed(error.to_string()))?
+            .as_ref()
+            .map(FileStamp::of)
+            .ok_or_else(|| SaveFailure::Failed(t!("adb.invalid_response").to_string()))
     }
 
     fn operate(&mut self, operation: RemoteOperation) -> Result<()> {

@@ -9,6 +9,7 @@
 //! only when a server asks for one, so each app keeps them in its own
 //! keychain.
 
+pub mod algorithms;
 mod connection;
 mod ending;
 mod error;
@@ -26,6 +27,7 @@ pub mod sftp;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 
+pub use algorithms::{host_needs_legacy_algorithms, legacy_algorithms_would_help};
 pub use connection::{
     AgentLocation, EndpointResolver, ForwardedTcpip, SshConnectionConfig, SshConnector, SshHandle,
     SshPrompts, Tunnel, is_network_error, timeout_excluding_prompts,

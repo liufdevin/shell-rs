@@ -5,19 +5,21 @@ use std::sync::{
 };
 use std::time::Duration;
 
+use gpui_kit::base::SelectableText;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
     button::Button,
     dialog::{DialogClose, DialogFooter},
     h_flex,
+    scroll::ScrollableElement as _,
     spinner::Spinner,
-    text::TextView,
     v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shellrs_translate::{
     DOCUMENT_CHUNK_BYTES, DocumentPart, MAX_DOCUMENT_BYTES, document_parts_with_limit,
+    translate_document_part,
 };
 
 use super::credentials::load_credentials;
@@ -52,6 +54,7 @@ pub struct DocumentTranslationView {
     credentials: SharedCredentialStore,
     cancellation: Arc<AtomicBool>,
     task: Option<Task<()>>,
+    scroll: ScrollHandle,
 }
 
 impl DocumentTranslationView {
@@ -72,6 +75,7 @@ impl DocumentTranslationView {
             credentials,
             cancellation: Arc::new(AtomicBool::new(false)),
             task: None,
+            scroll: ScrollHandle::new(),
         };
         if !view.settings.enabled {
             view.fail(t!("translation.error.disabled"));
@@ -152,16 +156,17 @@ impl DocumentTranslationView {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let text = if part.is_translatable() {
-                    match translator.translate(part.text(), &settings, &credentials) {
-                        Ok(translation) => translation.text().to_owned(),
-                        Err(error) => {
-                            let _ = sender.send(WorkEvent::Failed(error_message(&error)));
-                            return;
-                        }
+                let text = match translate_document_part(
+                    translator.as_ref(),
+                    &part,
+                    &settings,
+                    &credentials,
+                ) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let _ = sender.send(WorkEvent::Failed(error_message(&error)));
+                        return;
                     }
-                } else {
-                    part.text().to_owned()
                 };
                 if sender.send(WorkEvent::Part { index, text }).is_err() {
                     return;
@@ -291,21 +296,34 @@ impl Render for DocumentTranslationView {
             )
             .child(
                 div()
-                    .id("document-translation-result")
-                    .test_support()
-                    .aria_label(text.clone())
+                    .relative()
                     .h(height)
                     .w_full()
                     .overflow_hidden()
                     .rounded(cx.theme().radius)
                     .border_1()
                     .border_color(cx.theme().border)
-                    .p_3()
+                    .bg(cx.theme().background)
                     .child(
-                        TextView::markdown("document-translation-text", text)
-                            .scrollable(true)
-                            .selectable(true),
-                    ),
+                        div()
+                            .id("document-translation-result")
+                            .test_support()
+                            .aria_label(text.clone())
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .p_3()
+                            .pr_4()
+                            .text_sm()
+                            .line_height(relative(1.6))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .child(SelectableText::new("document-translation-text", text)),
+                            ),
+                    )
+                    .vertical_scrollbar(&self.scroll),
             )
     }
 }

@@ -33,7 +33,7 @@ use crate::app::{
     CatalogIcon, ClearTerminal, CopyTerminal, CopyTerminalFindResults, DismissTerminalFind,
     FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, PasteTerminal, SelectAllTerminal,
     ShowTool, ToggleComposePane, ToggleTerminalFindOption, ToolKind, TranslateSelection,
-    TranslateTerminalBuffer, ZoomTerminalIn, ZoomTerminalOut,
+    TranslateTerminalBuffer, ZoomTerminalIn, ZoomTerminalOut, parse_keys,
 };
 use crate::connection::{ConnectionPromptReply, Latency};
 use crate::i18n::{UiLocale, t};
@@ -44,6 +44,7 @@ use crate::translation::{
 
 use super::box_drawing::{self, CellMetrics};
 use super::font;
+use super::local_shell::dropped_paths;
 use super::log_filter::LogResults;
 use super::mouse::{self, MouseReport, ReportButton, ReportKind};
 use super::scrollbar::ScrollbackHandle;
@@ -435,6 +436,8 @@ pub struct TerminalView {
     reported_button: Option<ReportButton>,
     /// The cell the program last heard of: motion is reported once a cell.
     reported_cell: Option<(usize, usize)>,
+    /// What the Backspace key sends: the host's choice, DEL for others.
+    backspace: crate::host::Backspace,
     _subscriptions: Vec<Subscription>,
     _blink_task: Task<()>,
 }
@@ -848,6 +851,7 @@ impl TerminalView {
             link_tooltip_task: None,
             reported_button: None,
             reported_cell: None,
+            backspace: crate::host::Backspace::Delete,
             _subscriptions: subscriptions,
             _blink_task: blink_task,
         }
@@ -1717,10 +1721,10 @@ impl TerminalView {
         if !self.engine.read(cx).lifecycle().accepts_input() {
             return;
         }
-        let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) else {
+        let Some(input) = cx.read_from_clipboard().as_ref().and_then(pasted) else {
             return;
         };
-        self.send_input(TerminalInput::Paste(text), cx);
+        self.send_input(input, cx);
     }
 
     /// Put `command` on the shell's input line, with `replace` in place of
@@ -1741,15 +1745,36 @@ impl TerminalView {
         Ok(())
     }
 
+    /// Have the Backspace key send what `backspace` says, as the host does.
+    pub fn set_backspace(&mut self, backspace: crate::host::Backspace) {
+        self.backspace = backspace;
+    }
+
     /// Add the owner's items to the terminal's own in the context menu.
     pub fn set_menu_items(&mut self, items: TerminalMenuItems) {
         self.menu_items = Some(items);
     }
 
     /// Tell of files dropped on the terminal ([`TerminalEvent::FilesDropped`]),
-    /// which a remote terminal uploads with ZMODEM.
+    /// which a remote terminal uploads with ZMODEM, instead of pasting their
+    /// paths as a local terminal does.
     pub fn take_dropped_files(&mut self) {
         self.takes_dropped_files = true;
+    }
+
+    /// Files dropped on the terminal: told of, or their paths pasted as
+    /// the shell reads them, as Terminal.app and Windows Terminal do (issue
+    /// #181). The terminal takes the focus, so typing goes on there.
+    fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.takes_dropped_files {
+            cx.emit(TerminalEvent::FilesDropped(paths.paths().to_vec()));
+            return;
+        }
+        if paths.paths().is_empty() {
+            return;
+        }
+        window.focus(&self.focus_handle, cx);
+        self.send_input(TerminalInput::Paste(dropped_paths(paths.paths())), cx);
     }
 
     /// See [`TerminalEngine::zmodem_reply`].
@@ -2303,7 +2328,11 @@ impl TerminalView {
             self.engine.read(cx).write(bytes);
         }
         self.reported_cell = Some(cell);
-        if kind == ReportKind::Press && matches!(button, ReportButton::Left | ReportButton::Middle)
+        if kind == ReportKind::Press
+            && matches!(
+                button,
+                ReportButton::Left | ReportButton::Middle | ReportButton::Right
+            )
         {
             self.reported_button = Some(button);
         }
@@ -2373,9 +2402,15 @@ impl TerminalView {
         let engine = self.engine.read(cx);
         let sent = match input {
             TerminalInput::Key(key) => {
-                let Some(bytes) =
-                    encode_key_with_backspace(key, engine.mode(), engine.backspace_key())
-                else {
+                let backspace = if engine.is_serial() {
+                    engine.backspace_key()
+                } else {
+                    match self.backspace {
+                        crate::host::Backspace::Delete => BackspaceKey::Delete,
+                        crate::host::Backspace::ControlH => BackspaceKey::Backspace,
+                    }
+                };
+                let Some(bytes) = encode_key_with_backspace(key, engine.mode(), backspace) else {
                     return false;
                 };
                 engine.send_user_input(bytes)
@@ -2401,7 +2436,8 @@ impl TerminalView {
         self.engine.read(cx).prepare_for_user_input();
     }
 
-    /// Right-clicking does what 右键行为 says.
+    /// Right-clicking does what 右键行为 says, unless the program asked
+    /// for the mouse: the terminal element tells it and stops the click.
     fn right_click(&mut self, event: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         match TerminalInteraction::current(cx).right_click {
             RightClick::Nothing => {}
@@ -2445,10 +2481,7 @@ impl TerminalView {
         let lifecycle = engine.lifecycle().clone();
         let can_clear = engine.accepts_clear();
         let can_paste = lifecycle.accepts_input()
-            && cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .is_some();
+            && cx.read_from_clipboard().as_ref().and_then(pasted).is_some();
         let action_context = self.focus_handle.clone();
         let owner_items = self.menu_items.clone();
         let compose_shown = cx
@@ -2582,8 +2615,8 @@ impl EntityInputHandler for TerminalView {
     }
 
     fn paste(&mut self, item: ClipboardItem, _: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = item.text() {
-            self.send_input(TerminalInput::Paste(text), cx);
+        if let Some(input) = pasted(&item) {
+            self.send_input(input, cx);
         }
     }
 
@@ -2772,11 +2805,7 @@ impl Render for TerminalView {
             }))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Right, cx.listener(Self::right_click))
-            .when(self.takes_dropped_files, |terminal| {
-                terminal.on_drop(cx.listener(|_, paths: &ExternalPaths, _, cx| {
-                    cx.emit(TerminalEvent::FilesDropped(paths.paths().to_vec()));
-                }))
-            })
+            .on_drop(cx.listener(Self::drop_files))
             .child(
                 h_flex()
                     .size_full()
@@ -3897,14 +3926,9 @@ impl Element for TerminalElement {
                 let button = match event.button {
                     MouseButton::Left => ReportButton::Left,
                     MouseButton::Middle => ReportButton::Middle,
+                    MouseButton::Right => ReportButton::Right,
                     _ => return,
                 };
-                if button == ReportButton::Middle
-                    && view.update(cx, |view, cx| view.middle_click(window, cx))
-                {
-                    cx.stop_propagation();
-                    return;
-                }
                 if button == ReportButton::Left
                     && !event.modifiers.alt
                     && opens_links(&event.modifiers)
@@ -3919,7 +3943,10 @@ impl Element for TerminalElement {
                     view.focus(window, cx);
                     view.report_mouse(button, ReportKind::Press, cell, event.modifiers, cx)
                 });
-                if reported {
+                if reported
+                    || (button == ReportButton::Middle
+                        && view.update(cx, |view, cx| view.middle_click(window, cx)))
+                {
                     cx.stop_propagation();
                 } else if button == ReportButton::Left {
                     let (point, side) = viewport.grid_point(event.position);
@@ -3981,6 +4008,7 @@ impl Element for TerminalElement {
                 let button = match event.button {
                     MouseButton::Left => ReportButton::Left,
                     MouseButton::Middle => ReportButton::Middle,
+                    MouseButton::Right => ReportButton::Right,
                     _ => return,
                 };
                 let cell = viewport.nearest_cell(event.position);
@@ -4445,6 +4473,20 @@ fn rgb_to_hsla(color: Rgb) -> Hsla {
     rgb(((color.r as u32) << 16) | ((color.g as u32) << 8) | color.b as u32).into()
 }
 
+/// What 粘贴 sends for `item`: its text, as a paste. With an image and no
+/// text, the Ctrl+V key (issue #181): Claude Code and Codex read an image
+/// from the clipboard themselves when it is pressed, and nothing else
+/// reaches them from a clipboard without text.
+fn pasted(item: &ClipboardItem) -> Option<TerminalInput> {
+    if let Some(text) = item.text() {
+        return Some(TerminalInput::Paste(text));
+    }
+    item.entries()
+        .iter()
+        .any(|entry| matches!(entry, ClipboardEntry::Image(_)))
+        .then(|| TerminalInput::Key(parse_keys("ctrl-v").expect("Ctrl+V is a key")))
+}
+
 #[cfg(test)]
 pub(crate) fn encode_key(keystroke: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     encode_key_with_backspace(keystroke, mode, BackspaceKey::Delete)
@@ -4480,6 +4522,7 @@ fn encode_key_with_backspace(
         "enter" => vec![b'\r'],
         "tab" if modifiers.shift => b"\x1b[Z".to_vec(),
         "tab" => vec![b'\t'],
+        "backspace" if modifiers.control && backspace == BackspaceKey::Backspace => vec![0x7f],
         "backspace" => backspace.bytes().to_vec(),
         "escape" => vec![0x1b],
         _ if modifiers.control => {
@@ -4835,6 +4878,36 @@ mod tests {
         assert_eq!(
             encode_key(&key("alt-enter"), TermMode::default()),
             Some(b"\x1b\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn backspace_sends_what_the_host_says() {
+        use crate::host::Backspace;
+        let sent = |name: &str, backspace| {
+            encode_key_with_backspace(
+                &key(name),
+                TermMode::default(),
+                match backspace {
+                    Backspace::Delete => BackspaceKey::Delete,
+                    Backspace::ControlH => BackspaceKey::Backspace,
+                },
+            )
+        };
+        assert_eq!(sent("backspace", Backspace::Delete), Some(vec![0x7f]));
+        assert_eq!(sent("ctrl-backspace", Backspace::Delete), Some(vec![0x7f]));
+        assert_eq!(
+            sent("alt-backspace", Backspace::Delete),
+            Some(vec![0x1b, 0x7f])
+        );
+        assert_eq!(sent("backspace", Backspace::ControlH), Some(vec![0x08]));
+        assert_eq!(
+            sent("ctrl-backspace", Backspace::ControlH),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            sent("alt-backspace", Backspace::ControlH),
+            Some(vec![0x1b, 0x08])
         );
     }
 

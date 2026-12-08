@@ -33,6 +33,7 @@ mod kubernetes;
 mod lan;
 mod monitor;
 mod netstat;
+mod open_with;
 mod processes;
 mod projects;
 mod quit;

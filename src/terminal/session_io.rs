@@ -29,12 +29,17 @@ impl Default for TerminalConnectionSettings {
     }
 }
 
+fn legacy_serial_backspace() -> BackspaceKey {
+    BackspaceKey::Backspace
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 #[non_exhaustive]
 pub struct SerialDataModes {
     pub receive_hex: bool,
     pub send_hex: bool,
+    #[serde(default = "legacy_serial_backspace")]
     pub backspace: BackspaceKey,
 }
 
@@ -48,9 +53,9 @@ pub struct SerialDataModes {
 #[non_exhaustive]
 pub enum BackspaceKey {
     /// `0x08`, Xshell's Backspace (^H).
-    #[default]
     Backspace,
     /// `0x7F`, the usual Unix terminal erase character (^?).
+    #[default]
     Delete,
     /// `ESC [ 3 ~`, the VT220 Delete key.
     Vt220,
@@ -112,10 +117,24 @@ impl SerialPreferences {
         }
     }
 
-    pub(super) fn current(host_id: &str, cx: &App) -> SerialDataModes {
-        cx.try_global::<Self>()
-            .map(|preferences| preferences.get(host_id))
-            .unwrap_or_default()
+    pub(super) fn current_for_host(
+        host_id: &str,
+        backspace: crate::host::Backspace,
+        cx: &App,
+    ) -> SerialDataModes {
+        if let Some(modes) = cx
+            .try_global::<Self>()
+            .and_then(|preferences| preferences.0.get(host_id).copied())
+        {
+            return modes;
+        }
+        SerialDataModes {
+            backspace: match backspace {
+                crate::host::Backspace::Delete => BackspaceKey::Delete,
+                crate::host::Backspace::ControlH => BackspaceKey::Backspace,
+            },
+            ..SerialDataModes::default()
+        }
     }
 }
 

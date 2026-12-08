@@ -1,9 +1,11 @@
 //! Terminals: local terminals, keys and input, selection, find, clearing,
 //! the font and the size, links, the mouse for programs and their copies.
 
+use std::path::PathBuf;
+
 use crate::support::*;
 use shellrs::app::SnippetShortcut;
-use shellrs::app::{CopyTerminal, DuplicateTerminal, SelectAllTerminal};
+use shellrs::app::{CopyTerminal, DuplicateTerminal, SelectAllTerminal, Shortcut};
 use shellrs::host::SnippetDraft;
 use shellrs::terminal::{MiddleClick, RightClick};
 
@@ -553,8 +555,7 @@ async fn snippet_shortcuts_insert_and_execute_in_local_terminals(cx: &mut TestAp
 
 #[gpui_kit::test]
 async fn mouse_buttons_send_enter_and_paste_with_terminal_encoding(cx: &mut TestAppContext) {
-    let (handle, workspace, factory) =
-        terminal_printing(cx, "\x1b[?1000h\x1b[?1006h\x1b[?2004hready", "ready").await;
+    let (handle, workspace, factory) = terminal_printing(cx, "\x1b[?2004hready", "ready").await;
     cx.update(|cx| {
         let settings = workspace.read(cx).settings().clone();
         settings.update(cx, |store, cx| {
@@ -586,6 +587,132 @@ async fn mouse_buttons_send_enter_and_paste_with_terminal_encoding(cx: &mut Test
     in_frame(cx, handle, |window, _| {
         assert!(window.try_find("popup-menu").is_none());
     });
+}
+
+/// Files dropped on a local terminal paste their paths, as Terminal.app
+/// does (issue #181): each one word to the shell, with a space after each,
+/// as a paste, from which Claude Code reads an image. The terminal takes
+/// the focus, so typing goes on there.
+#[gpui_kit::test]
+async fn files_dropped_on_a_local_terminal_paste_their_paths(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::printing("\x1b[?2004h$ "));
+    let (handle, workspace) = open_running_local_terminal(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx).contains('$')
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("host-search", cx);
+        assert_ne!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+        let position = window.find(("local-terminal", 1_u64)).bounds().center();
+        let paths = gpui_kit::ExternalPaths(
+            vec![
+                PathBuf::from("/Users/me/截图 1.png"),
+                PathBuf::from("/tmp/notes.txt"),
+            ]
+            .into(),
+        );
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+    })
+    .unwrap();
+    let typed = if cfg!(windows) {
+        r#""/Users/me/截图 1.png" /tmp/notes.txt "#
+    } else {
+        r"/Users/me/截图\ 1.png /tmp/notes.txt "
+    };
+    let pasted = format!("\x1b[200~{typed}\x1b[201~");
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == pasted
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find(("local-terminal", 1_u64)).focused(), Some(true));
+    })
+    .unwrap();
+}
+
+/// With only an image on the clipboard, 粘贴 presses Ctrl+V for the program
+/// (issue #181): Claude Code and Codex read the image from the clipboard
+/// themselves. Text still pastes as text.
+#[gpui_kit::test]
+async fn pasting_an_image_presses_ctrl_v_for_the_program(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory.clone()).await;
+    let keys = Shortcut::find("terminal-paste").unwrap().default_keys();
+    let paste = |cx: &mut TestAppContext, item: ClipboardItem| {
+        cx.write_to_clipboard(item);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(keys, cx);
+        })
+        .unwrap();
+    };
+    let image = gpui_kit::Image::from_bytes(gpui_kit::ImageFormat::Png, b"\x89PNG".to_vec());
+    paste(cx, ClipboardItem::new_image(&image));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == "\x16"
+    })
+    .await;
+    paste(cx, ClipboardItem::new_string("ls".into()));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory.written_text() == "\x16ls"
+    })
+    .await;
+}
+
+/// 中键行为 and 右键行为 make way for a program that asked for the mouse:
+/// it hears the middle and the right button, and nothing is pasted and no
+/// menu opens, unless Shift is held, as in xterm (issue #89: herdr's own
+/// menu on its tabs).
+#[gpui_kit::test]
+async fn a_program_that_asked_for_the_mouse_hears_the_middle_and_right_buttons(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace, factory) =
+        terminal_printing(cx, "\x1b[?1000h\x1b[?1006hmouse on", "mouse on").await;
+    cx.update(|cx| {
+        let settings = workspace.read(cx).settings().clone();
+        settings.update(cx, |settings, cx| {
+            settings.update(
+                |settings| settings.terminal_interaction.middle_click = MiddleClick::Paste,
+                cx,
+            )
+        });
+        cx.write_to_clipboard(ClipboardItem::new_string("剪贴板".into()));
+    });
+    let click = |cx: &mut TestAppContext, button: MouseButton, modifiers: gpui_kit::Modifiers| {
+        in_frame(cx, handle, |window, cx| {
+            let cell = cell_center(window, &factory, 2, 0);
+            button_click_at(window, cell, button, modifiers, cx);
+        });
+    };
+
+    click(cx, MouseButton::Middle, gpui_kit::Modifiers::none());
+    take_written(cx, handle, &factory, "\x1b[<1;3;1M\x1b[<1;3;1m").await;
+
+    click(cx, MouseButton::Middle, gpui_kit::Modifiers::shift());
+    take_written(cx, handle, &factory, "剪贴板").await;
+
+    click(cx, MouseButton::Right, gpui_kit::Modifiers::none());
+    take_written(cx, handle, &factory, "\x1b[<2;3;1M\x1b[<2;3;1m").await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("popup-menu").is_none())
+    });
+
+    click(cx, MouseButton::Right, gpui_kit::Modifiers::shift());
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("popup-menu").is_some())
+    });
+    assert_eq!(factory.written_text(), "");
 }
 
 #[cfg(not(target_os = "macos"))]

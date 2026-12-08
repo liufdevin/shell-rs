@@ -1506,13 +1506,13 @@ async fn serial_backspace_sequence_is_remembered_per_host(cx: &mut TestAppContex
         window.click(("terminal", 1_u64), cx);
         window.press("backspace", cx);
     });
-    assert_eq!(*line.writes.lock().unwrap(), vec![vec![0x08]]);
+    assert_eq!(*line.writes.lock().unwrap(), vec![vec![0x7f]]);
     in_frame(cx, handle, |window, cx| {
         window.dispatch_action(
             Box::new(shellrs::app::SetSerialBackspace(
                 shellrs::app::SerialBackspaceChoice {
                     terminal: RemoteTerminalId(1),
-                    key: shellrs::terminal::BackspaceKey::Delete,
+                    key: shellrs::terminal::BackspaceKey::Backspace,
                 },
             )),
             cx,
@@ -1539,7 +1539,7 @@ async fn serial_backspace_sequence_is_remembered_per_host(cx: &mut TestAppContex
     });
     assert_eq!(
         *line.writes.lock().unwrap(),
-        vec![vec![0x08], vec![0x7f], b"\x1b[3~".to_vec()]
+        vec![vec![0x7f], vec![0x08], b"\x1b[3~".to_vec()]
     );
     cx.update(|cx| {
         let workspace = workspace.read(cx);

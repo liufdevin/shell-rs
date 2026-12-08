@@ -757,6 +757,10 @@ fn checked_host(
     if let Some(host) = old {
         draft.terminal_encoding = host.terminal_encoding;
     }
+    draft.legacy_algorithms = old
+        .filter(|_| draft.protocol.is_ssh())
+        .is_some_and(|old| old.legacy_algorithms);
+    draft.backspace = old.map_or(shellrs_hosts::Backspace::Delete, |old| old.backspace);
     if draft.group.is_some_and(|group| data.group(group).is_none()) {
         return Err(StoreError::GroupNotFound);
     }
@@ -1013,6 +1017,7 @@ impl From<Change> for ChangeKind {
             | Change::HostOs
             | Change::SidebarTool
             | Change::SyncBrowsing
+            | Change::LegacyServer
             | Change::TimestampPreference
             | Change::SerialAssistant
             | Change::NewSnippet

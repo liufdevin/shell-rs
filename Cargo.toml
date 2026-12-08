@@ -43,24 +43,37 @@ resolver = "3"
 shellrs-translate = { path = "crates/shellrs-translate" }
 tempfile = "3"
 gpui-kit = { version = "0.11.0", features = [
-    # The built-in editor's syntax highlighting, for what servers hold most:
-    # `tree-sitter` itself brings JSON. Each grammar is compiled C, so the
-    # list stays short.
+    # The built-in editor's syntax highlighting (`tree-sitter` itself brings JSON).
     "tree-sitter",
     "tree-sitter-bash",
+    "tree-sitter-c",
+    "tree-sitter-cmake",
+    "tree-sitter-cpp",
+    "tree-sitter-csharp",
     "tree-sitter-css",
     "tree-sitter-diff",
     "tree-sitter-go",
+    "tree-sitter-graphql",
     "tree-sitter-html",
+    "tree-sitter-java",
     "tree-sitter-javascript",
+    "tree-sitter-kotlin",
     "tree-sitter-lua",
     "tree-sitter-make",
     "tree-sitter-markdown",
     "tree-sitter-php",
+    "tree-sitter-proto",
     "tree-sitter-python",
+    "tree-sitter-ruby",
+    "tree-sitter-rust",
+    "tree-sitter-scala",
     "tree-sitter-sql",
+    "tree-sitter-swift",
     "tree-sitter-toml",
+    "tree-sitter-tsx",
+    "tree-sitter-typescript",
     "tree-sitter-yaml",
+    "tree-sitter-zig",
 ] }
 # Highlighters gpui-kit has none of, for servers' configuration files
 # (`src/editor/languages.rs`).

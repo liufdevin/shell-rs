@@ -19,6 +19,7 @@ mod follow;
 mod forwards;
 mod front;
 mod imports;
+mod legacy;
 mod links;
 mod local_terminal_options;
 mod local_terminal_window;

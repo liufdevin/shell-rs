@@ -40,6 +40,7 @@ use crate::terminal::{
 use crate::update::{build_info, platform};
 
 use super::background_images::{BackgroundImagesEditor, background_group};
+use super::external_editor_editor::{ExternalEditorEditor, external_editor_field};
 use super::highlight_rules::HighlightRulesEditor;
 use super::local_shell_editor::{LocalShellEditor, local_shell_field};
 use super::shortcuts_editor::{ShortcutsEditor, shortcut_groups};
@@ -86,6 +87,8 @@ pub struct SettingsPanel {
     shortcuts: Entity<ShortcutsEditor>,
     /// 终端 › 本地终端's field, with the shells installed here.
     local_shell: Entity<LocalShellEditor>,
+    /// SFTP › 打开文件's field.
+    external_editor: Entity<ExternalEditorEditor>,
     /// The monospace families to choose the terminal font from; empty until
     /// the scan in the background comes back.
     font_families: &'static [SharedString],
@@ -99,7 +102,7 @@ pub struct SettingsPanel {
     restarts: u64,
     focus_handle: FocusHandle,
     tab_group: Option<WeakEntity<TabGroup>>,
-    _subscriptions: [Subscription; 9],
+    _subscriptions: [Subscription; 10],
     _font_scan: Task<()>,
     _lock_subscription: Option<Subscription>,
 }
@@ -120,6 +123,7 @@ impl SettingsPanel {
             cx.new(|cx| TerminalTabAppearanceEditor::new(store.clone(), window, cx));
         let shortcuts = cx.new(|cx| ShortcutsEditor::new(store.clone(), window, cx));
         let local_shell = cx.new(|cx| LocalShellEditor::new(store.clone(), cmder, window, cx));
+        let external_editor = cx.new(|cx| ExternalEditorEditor::new(store.clone(), window, cx));
         let flashing_driver_check = cx.new(|_| crate::flashing::DriverCheck::default());
         let rk_flashing_driver_check = cx.new(|_| crate::rk_flashing::DriverCheck::default());
         let subscriptions = [
@@ -128,6 +132,7 @@ impl SettingsPanel {
             cx.observe(&background_images, |_, _, cx| cx.notify()),
             cx.observe(&shortcuts, |_, _, cx| cx.notify()),
             cx.observe(&local_shell, |_, _, cx| cx.notify()),
+            cx.observe(&external_editor, |_, _, cx| cx.notify()),
             cx.observe(&integration, |_, _, cx| cx.notify()),
             cx.observe(&sync, |_, _, cx| cx.notify()),
             cx.observe(&flashing_driver_check, |_, _, cx| cx.notify()),
@@ -168,6 +173,7 @@ impl SettingsPanel {
             terminal_tab_appearance,
             shortcuts,
             local_shell,
+            external_editor,
             font_families: &[],
             interface_font_families: &[],
             shown_category: Rc::default(),
@@ -913,6 +919,11 @@ const FILE_ICON_PREVIEW: &[(&str, FileIconKind)] = &[
 /// file lists' icons and how they look.
 fn sftp_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
     let (follow_reader, follow_writer) = (panel.store.clone(), panel.store.clone());
+    let (editor, reset, editor_store) = (
+        panel.external_editor.clone(),
+        panel.external_editor.clone(),
+        panel.store.clone(),
+    );
     vec![
         SettingGroup::new()
             .title(t!("settings.sftp.transfers"))
@@ -922,6 +933,31 @@ fn sftp_groups(panel: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
             )
             .description(t!("settings.sftp.parallel_description"))
             .keywords(keywords(t!("settings.sftp.parallel_keywords")))]),
+        // The row stacks, so a path with its arguments has the page's width.
+        SettingGroup::new()
+            .title(t!("settings.sftp.open_files"))
+            .items([SettingItem::new(
+                t!("settings.external_editor.title"),
+                SettingField::render(move |options, _, cx| {
+                    external_editor_field(&editor, options, cx)
+                })
+                .on_reset(
+                    move |cx| {
+                        editor_store
+                            .read(cx)
+                            .settings()
+                            .external_editor
+                            .command
+                            .is_some()
+                    },
+                    move |window, cx| {
+                        reset.update(cx, |editor, cx| editor.choose(None, window, cx));
+                    },
+                ),
+            )
+            .description(t!("settings.external_editor.description"))
+            .layout(Axis::Vertical)
+            .keywords(keywords(t!("settings.external_editor.keywords")))]),
         SettingGroup::new()
             .title(t!("settings.sftp.file_sidebar"))
             .items([SettingItem::new(

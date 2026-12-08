@@ -4,6 +4,7 @@ mod app_theme;
 mod apply;
 mod assistant_page;
 mod background_images;
+mod external_editor_editor;
 mod highlight_rules;
 mod local_shell_editor;
 mod model;

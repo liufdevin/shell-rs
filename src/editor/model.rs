@@ -31,6 +31,8 @@ pub fn language_for(path: &str) -> &'static str {
     let folders: Vec<String> = components.map(str::to_ascii_lowercase).collect();
     match name.as_str() {
         "makefile" | "gnumakefile" => return "make",
+        "cmakelists.txt" => return "cmake",
+        "gemfile" | "rakefile" => return "ruby",
         ".bashrc" | ".bash_profile" | ".bash_aliases" | ".bash_logout" | ".profile" | ".zshrc"
         | ".zprofile" | ".envrc" => return "bash",
         "pipfile" | "cargo.lock" => return "toml",
@@ -52,20 +54,35 @@ pub fn language_for(path: &str) -> &'static str {
     };
     match extension {
         "sh" | "bash" | "zsh" | "ksh" | "env" => "bash",
+        "c" | "h" => "c",
+        "cpp" | "cc" | "cxx" | "hpp" | "hh" | "hxx" | "inl" => "cpp",
+        "cmake" => "cmake",
+        "cs" => "csharp",
         "yml" | "yaml" => "yaml",
         "toml" => "toml",
         "json" | "jsonc" => "json",
         "py" | "pyi" | "pyw" => "python",
+        "java" => "java",
         "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "kt" | "kts" => "kotlin",
         "html" | "htm" => "html",
         "css" | "scss" => "css",
         "md" | "markdown" => "markdown",
         "sql" => "sql",
         "php" | "phtml" => "php",
+        "proto" => "proto",
+        "rb" => "ruby",
+        "rs" => "rust",
+        "scala" | "sc" => "scala",
+        "swift" => "swift",
         "go" => "go",
+        "graphql" | "gql" => "graphql",
         "lua" => "lua",
         "mk" | "mak" => "make",
         "diff" | "patch" => "diff",
+        "zig" => "zig",
         "xml" | "xsd" | "xsl" | "xslt" | "svg" | "wsdl" => "xml",
         "properties" => "properties",
         // INI's, and systemd's units and yum's repositories, which are.
@@ -89,7 +106,8 @@ pub fn indentation(language: &str, text: &str) -> TabSize {
     }
     let hard_tabs = language == "make" || tabs > spaces;
     let tab_size = match language {
-        "yaml" | "json" | "html" | "css" | "javascript" | "lua" => 2,
+        "yaml" | "json" | "html" | "css" | "javascript" | "typescript" | "tsx" | "lua" | "ruby"
+        | "proto" | "graphql" => 2,
         _ => 4,
     };
     TabSize {
@@ -132,9 +150,24 @@ mod tests {
             ("deploy.SH", "bash"),
             (".bashrc", "bash"),
             ("Makefile", "make"),
+            ("CMakeLists.txt", "cmake"),
             ("rules.mk", "make"),
             ("package.json", "json"),
             ("app.py", "python"),
+            ("Main.java", "java"),
+            ("driver.c", "c"),
+            ("driver.h", "c"),
+            ("engine.cpp", "cpp"),
+            ("engine.hpp", "cpp"),
+            ("lib.rs", "rust"),
+            ("app.ts", "typescript"),
+            ("App.tsx", "tsx"),
+            ("Main.kt", "kotlin"),
+            ("service.proto", "proto"),
+            ("Program.cs", "csharp"),
+            ("Gemfile", "ruby"),
+            ("main.swift", "swift"),
+            ("main.zig", "zig"),
             ("README.md", "markdown"),
             ("init.sql", "sql"),
             ("fix.patch", "diff"),
@@ -185,20 +218,35 @@ mod tests {
         let registry = LanguageRegistry::singleton();
         for name in [
             "bash",
+            "c",
+            "cmake",
+            "cpp",
+            "csharp",
             "yaml",
             "toml",
             "json",
             "python",
+            "java",
             "javascript",
+            "typescript",
+            "tsx",
+            "kotlin",
             "html",
             "css",
             "markdown",
             "sql",
             "php",
+            "proto",
+            "ruby",
+            "rust",
+            "scala",
+            "swift",
             "go",
+            "graphql",
             "lua",
             "make",
             "diff",
+            "zig",
         ]
         .into_iter()
         .chain(super::super::languages::ADDED)
@@ -222,6 +270,16 @@ mod tests {
         register_languages();
         let theme = HighlightTheme::default_light();
         for (language, text, styled) in [
+            (
+                "java",
+                "// greeting\npublic class Main {\n    public static void main(String[] args) {\n        System.out.println(\"hello\");\n    }\n}\n",
+                ["// greeting", "public", "class", "String", "\"hello\""].as_slice(),
+            ),
+            (
+                "c",
+                "/* init */\n#include <stdio.h>\nint main(void) { return 0; }\n",
+                ["/* init */", "int", "return", "0"].as_slice(),
+            ),
             (
                 "xml",
                 "<?xml version=\"1.0\"?>\n<project id=\"a\"><!-- note --></project>\n",

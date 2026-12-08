@@ -1008,6 +1008,35 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_keeps_old_algorithms_allowed_and_backspace() {
+        let (mut store, web, _) = store();
+        let allowing = store
+            .host(web)
+            .unwrap()
+            .draft()
+            .with_legacy_algorithms(true)
+            .with_backspace(crate::host::Backspace::ControlH);
+        store.update_unnotified(web, allowing);
+        let plan = plan_host(
+            fields(serde_json::json!({ "name": "web-01", "port": 2222 })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        assert!(plan.draft.legacy_algorithms);
+        assert_eq!(plan.draft.backspace, crate::host::Backspace::ControlH);
+        let plan = plan_host(
+            fields(serde_json::json!({ "protocol": "telnet" })),
+            Some(web),
+            &store,
+        )
+        .unwrap();
+        let valid = plan.draft.validated().unwrap();
+        assert!(!valid.legacy_algorithms);
+        assert_eq!(valid.backspace, crate::host::Backspace::Delete);
+    }
+
+    #[test]
     fn a_host_with_no_name_uses_its_address() {
         let (store, web, _) = store();
         for json in [

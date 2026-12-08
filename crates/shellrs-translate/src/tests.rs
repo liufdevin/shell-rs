@@ -256,6 +256,55 @@ fn long_documents_stay_under_the_request_limit_and_preserve_utf8() {
     assert!(parts.iter().all(DocumentPart::is_translatable));
 }
 
+struct TrimmingLineTranslator;
+
+impl Translator for TrimmingLineTranslator {
+    fn translate(&self, text: &str, _: &Settings, _: &Credentials) -> Result<Translation, Error> {
+        // Mimics providers like Baidu that trim surrounding newlines and strip
+        // blank lines between paragraphs.
+        let lines: Vec<String> = text
+            .trim()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .map(|line| format!("译:{line}"))
+            .collect();
+        Ok(Translation::new(lines.join("\n")))
+    }
+}
+
+#[test]
+fn translate_document_part_preserves_chunk_and_paragraph_breaks() {
+    let text = "First paragraph.\r\n\r\nSecond line.\r\n\r\n```sh\r\necho hello\r\n```\r\n\r\nThird paragraph.\r\n";
+    let parts = document_parts_with_limit(text, 64);
+    let config = settings(Provider::Baidu);
+    let credentials = Credentials::new("app".into(), "secret".into());
+    let output: String = parts
+        .iter()
+        .map(|part| {
+            translate_document_part(&TrimmingLineTranslator, part, &config, &credentials).unwrap()
+        })
+        .collect();
+    assert_eq!(
+        output,
+        "译:First paragraph.\n\n译:Second line.\n\n```sh\necho hello\n```\n\n译:Third paragraph.\n"
+    );
+}
+
+#[test]
+fn translate_document_part_skips_blank_only_parts_without_failing() {
+    let text = "```sh\necho hi\n```\n\n\n";
+    let parts = document_parts(text);
+    let config = settings(Provider::GoogleWeb);
+    let credentials = Credentials::new(String::new(), String::new());
+    let output: String = parts
+        .iter()
+        .map(|part| {
+            translate_document_part(&TrimmingLineTranslator, part, &config, &credentials).unwrap()
+        })
+        .collect();
+    assert_eq!(output, text);
+}
+
 #[test]
 #[ignore = "contacts public translation endpoints with synthetic text"]
 fn live_keyless_services_translate_synthetic_text() {

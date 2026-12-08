@@ -1,6 +1,6 @@
 use super::{
-    ExplorerId, FileLocation, FilePane, FilePaneEvent, LoadIntent, PaneSide, QueueId, QueueState,
-    Removal, SftpPaneLayout, TransferIndicator, TransferJob, TransferQueue,
+    ExplorerId, ExternalEditor, FileLocation, FilePane, FilePaneEvent, LoadIntent, PaneSide,
+    QueueId, QueueState, Removal, SftpPaneLayout, TransferIndicator, TransferJob, TransferQueue,
     file_edit::{Opening, PendingFile},
     find_window::{FIND_REQUESTS, FindWindow},
     pane_operations::PendingOperation,
@@ -17,7 +17,7 @@ use crate::{
     host::{BookmarkSide, ConnectionState, Host, HostId, HostLogin, HostStore},
     i18n::t,
     sftp::{
-        DownloadRequest, RemotePath, SftpCommand, SftpEvent, SftpRoute,
+        DownloadRequest, OpenWith, RemotePath, SftpCommand, SftpEvent, SftpRoute,
         SharedLocalDirectoryProvider, SharedSftpTransportProvider, TextFile, TransferDirection,
         TransferPhase, TransferQuestion, UploadRequest, describe_sftp_error,
     },
@@ -47,6 +47,9 @@ static NEXT_GENERATION: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone, Debug)]
 pub enum ExplorerPanelEvent {
     Activated(ExplorerId),
+    /// The login failed on a server of old algorithms only, which the
+    /// tab's login did not offer (issue #4).
+    NeedsLegacyAlgorithms(ExplorerId, HostId),
     Closed(ExplorerId, HostId),
     StateChanged(ExplorerId, HostId),
     /// What the window's status line says for this tab changed without the
@@ -55,6 +58,20 @@ pub enum ExplorerPanelEvent {
     PromptRequested(ExplorerId, HostId, u64, ConnectionPrompt),
     /// A file was read for the editor and can be edited.
     EditFile(ExplorerId, FileLocation, Rc<TextFile>),
+    /// A remote file open with a program here needs the user: told in the
+    /// tab already, and in the system's notifications while the window is
+    /// away, as the user is in that program.
+    CopyNotice(ExplorerId, CopyNotice),
+}
+
+/// What a remote file open with a program here needs the user for: its save
+/// could not be written back, met a change on the server, or waits for the
+/// connection. Worded already; `path` is the file on the server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyNotice {
+    pub path: String,
+    pub title: String,
+    pub body: String,
 }
 pub struct ExplorerPanel {
     id: ExplorerId,
@@ -63,6 +80,9 @@ pub struct ExplorerPanel {
     /// logs in, and in again, as it was then too. Editing or deleting the
     /// host leaves the tab alone.
     host: Host,
+    /// The remote files open with programs on this computer, written back
+    /// as the programs save them (issue #168).
+    pub(super) external_copies: super::external_open::ExternalCopies,
     generation: u64,
     endpoint: String,
     pub(super) store: Entity<HostStore>,
@@ -291,6 +311,7 @@ impl ExplorerPanel {
             id,
             host_id,
             host,
+            external_copies: Default::default(),
             generation: NEXT_GENERATION.fetch_add(1, Ordering::Relaxed),
             endpoint,
             store,
@@ -619,6 +640,7 @@ impl ExplorerPanel {
             }
             SftpEvent::Connected { home } => {
                 self.state = ConnectionState::Connected;
+                self.copies_reconnected();
                 let first = self.remote.read(cx).home().is_empty();
                 self.remote
                     .update(cx, |pane, _| pane.set_home(home.to_string()));
@@ -647,6 +669,10 @@ impl ExplorerPanel {
                     .update(cx, |pane, cx| pane.disconnected(message, cx));
                 cx.emit(ExplorerPanelEvent::StateChanged(self.id, self.host_id));
             }
+            SftpEvent::NeedsLegacyAlgorithms => cx.emit(ExplorerPanelEvent::NeedsLegacyAlgorithms(
+                self.id,
+                self.host_id,
+            )),
             SftpEvent::Prompt(prompt) => cx.emit(ExplorerPanelEvent::PromptRequested(
                 self.id,
                 self.host_id,
@@ -669,6 +695,9 @@ impl ExplorerPanel {
             }
             SftpEvent::BytesRead { request_id, result } => {
                 self.finish_bytes_read(request_id, result)
+            }
+            SftpEvent::FileFetched { request_id, result } => {
+                self.finish_file_fetch(request_id, result)
             }
             SftpEvent::Progress(progress) => {
                 let complete = progress.phase() == TransferPhase::Completed;
@@ -870,7 +899,7 @@ impl ExplorerPanel {
                     {
                         ExplorerCommand::Preview { remote, path }
                     } else {
-                        ExplorerCommand::Edit { remote, path }
+                        ExplorerCommand::OpenFile { remote, path }
                     };
                     self.dispatch.dispatch_explorer_action(
                         &ExplorerAction::new(self.id, command),
@@ -883,6 +912,27 @@ impl ExplorerPanel {
                 if let Some(location) = self.edit_target(*remote, path.as_deref(), cx) {
                     self.open_file(location, Opening::Edit, window, cx);
                 }
+            }
+            ExplorerCommand::OpenFile { remote, path } => {
+                if let Some(location) = self.edit_target(*remote, path.as_deref(), cx) {
+                    self.open_file(location, Opening::Open, window, cx);
+                }
+            }
+            ExplorerCommand::OpenWithDefault { remote, path } => {
+                if let Some(location) = self.edit_target(*remote, path.as_deref(), cx) {
+                    self.open_outside(location, OpenWith::Default, window, cx);
+                }
+            }
+            ExplorerCommand::EditExternally { remote, path } => {
+                let editor = ExternalEditor::current(cx).open_with();
+                if let Some(location) = self.edit_target(*remote, path.as_deref(), cx)
+                    && let Some(editor) = editor
+                {
+                    self.open_outside(location, editor, window, cx);
+                }
+            }
+            ExplorerCommand::ResolveCopyConflict { path, overwrite } => {
+                self.resolve_copy_conflict(path, *overwrite, window, cx);
             }
             ExplorerCommand::Preview { remote, path } => {
                 if let Some((location, kind)) = self.preview_target(*remote, path.as_deref(), cx) {
@@ -1250,6 +1300,9 @@ fn needs_connection(command: &ExplorerCommand) -> bool {
         | C::Open { remote }
         | C::Edit { remote, .. }
         | C::Preview { remote, .. }
+        | C::OpenFile { remote, .. }
+        | C::OpenWithDefault { remote, .. }
+        | C::EditExternally { remote, .. }
         | C::OpenDirectory { remote }
         | C::Delete { remote }
         | C::Rename { remote }

@@ -31,9 +31,9 @@ use crate::secrets::SecretRef;
 
 use super::secret_fields::SecretFields;
 use super::{
-    AuthKind, COMMON_BAUD_RATES, Credential, CredentialId, CredentialKind, DEFAULT_USER, DataBits,
-    ErrorMessage as _, FlowControl, GroupId, Host, HostDraft, HostDraftError, HostId, HostLogin,
-    HostLoginExt, HostStore, KindLabel as _, Parity, Protocol, ProtocolKind, ProxyKind,
+    AuthKind, Backspace, COMMON_BAUD_RATES, Credential, CredentialId, CredentialKind, DEFAULT_USER,
+    DataBits, ErrorMessage as _, FlowControl, GroupId, Host, HostDraft, HostDraftError, HostId,
+    HostLogin, HostLoginExt, HostStore, KindLabel as _, Parity, Protocol, ProtocolKind, ProxyKind,
     ProxySettings, Route, SSH_PORT, SerialLine, SerialSettings, StopBits, TELNET_PORT,
     TelnetSettings, TerminalEncoding, credential_summary, group_options,
 };
@@ -276,6 +276,11 @@ pub struct HostForm {
     auto_reconnect: bool,
     reconnect_delay: Entity<InputState>,
     terminal_encoding: Entity<SelectState<Vec<SharedString>>>,
+    advanced_open: bool,
+    /// 允许旧算法: an SSH host also offers the old algorithms (issue #4).
+    legacy_algorithms: bool,
+    /// 退格键发送: DEL or Ctrl+H (issue #102).
+    backspace: Entity<SelectState<Vec<SharedString>>>,
     serial_linux_shell: bool,
     serial_shell_expanded: bool,
     serial_dtr: bool,
@@ -434,6 +439,19 @@ impl HostForm {
             TerminalEncoding::ALL
                 .iter()
                 .position(|encoding| *encoding == draft.terminal_encoding),
+            window,
+            cx,
+        );
+        let backspace = choice(
+            Backspace::ALL
+                .map(|key| match key {
+                    Backspace::Delete => t!("host.dialog.backspace_delete"),
+                    Backspace::ControlH => t!("host.dialog.backspace_control_h"),
+                })
+                .to_vec(),
+            Backspace::ALL
+                .iter()
+                .position(|key| *key == draft.backspace),
             window,
             cx,
         );
@@ -775,6 +793,9 @@ impl HostForm {
             auto_reconnect: draft.auto_reconnect,
             reconnect_delay,
             terminal_encoding,
+            advanced_open: draft.legacy_algorithms || draft.backspace != Backspace::Delete,
+            legacy_algorithms: draft.legacy_algorithms,
+            backspace,
             serial_linux_shell: draft
                 .protocol
                 .serial()
@@ -977,6 +998,8 @@ impl HostForm {
             .selected_index(cx)
             .and_then(|index| TerminalEncoding::ALL.get(index.row).copied())
             .unwrap_or_default();
+        draft.legacy_algorithms = self.committed_legacy_algorithms();
+        draft.backspace = self.committed_backspace(cx);
         draft.log_enabled = self.log_enabled;
         draft.log_directory = self
             .log_directory
@@ -1296,18 +1319,20 @@ impl HostForm {
                 let credential = self
                     .selected_credential(cx)
                     .ok_or_else(|| t!("host.dialog.choose_credential"))?;
-                LoginTest::saved(
-                    HostLogin::with_credential(host, port, credential).with_route(route_login),
-                )
+                LoginTest::saved(HostLogin {
+                    legacy_algorithms: self.committed_legacy_algorithms(),
+                    ..HostLogin::with_credential(host, port, credential).with_route(route_login)
+                })
             }
             Some(auth) => {
                 let user = self.user.read(cx).value().trim().to_string();
                 if user.is_empty() {
                     return Err(t!("host.dialog.enter_user"));
                 }
-                let mut request = LoginTest::typed(
-                    HostLogin::manual(host, port, user, auth).with_route(route_login),
-                );
+                let mut request = LoginTest::typed(HostLogin {
+                    legacy_algorithms: self.committed_legacy_algorithms(),
+                    ..HostLogin::manual(host, port, user, auth).with_route(route_login)
+                });
                 // Only what the chosen way uses, which is also what the form
                 // shows.
                 let password = self.fields.read(cx).password(cx);
@@ -1321,6 +1346,82 @@ impl HostForm {
             Route::Proxy(_) => request.with_proxy_password(self.proxy_secret.read(cx).password(cx)),
             _ => request,
         })
+    }
+
+    /// Whether the form has an SSH host offer the old algorithms: never a
+    /// 临时连接's, which has no 高级设置.
+    fn committed_legacy_algorithms(&self) -> bool {
+        self.legacy_algorithms && !self.temporary && self.protocol == ProtocolKind::Ssh
+    }
+
+    /// What the form has Backspace send: DEL for a 临时连接, which has no
+    /// 高级设置.
+    fn committed_backspace(&self, cx: &App) -> Backspace {
+        if self.temporary {
+            return Backspace::Delete;
+        }
+        self.backspace
+            .read(cx)
+            .selected_index(cx)
+            .and_then(|ix| Backspace::ALL.get(ix.row).copied())
+            .unwrap_or_default()
+    }
+
+    fn advanced_field(&self, cx: &mut Context<Self>) -> Field {
+        let muted = cx.theme().muted_foreground;
+        let open = self.advanced_open;
+        let body = v_flex()
+            .id("host-advanced-body")
+            .test_support()
+            .w_full()
+            .mt_2()
+            .gap_3()
+            .when(self.protocol == ProtocolKind::Ssh, |body| {
+                body.child(
+                    Checkbox::new("host-legacy-algorithms")
+                        .label(t!("host.dialog.legacy_algorithms"))
+                        .checked(self.legacy_algorithms)
+                        .small()
+                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                            this.legacy_algorithms = *checked;
+                            cx.notify();
+                        }))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .child(t!("host.dialog.legacy_algorithms_note")),
+                        ),
+                )
+            })
+            .child(
+                Form::new().child(
+                    Field::new()
+                        .label(t!("host.dialog.backspace"))
+                        .child(Select::new(&self.backspace).id("host-backspace").small())
+                        .description(t!("host.dialog.backspace_note")),
+                ),
+            );
+        Field::new().col_span(4).label_indent(false).child(
+            Collapsible::new()
+                .open(open)
+                .child(
+                    Button::new("host-advanced")
+                        .small()
+                        .ghost()
+                        .label(t!("host.dialog.advanced"))
+                        .icon(if open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.advanced_open = !this.advanced_open;
+                            cx.notify();
+                        })),
+                )
+                .content(body),
+        )
     }
 
     /// The way to the Telnet host the form describes, or why there is
@@ -2538,6 +2639,7 @@ impl Render for HostForm {
                             .child(Textarea::new(&self.notes).text_sm()),
                     ),
             )
+            .child(self.advanced_field(cx))
         };
         v_flex()
             .gap_2()

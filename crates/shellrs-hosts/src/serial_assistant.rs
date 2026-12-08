@@ -287,7 +287,7 @@ mod tests {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute_batch(
-                "ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE serial_assistants; DROP TABLE ai_providers; PRAGMA user_version = 27;",
+                "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE legacy_servers; DROP TABLE serial_assistants; DROP TABLE ai_providers; PRAGMA user_version = 27;",
             )
             .unwrap();
         drop(connection);

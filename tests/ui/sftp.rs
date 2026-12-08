@@ -255,7 +255,7 @@ async fn sftp_panes_swap_sides_and_keep_their_widths(cx: &mut TestAppContext) {
         let label = dropdown_value(
             window
                 .within("settings")
-                .within("group-2")
+                .within("group-3")
                 .within("item-0")
                 .find("btn")
                 .label(),
@@ -639,11 +639,11 @@ async fn sftp_lists_show_color_icons_until_monochrome_is_chosen(cx: &mut TestApp
         window.within("settings").click("0-2", cx)
     });
     in_frame(cx, handle, |window, _| {
-        // 传输 first, then 文件侧栏, then 文件列表 with the icons.
+        // 传输 first, then 打开文件 and 文件侧栏, then 文件列表 with the icons.
         let icon_style = dropdown_value(
             window
                 .within("settings")
-                .within("group-2")
+                .within("group-3")
                 .within("item-1")
                 .find("btn")
                 .label(),
@@ -3336,4 +3336,77 @@ async fn sftp_dragging_a_column_title_moves_the_column(cx: &mut TestAppContext) 
         );
     });
     assert_eq!(titles(cx), ["名称", "修改时间", "类型", "大小"]);
+}
+
+#[derive(Default)]
+struct OldSftpServer {
+    offered: Mutex<Vec<bool>>,
+}
+
+impl SftpTransportProvider for OldSftpServer {
+    fn create(&self, login: &HostLogin, _: SftpRoute) -> Box<dyn SftpTransport> {
+        self.offered.lock().unwrap().push(login.legacy_algorithms);
+        Box::new(OldSftpLogin(login.legacy_algorithms))
+    }
+}
+
+struct OldSftpLogin(bool);
+
+impl SftpTransport for OldSftpLogin {
+    fn run(
+        self: Box<Self>,
+        commands: async_channel::Receiver<SftpCommand>,
+        events: async_channel::Sender<SftpEvent>,
+    ) -> anyhow::Result<()> {
+        if self.0 {
+            events.send_blocking(SftpEvent::Connected {
+                home: RemotePath::new("/root")?,
+            })?;
+        } else {
+            events.send_blocking(SftpEvent::NeedsLegacyAlgorithms)?;
+            events.send_blocking(SftpEvent::Disconnected(
+                "服务器只支持旧的加密算法 aes128-cbc".into(),
+            ))?;
+        }
+        while commands.recv_blocking().is_ok() {}
+        Ok(())
+    }
+}
+
+#[gpui_kit::test]
+async fn an_sftp_tab_of_old_algorithms_opens_again_once_they_are_allowed(cx: &mut TestAppContext) {
+    let server = Arc::new(OldSftpServer::default());
+    let (handle, workspace) =
+        open_workspace_with_services(cx, server.clone(), FakeLocalDirectory::default());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.dispatch_action(Box::new(OpenExplorer(HostId(DB_01))), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.notifications(cx).len() == 1
+    })
+    .await;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(
+            Box::new(AllowLegacyAlgorithmsInExplorer(ExplorerId(SFTP_TAB))),
+            cx,
+        );
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.find("status-connection").label() == Some("已连接 db-01")
+            && window.notifications(cx).is_empty()
+    })
+    .await;
+    assert_eq!(*server.offered.lock().unwrap(), [false, true]);
+    workspace.read_with(cx, |workspace, cx| {
+        assert!(workspace.explorer(ExplorerId(SFTP_TAB)).is_none());
+        assert!(workspace.explorer(ExplorerId(SFTP_TAB + 1)).is_some());
+        let store = workspace.store().read(cx);
+        assert!(store.host(HostId(DB_01)).unwrap().legacy_algorithms);
+    });
 }

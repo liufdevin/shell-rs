@@ -296,6 +296,27 @@ host.dialog.no_group:
 host.dialog.notes:
   zh-CN: 备注
   en: Notes
+host.dialog.advanced:
+  zh-CN: 高级设置
+  en: Advanced
+host.dialog.legacy_algorithms:
+  zh-CN: 允许旧算法
+  en: Allow old algorithms
+host.dialog.legacy_algorithms_note:
+  zh-CN: 服务器只支持旧的加密或密钥交换算法（如 aes128-cbc、diffie-hellman-group1-sha1）时才需要。
+  en: Needed only when the server supports nothing but old ciphers or key exchanges, such as aes128-cbc or diffie-hellman-group1-sha1.
+host.dialog.backspace:
+  zh-CN: 退格键发送
+  en: Backspace sends
+host.dialog.backspace_note:
+  zh-CN: 按退格键删不了字时（如有些交换机），改成 Ctrl+H。
+  en: If Backspace doesn’t delete, as on some switches, choose Ctrl+H.
+host.dialog.backspace_delete:
+  zh-CN: DEL（默认）
+  en: DEL (default)
+host.dialog.backspace_control_h:
+  zh-CN: Ctrl+H
+  en: Ctrl+H
 host.dialog.log_file:
   zh-CN: 自动保存连接日志
   en: Automatically save connection log
@@ -705,6 +726,9 @@ host.store.not_saved.host_os:
 host.store.not_saved.sync_browsing:
   zh-CN: 无法保存同步浏览设置：%{error}
   en: "Couldn’t save sync browsing: %{error}"
+host.store.not_saved.legacy_server:
+  zh-CN: 这个地址「允许旧算法」未能保存到本地数据库，下次连接还要再允许一次：%{error}
+  en: "Couldn’t save “Allow old algorithms” for this address to the local database, so it’s needed again next time: %{error}"
 host.store.not_saved.sidebar_tool:
   zh-CN: 记录主机的右侧栏未能保存到本地数据库：%{error}
   en: "Couldn’t save the host’s right sidebar to the local database: %{error}"

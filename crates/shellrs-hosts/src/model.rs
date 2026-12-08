@@ -365,6 +365,12 @@ pub struct Host {
     pub terminal_encoding: crate::TerminalEncoding,
     pub monitor: crate::MonitorSettings,
     pub device_logs: crate::DeviceLogSettings,
+    /// 允许旧算法: an SSH host also offers its server the old ciphers and
+    /// key exchanges OpenSSH has dropped, last (issue #4). Never another
+    /// host.
+    pub legacy_algorithms: bool,
+    /// What the Backspace key sends in its terminal.
+    pub backspace: Backspace,
     /// Order among hosts in the same group.
     pub sort_order: i64,
     /// Detected on every successful connection and persisted, so the tree can
@@ -408,6 +414,8 @@ impl Host {
             terminal_encoding: draft.terminal_encoding,
             monitor: draft.monitor,
             device_logs: draft.device_logs,
+            legacy_algorithms: draft.legacy_algorithms,
+            backspace: draft.backspace,
             sort_order: 0,
             os: None,
             sidebar_tool: None,
@@ -472,6 +480,44 @@ impl Host {
             terminal_encoding: self.terminal_encoding,
             monitor: self.monitor.clone(),
             device_logs: self.device_logs.clone(),
+            legacy_algorithms: self.legacy_algorithms,
+            backspace: self.backspace,
+        }
+    }
+}
+
+/// What the Backspace key sends in a host's terminal: DEL, as most
+/// terminals do, or Ctrl+H, which some network devices want (an H3C switch
+/// reached with old algorithms, issue #102).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Backspace {
+    #[default]
+    Delete,
+    ControlH,
+}
+
+impl Backspace {
+    pub const ALL: [Backspace; 2] = [Backspace::Delete, Backspace::ControlH];
+
+    /// How the database and sync spell it.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Delete => "delete",
+            Self::ControlH => "control-h",
+        }
+    }
+
+    pub fn from_stored(text: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|backspace| backspace.as_str() == text)
+    }
+
+    /// The byte the key sends.
+    pub fn byte(self) -> u8 {
+        match self {
+            Self::Delete => 0x7f,
+            Self::ControlH => 0x08,
         }
     }
 }
@@ -549,6 +595,10 @@ pub struct HostDraft {
     pub terminal_encoding: crate::TerminalEncoding,
     pub monitor: crate::MonitorSettings,
     pub device_logs: crate::DeviceLogSettings,
+    /// See [`Host::legacy_algorithms`].
+    pub legacy_algorithms: bool,
+    /// See [`Host::backspace`].
+    pub backspace: Backspace,
 }
 
 impl HostDraft {
@@ -583,6 +633,8 @@ impl HostDraft {
             terminal_encoding: crate::TerminalEncoding::default(),
             monitor: crate::MonitorSettings::default(),
             device_logs: crate::DeviceLogSettings::default(),
+            legacy_algorithms: false,
+            backspace: Backspace::Delete,
         }
     }
 
@@ -637,6 +689,17 @@ impl HostDraft {
         self
     }
 
+    /// Also offer the old algorithms, for an SSH host.
+    pub fn with_legacy_algorithms(mut self, allowed: bool) -> Self {
+        self.legacy_algorithms = allowed;
+        self
+    }
+
+    pub fn with_backspace(mut self, backspace: Backspace) -> Self {
+        self.backspace = backspace;
+        self
+    }
+
     /// The keychain entry this draft would log in with. Matches
     /// [`Host::password_secret`] once the draft is applied.
     pub fn password_secret(&self) -> SecretRef {
@@ -658,6 +721,7 @@ impl HostDraft {
         if let Protocol::Telnet(settings) = &mut self.protocol {
             settings.user_prompt = settings.user_prompt.trim().to_string().into();
             settings.password_prompt = settings.password_prompt.trim().to_string().into();
+            self.legacy_algorithms = false;
         }
         if self.address.is_empty() {
             return Err(HostDraftError::Address);
@@ -712,7 +776,9 @@ impl HostDraft {
             self.name.clone()
         };
         let notes = self.notes.trim().to_string();
-        Ok(Self::serial(name, self.address, settings, self.group).with_notes(notes))
+        Ok(Self::serial(name, self.address, settings, self.group)
+            .with_notes(notes)
+            .with_backspace(self.backspace))
     }
 }
 
@@ -936,6 +1002,50 @@ mod tests {
             assert_eq!(AuthKind::from_stored(auth.as_str()), auth);
         }
         assert_eq!(AuthKind::from_stored("credential"), AuthKind::Password);
+    }
+
+    #[test]
+    fn only_an_ssh_host_allows_old_algorithms() {
+        let ssh = HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None)
+            .with_legacy_algorithms(true)
+            .validated()
+            .unwrap();
+        assert!(ssh.legacy_algorithms);
+        assert!(Host::new(HostId(1), ssh.clone()).draft().legacy_algorithms);
+        let telnet = HostDraft::telnet("switch", "10.0.0.5", 23, None)
+            .with_legacy_algorithms(true)
+            .validated()
+            .unwrap();
+        assert!(!telnet.legacy_algorithms);
+        let serial = HostDraft::serial("console", "COM3", SerialSettings::default(), None)
+            .with_legacy_algorithms(true)
+            .validated()
+            .unwrap();
+        assert!(!serial.legacy_algorithms);
+    }
+
+    #[test]
+    fn backspace_round_trips_for_all_protocols() {
+        assert_eq!(Backspace::default(), Backspace::Delete);
+        for backspace in Backspace::ALL {
+            assert_eq!(Backspace::from_stored(backspace.as_str()), Some(backspace));
+        }
+        assert_eq!(Backspace::from_stored("unknown"), None);
+        for draft in [
+            HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None),
+            HostDraft::telnet("switch", "10.0.0.5", 23, None),
+            HostDraft::serial("console", "COM3", SerialSettings::default(), None),
+        ] {
+            let valid = draft
+                .with_backspace(Backspace::ControlH)
+                .validated()
+                .unwrap();
+            assert_eq!(valid.backspace, Backspace::ControlH);
+            assert_eq!(
+                Host::new(HostId(1), valid).draft().backspace,
+                Backspace::ControlH
+            );
+        }
     }
 }
 

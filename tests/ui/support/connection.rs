@@ -72,6 +72,8 @@ pub struct FakeConnectionTester {
     pub serial_lines: Mutex<Vec<SerialLine>>,
     /// Each Telnet test: address, port, route, and the proxy password typed.
     pub telnet_tests: Mutex<Vec<TestedTelnet>>,
+    /// Whether each test offered the old algorithms.
+    pub legacy_algorithms: Mutex<Vec<bool>>,
 }
 
 impl Default for FakeConnectionTester {
@@ -84,6 +86,7 @@ impl Default for FakeConnectionTester {
             trust_answers: Mutex::default(),
             serial_lines: Mutex::default(),
             telnet_tests: Mutex::default(),
+            legacy_algorithms: Mutex::default(),
         }
     }
 }
@@ -137,6 +140,13 @@ impl FakeConnectionTester {
             .unwrap_or_else(|error| error.into_inner())
             .clone()
     }
+
+    pub fn legacy_algorithms(&self) -> Vec<bool> {
+        self.legacy_algorithms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+    }
 }
 
 impl ConnectionTester for FakeConnectionTester {
@@ -157,6 +167,10 @@ impl ConnectionTester for FakeConnectionTester {
                 request.login().route.clone(),
                 request.proxy_password().map(str::to_string),
             ));
+        self.legacy_algorithms
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .push(request.login().legacy_algorithms);
         if self.asks_trust {
             let ConnectionPromptKind::UnknownHost(prompt) = ConnectionPromptKind::unknown_host(
                 request.host(),

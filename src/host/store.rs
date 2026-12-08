@@ -167,6 +167,7 @@ impl HostStore {
         fn set_host_os(id: HostId, os: Option<HostOs>);
         fn set_host_sidebar_tool(id: HostId, tool: Option<SharedString>);
         fn set_host_sync_browsing(id: HostId, on: bool);
+        fn allow_legacy_algorithms(id: HostId) -> bool;
         fn set_timestamps_enabled(target: String, host: Option<HostId>, enabled: bool);
         fn set_serial_assistant(target: String, host: Option<HostId>, value: crate::host::SerialAssistant) -> bool;
         fn save_secret(secret: SecretRef, value: Option<String>);

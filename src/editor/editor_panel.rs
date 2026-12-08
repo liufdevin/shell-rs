@@ -6,7 +6,7 @@ use gpui_kit::component::{
     dialog::{DialogAction, DialogFooter},
     dock::{BasePanel, Panel, PanelEvent, TabGroup},
     h_flex,
-    input::{Editor, EditorState, InputEvent, Position, Rope, RopeExt as _},
+    input::{Editor, EditorState, GutterStyle, InputEvent, Position, Rope, RopeExt as _},
     menu::PopupMenu,
     notification::Notification,
     v_flex,
@@ -27,6 +27,7 @@ use crate::sftp::{
     describe_read_failure, read_local_text, write_local_text,
 };
 use crate::shared::{ClosableTabTitle, HostMark, close_tab_items, confirm_danger, soft_tag};
+use crate::terminal::{TerminalColors, TerminalFont};
 use crate::translation::TranslationEnabled;
 
 /// Where an editor reads and writes its file. A remote file goes through
@@ -124,6 +125,9 @@ impl EditorPanel {
                     cx.emit(EditorPanelEvent::Changed(this.id));
                 }
             }),
+            // Follow terminal font and theme changes live.
+            cx.observe_global::<TerminalFont>(|_, cx| cx.notify()),
+            cx.observe_global::<TerminalColors>(|_, cx| cx.notify()),
         ];
         Self {
             id,
@@ -741,6 +745,15 @@ fn tab_menu(
 impl Render for EditorPanel {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let id = self.id;
+        let terminal_font = TerminalFont::current(cx);
+        let font_family = terminal_font.family(cx);
+        let terminal_theme = TerminalColors::current(cx);
+        let editor_fg = terminal_theme.foreground();
+        let editor_bg = terminal_theme.background();
+        let mut gutter = GutterStyle::default().with_active_line_number_color(editor_fg);
+        if let Some(line_number) = cx.theme().highlight_theme.style.editor_line_number {
+            gutter = gutter.with_line_number_color(line_number);
+        }
         v_flex()
             .id(("editor", id.0))
             .test_support()
@@ -753,11 +766,18 @@ impl Render for EditorPanel {
                     .test_support()
                     .flex_1()
                     .min_h_0()
+                    .bg(editor_bg)
                     .child(
                         Editor::new(&self.state)
                             .bordered(false)
                             .rounded_none()
                             .h_full()
+                            .font_family(font_family)
+                            .text_size(terminal_font.size)
+                            .line_height(relative(terminal_font.line_height))
+                            .text_color(editor_fg)
+                            .bg(editor_bg)
+                            .gutter_style(gutter)
                             .readonly(self.phase == Phase::Reloading)
                             .aria_label(t!("editor.text_label", name = self.name())),
                     ),

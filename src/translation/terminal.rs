@@ -17,6 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use shellrs_translate::{
     DOCUMENT_CHUNK_BYTES, DocumentPart, MAX_DOCUMENT_BYTES, document_parts_with_limit,
+    translate_document_part,
 };
 
 use super::credentials::load_credentials;
@@ -245,16 +246,17 @@ impl TerminalTranslationView {
                 if cancelled.load(Ordering::Acquire) {
                     return;
                 }
-                let text = if part.is_translatable() {
-                    match translator.translate(part.text(), &settings, &credentials) {
-                        Ok(translation) => translation.text().to_owned(),
-                        Err(error) => {
-                            let _ = sender.send(WorkEvent::Failed(error_message(&error)));
-                            return;
-                        }
+                let text = match translate_document_part(
+                    translator.as_ref(),
+                    &part,
+                    &settings,
+                    &credentials,
+                ) {
+                    Ok(text) => text,
+                    Err(error) => {
+                        let _ = sender.send(WorkEvent::Failed(error_message(&error)));
+                        return;
                     }
-                } else {
-                    part.text().to_owned()
                 };
                 if sender.send(WorkEvent::Part { index, text }).is_err() {
                     return;

@@ -117,6 +117,91 @@ fn push_document_part(parts: &mut Vec<DocumentPart>, text: &str, translate: bool
     });
 }
 
+/// Splits leading and trailing line-break runs (`\r` / `\n`) around the
+/// translatable body so providers that trim their input cannot drop paragraph
+/// breaks between chunks or around fenced code blocks.
+pub fn split_edge_newlines(text: &str) -> (&str, &str, &str) {
+    let start = text
+        .find(|ch: char| ch != '\n' && ch != '\r')
+        .unwrap_or(text.len());
+    let rest = &text[start..];
+    let end = rest
+        .rfind(|ch: char| ch != '\n' && ch != '\r')
+        .map_or(0, |idx| {
+            idx + rest[idx..].chars().next().map_or(0, char::len_utf8)
+        });
+    (&text[..start], &rest[..end], &rest[end..])
+}
+
+/// Translates one [`DocumentPart`] while keeping its surrounding line breaks
+/// and internal paragraph breaks intact.
+///
+/// Non-translatable parts (fenced code blocks) and whitespace-only parts are
+/// returned verbatim without issuing a request.
+pub fn translate_document_part(
+    translator: &dyn Translator,
+    part: &DocumentPart,
+    settings: &Settings,
+    credentials: &Credentials,
+) -> Result<String, Error> {
+    let normalized;
+    let source = if part.text().contains('\r') {
+        normalized = part.text().replace("\r\n", "\n").replace('\r', "\n");
+        normalized.as_str()
+    } else {
+        part.text()
+    };
+    if !part.is_translatable() {
+        return Ok(source.to_owned());
+    }
+    let (leading, body, trailing) = split_edge_newlines(source);
+    if body.trim().is_empty() {
+        return Ok(source.to_owned());
+    }
+    let translation = translator.translate(body, settings, credentials)?;
+    let translated_raw = translation.text().replace("\r\n", "\n").replace('\r', "\n");
+    let (_, translated_body, _) = split_edge_newlines(&translated_raw);
+    let restored = restore_blank_lines(body, translated_body);
+    let mut output = String::with_capacity(leading.len() + restored.len() + trailing.len());
+    output.push_str(leading);
+    output.push_str(&restored);
+    output.push_str(trailing);
+    Ok(output)
+}
+
+/// Some translation APIs (such as Baidu's `trans_result`) strip empty lines
+/// between paragraphs and return only one translated entry per non-empty line.
+/// When the source contained blank lines, the translation dropped all of them,
+/// and the non-empty line counts still match 1:1, put the blank lines back in
+/// their original positions.
+fn restore_blank_lines(source: &str, translated: &str) -> String {
+    let source_lines: Vec<&str> = source.split('\n').collect();
+    if !source_lines.iter().any(|line| line.trim().is_empty()) {
+        return translated.to_owned();
+    }
+    let translated_lines: Vec<&str> = translated.split('\n').collect();
+    if translated_lines.iter().any(|line| line.trim().is_empty()) {
+        return translated.to_owned();
+    }
+    let source_non_empty = source_lines
+        .iter()
+        .filter(|line| !line.trim().is_empty())
+        .count();
+    if source_non_empty != translated_lines.len() {
+        return translated.to_owned();
+    }
+    let mut next_translated = translated_lines.into_iter();
+    let mut restored = Vec::with_capacity(source_lines.len());
+    for line in source_lines {
+        if line.trim().is_empty() {
+            restored.push("");
+        } else {
+            restored.push(next_translated.next().unwrap_or_default());
+        }
+    }
+    restored.join("\n")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Provider {

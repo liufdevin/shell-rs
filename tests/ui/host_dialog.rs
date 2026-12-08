@@ -1190,3 +1190,86 @@ async fn a_dialogs_choices_are_equal_segments_of_one_track(cx: &mut TestAppConte
         assert!(window.find("host-credential").visible());
     });
 }
+
+fn scroll_dialog_down(window: &mut gpui_kit::Window, anchor: &'static str, cx: &mut App) {
+    let position = window.find(anchor).bounds().center();
+    window.dispatch_event(
+        gpui_kit::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-600.))),
+            modifiers: gpui_kit::Modifiers::default(),
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        }
+        .to_platform_input(),
+        cx,
+    );
+}
+
+#[gpui_kit::test]
+async fn old_algorithms_and_backspace_are_configured_under_advanced(cx: &mut TestAppContext) {
+    use shellrs::host::Backspace;
+
+    let tester = Arc::new(FakeConnectionTester::default());
+    let (handle, workspace) = open_workspace_with_tester(cx, HostStore::empty(), tester.clone());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-legacy-algorithms").is_none());
+        assert!(window.try_find("host-backspace").is_none());
+        window.click("host-address", cx);
+        window.input("10.0.0.9", cx);
+        scroll_dialog_down(window, "host-notes", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-advanced", cx));
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-legacy-algorithms").checked(), Some(false));
+        window.click("host-legacy-algorithms", cx);
+        window.within("host-backspace").click("input", cx);
+    });
+    for key in ["down", "enter"] {
+        in_frame(cx, handle, |window, cx| window.press(key, cx));
+    }
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-backspace").value(), Some("Ctrl+H"));
+        window.click("test-connection", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        !tester.legacy_algorithms().is_empty()
+    })
+    .await;
+    assert_eq!(tester.legacy_algorithms(), [true]);
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    let saved = |cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            let host = &workspace.read(cx).store().read(cx).hosts()[0];
+            (host.legacy_algorithms, host.backspace)
+        })
+    };
+    assert_eq!(saved(cx), (true, Backspace::ControlH));
+
+    // A host with non-default advanced settings opens with 「高级设置」 unfolded.
+    let id = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].id);
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", id.0), cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        scroll_dialog_down(window, "host-notes", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-legacy-algorithms").checked(), Some(true));
+        assert_eq!(window.find("host-backspace").value(), Some("Ctrl+H"));
+        window.click("host-legacy-algorithms", cx);
+        window.within("host-backspace").click("input", cx);
+    });
+    for key in ["up", "enter"] {
+        in_frame(cx, handle, |window, cx| window.press(key, cx));
+    }
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    assert_eq!(saved(cx), (false, Backspace::Delete));
+}

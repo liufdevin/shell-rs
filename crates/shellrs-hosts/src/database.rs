@@ -14,8 +14,8 @@ use gpui_shared_string::SharedString;
 use rusqlite::{Connection, params};
 
 use super::{
-    AiProtocol, AiProvider, AiProviderDraft, AiProviderId, AuthKind, BookmarkSide, Credential,
-    CredentialDraft, CredentialId, CredentialKind, DataBits, FlowControl, ForwardDraft,
+    AiProtocol, AiProvider, AiProviderDraft, AiProviderId, AuthKind, Backspace, BookmarkSide,
+    Credential, CredentialDraft, CredentialId, CredentialKind, DataBits, FlowControl, ForwardDraft,
     ForwardEndpoint, ForwardId, ForwardKind, ForwardRule, GroupDraft, GroupId, Host, HostDraft,
     HostGroup, HostId, HostOs, Parity, Protocol, ProxyKind, ProxySettings, PublicId, Route,
     SavedTerminal, SavedTerminalId, SavedTerminalTab, SerialSettings, Snippet, SnippetCategory,
@@ -42,7 +42,7 @@ fn from_sql(id: i64) -> u64 {
 /// command snippets, 15 the serial hosts, 16 the Telnet hosts, 17 each
 /// host's right sidebar, 18 the saved local terminals, 19 their titles, 20
 /// what sync needs, 21 each host's local connection log.
-const SCHEMA_VERSION: i64 = 34;
+const SCHEMA_VERSION: i64 = 35;
 
 /// The whole schema, as a new database gets it.
 ///
@@ -201,6 +201,9 @@ CREATE TABLE hosts (
     serial_dtr INTEGER NOT NULL DEFAULT 1 CHECK (serial_dtr IN (0, 1)),
     serial_rts INTEGER NOT NULL DEFAULT 1 CHECK (serial_rts IN (0, 1)),
     sync_browsing INTEGER NOT NULL DEFAULT 0 CHECK (sync_browsing IN (0, 1)),
+    legacy_algorithms INTEGER NOT NULL DEFAULT 0 CHECK (legacy_algorithms IN (0, 1))
+        CHECK (protocol = 'ssh' OR legacy_algorithms = 0),
+    backspace TEXT NOT NULL DEFAULT 'delete' CHECK (backspace IN ('delete', 'control-h')),
     CHECK ((auth = 'credential') = (credential_id IS NOT NULL)),
     CHECK ((auth = 'credential') = (username IS NULL)),
     CHECK ((route = 'proxy') = (proxy_kind IS NOT NULL)),
@@ -315,7 +318,12 @@ CREATE TABLE ai_providers (
     models     TEXT NOT NULL CHECK (json_array_length(models) > 0),
     sort_order INTEGER NOT NULL DEFAULT 0,
     edited_ms  INTEGER NOT NULL DEFAULT 0
-) STRICT;";
+) STRICT;
+CREATE TABLE legacy_servers (
+    address TEXT NOT NULL CHECK (address <> ''),
+    port    INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    PRIMARY KEY (address, port)
+) STRICT, WITHOUT ROWID;";
 
 /// One step from a version to the next: one transaction that ends by
 /// recording the version it reached.
@@ -332,7 +340,7 @@ enum Step {
 ///
 /// A step is history: it says what that version's change was, and stays as
 /// written when `SCHEMA` changes again.
-const STEPS: [(i64, Step); 21] = [
+const STEPS: [(i64, Step); 22] = [
     (
     13,
     // The command snippets.
@@ -479,6 +487,22 @@ COMMIT;",
             "BEGIN;
 ALTER TABLE hosts ADD COLUMN sync_browsing INTEGER NOT NULL DEFAULT 0 CHECK (sync_browsing IN (0, 1));
 PRAGMA user_version = 34;
+COMMIT;",
+        ),
+    ),
+    (
+        34,
+        Step::Sql(
+            "BEGIN;
+ALTER TABLE hosts ADD COLUMN legacy_algorithms INTEGER NOT NULL DEFAULT 0 CHECK (legacy_algorithms IN (0, 1))
+        CHECK (protocol = 'ssh' OR legacy_algorithms = 0);
+ALTER TABLE hosts ADD COLUMN backspace TEXT NOT NULL DEFAULT 'delete' CHECK (backspace IN ('delete', 'control-h'));
+CREATE TABLE legacy_servers (
+    address TEXT NOT NULL CHECK (address <> ''),
+    port    INTEGER NOT NULL CHECK (port BETWEEN 1 AND 65535),
+    PRIMARY KEY (address, port)
+) STRICT, WITHOUT ROWID;
+PRAGMA user_version = 35;
 COMMIT;",
         ),
     ),
@@ -780,6 +804,8 @@ pub struct StoredData {
     pub sync_pending: Vec<(String, String)>,
     /// The AI assistant's model services in the order the list shows them.
     pub ai_providers: Vec<AiProvider>,
+    /// The `address:port`s temporary connections offer the old algorithms.
+    pub legacy_servers: Vec<(String, u16)>,
 }
 
 pub struct HostDatabase {
@@ -998,7 +1024,7 @@ impl HostDatabase {
                  credential_id, route, proxy_kind, proxy_host, proxy_port, proxy_username, \
                  notes, os, protocol, serial_baud, serial_data_bits, serial_parity, \
                  serial_stop_bits, serial_flow, telnet_user_prompt, telnet_pass_prompt, \
-                 sidebar_tool, edited_ms, log_directory, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts, sync_browsing \
+                 sidebar_tool, edited_ms, log_directory, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts, sync_browsing, legacy_algorithms, backspace \
                  FROM hosts ORDER BY id",
             )?
             .query_map([], |row| {
@@ -1064,6 +1090,9 @@ impl HostDatabase {
                 host.os = os.as_deref().and_then(HostOs::from_stored);
                 host.sidebar_tool = sidebar_tool.map(SharedString::from);
                 host.sync_browsing = row.get(37)?;
+                host.legacy_algorithms = row.get(38)?;
+                host.backspace =
+                    Backspace::from_stored(&row.get::<_, String>(39)?).unwrap_or_default();
                 host.edited_ms = from_sql(row.get(26)?);
                 host.log_directory = row.get::<_, Option<String>>(27)?.map(SharedString::from);
                 host.log_enabled = row.get(28)?;
@@ -1350,6 +1379,12 @@ impl HostDatabase {
             .filter_map(Result::transpose)
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
+        let legacy_servers = self
+            .connection
+            .prepare("SELECT address, port FROM legacy_servers ORDER BY address, port")?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
         Ok(StoredData {
             groups,
             hosts,
@@ -1365,7 +1400,18 @@ impl HostDatabase {
             secret_edits,
             sync_pending,
             ai_providers,
+            legacy_servers,
         })
+    }
+
+    /// Remember that temporary connections to `address:port` offer the old
+    /// algorithms.
+    pub fn insert_legacy_server(&self, address: &str, port: u16) -> rusqlite::Result<()> {
+        self.connection.execute(
+            "INSERT OR IGNORE INTO legacy_servers (address, port) VALUES (?1, ?2)",
+            params![address, port],
+        )?;
+        Ok(())
     }
 
     pub fn insert_ai_provider(&self, provider: &AiProvider) -> rusqlite::Result<()> {
@@ -1574,9 +1620,9 @@ impl HostDatabase {
              username, credential_id, route, proxy_kind, proxy_host, proxy_port, \
              proxy_username, notes, os, protocol, serial_baud, serial_data_bits, \
              serial_parity, serial_stop_bits, serial_flow, telnet_user_prompt, \
-             telnet_pass_prompt, sidebar_tool, log_directory, edited_ms, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts, sync_browsing) \
+             telnet_pass_prompt, sidebar_tool, log_directory, edited_ms, log_enabled, auto_reconnect, reconnect_delay_secs, terminal_encoding, serial_linux_shell, monitor_settings, device_log_settings, serial_dtr, serial_rts, sync_browsing, legacy_algorithms, backspace) \
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
-             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38)",
+             ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
             params![
                 to_sql(host.id.0),
                 host.public_id.as_str(),
@@ -1616,6 +1662,8 @@ impl HostDatabase {
                 host.protocol.serial().is_some_and(|settings| settings.dtr),
                 host.protocol.serial().is_some_and(|settings| settings.rts),
                 host.sync_browsing,
+                row.legacy_algorithms,
+                host.backspace.as_str(),
             ],
         )?;
             write_jumps(connection, host)
@@ -1636,7 +1684,7 @@ impl HostDatabase {
              proxy_kind = ?11, proxy_host = ?12, proxy_port = ?13, proxy_username = ?14, \
              notes = ?15, serial_baud = ?16, serial_data_bits = ?17, serial_parity = ?18, \
              serial_stop_bits = ?19, serial_flow = ?20, telnet_user_prompt = ?21, \
-             telnet_pass_prompt = ?22, protocol = ?23, log_directory = ?24, edited_ms = ?25, log_enabled = ?26, auto_reconnect = ?27, reconnect_delay_secs = ?28, terminal_encoding = ?29, serial_linux_shell = ?30, monitor_settings = ?31, device_log_settings = ?32, serial_dtr = ?33, serial_rts = ?34 \
+             telnet_pass_prompt = ?22, protocol = ?23, log_directory = ?24, edited_ms = ?25, log_enabled = ?26, auto_reconnect = ?27, reconnect_delay_secs = ?28, terminal_encoding = ?29, serial_linux_shell = ?30, monitor_settings = ?31, device_log_settings = ?32, serial_dtr = ?33, serial_rts = ?34, legacy_algorithms = ?35, backspace = ?36 \
              WHERE id = ?1",
                 params![
                     to_sql(host.id.0),
@@ -1673,6 +1721,8 @@ impl HostDatabase {
                     serde_json::to_string(&host.device_logs).map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?,
                     host.protocol.serial().is_some_and(|settings| settings.dtr),
                     host.protocol.serial().is_some_and(|settings| settings.rts),
+                    row.legacy_algorithms,
+                    host.backspace.as_str(),
                 ],
             )?;
             write_jumps(connection, host)
@@ -2177,6 +2227,8 @@ struct HostRow<'a> {
     proxy_host: Option<&'a str>,
     proxy_port: Option<u16>,
     proxy_username: Option<&'a str>,
+    /// Whether an SSH host offers the old algorithms too; never another.
+    legacy_algorithms: bool,
 }
 
 impl<'a> HostRow<'a> {
@@ -2212,6 +2264,7 @@ impl<'a> HostRow<'a> {
             proxy_host: proxy.map(|proxy| proxy.host.as_ref()),
             proxy_port: proxy.map(|proxy| proxy.port),
             proxy_username: proxy.and_then(|proxy| proxy.user.as_deref()),
+            legacy_algorithms: host.legacy_algorithms && host.is_ssh(),
         }
     }
 }
@@ -2421,11 +2474,107 @@ fn models_json(provider: &AiProvider) -> String {
 mod tests {
     use super::*;
 
+    fn schema_34() -> String {
+        let legacy_cols = "    legacy_algorithms INTEGER NOT NULL DEFAULT 0 CHECK (legacy_algorithms IN (0, 1))\n        CHECK (protocol = 'ssh' OR legacy_algorithms = 0),\n    backspace TEXT NOT NULL DEFAULT 'delete' CHECK (backspace IN ('delete', 'control-h')),\n";
+        let table = SCHEMA.find("\nCREATE TABLE legacy_servers").unwrap();
+        let schema = SCHEMA[..table].to_string();
+        assert!(schema.contains(legacy_cols));
+        schema.replace(legacy_cols, "")
+    }
+
     fn schema_33() -> String {
-        SCHEMA.replace(
+        schema_34().replace(
             "    sync_browsing INTEGER NOT NULL DEFAULT 0 CHECK (sync_browsing IN (0, 1)),\n",
             "",
         )
+    }
+
+    #[test]
+    fn version_34_adds_legacy_algorithms_and_backspace_and_keeps_hosts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("shellrs.db");
+        let old = Connection::open(&path).unwrap();
+        old.execute_batch(&format!(
+            "BEGIN;\n{}\nPRAGMA user_version = 34;\nCOMMIT;",
+            schema_34()
+        ))
+        .unwrap();
+        old.execute(
+            "INSERT INTO hosts (id, name, address, port, auth, username, sync_browsing, \
+             edited_ms) VALUES (1, 'web', '10.0.0.1', 22, 'password', 'root', 1, 5)",
+            [],
+        )
+        .unwrap();
+        drop(old);
+        let db = HostDatabase::open(&path).unwrap();
+        assert!(directory.path().join("shellrs.db.v34.bak").exists());
+        let fresh = HostDatabase::in_memory().unwrap();
+        assert_eq!(schema_of(&db.connection), schema_of(&fresh.connection));
+        let data = db.load().unwrap();
+        let web = &data.hosts[0];
+        assert_eq!(
+            (
+                web.legacy_algorithms,
+                web.backspace,
+                web.sync_browsing,
+                web.edited_ms
+            ),
+            (false, Backspace::Delete, true, 5)
+        );
+        assert!(data.legacy_servers.is_empty());
+    }
+
+    #[test]
+    fn the_servers_temporary_connections_allow_old_algorithms_are_kept() {
+        let db = HostDatabase::in_memory().unwrap();
+        db.insert_legacy_server("10.0.0.9", 2222).unwrap();
+        db.insert_legacy_server("bastion.example", 22).unwrap();
+        db.insert_legacy_server("10.0.0.9", 2222).unwrap();
+        assert_eq!(
+            db.load().unwrap().legacy_servers,
+            [
+                ("10.0.0.9".to_string(), 2222),
+                ("bastion.example".to_string(), 22)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_host_allowing_old_algorithms_and_backspace_keeps_them() {
+        let db = HostDatabase::in_memory().unwrap();
+        let mut web = host(1, "web", None);
+        web.legacy_algorithms = true;
+        web.backspace = Backspace::ControlH;
+        db.insert_host(&web).unwrap();
+        db.insert_host(&host(2, "db", None)).unwrap();
+        let allowed = |db: &HostDatabase| -> Vec<bool> {
+            db.load()
+                .unwrap()
+                .hosts
+                .iter()
+                .map(|host| host.legacy_algorithms)
+                .collect()
+        };
+        assert_eq!(allowed(&db), [true, false]);
+        assert_eq!(db.load().unwrap().hosts[0].backspace, Backspace::ControlH);
+        assert_eq!(db.load().unwrap().hosts[1].backspace, Backspace::Delete);
+
+        web.legacy_algorithms = false;
+        web.backspace = Backspace::Delete;
+        db.update_host(&web).unwrap();
+        assert_eq!(allowed(&db), [false, false]);
+        assert_eq!(db.load().unwrap().hosts[0].backspace, Backspace::Delete);
+
+        let mut telnet = Host::new(
+            HostId(3),
+            HostDraft::telnet("switch", "10.0.0.5", 23, None).with_backspace(Backspace::ControlH),
+        );
+        telnet.legacy_algorithms = true;
+        db.insert_host(&telnet).unwrap();
+        assert_eq!(allowed(&db), [false, false, false]);
+        assert_eq!(db.load().unwrap().hosts[2].backspace, Backspace::ControlH);
+        let wrong = "UPDATE hosts SET legacy_algorithms = 1 WHERE id = 3";
+        assert!(db.connection.execute(wrong, []).is_err());
     }
 
     #[test]
@@ -2541,7 +2690,7 @@ mod tests {
         database
             .connection
             .execute_batch(
-                "ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE manual_host_order; DROP TABLE ai_providers; PRAGMA user_version = 30;",
+                "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE manual_host_order; DROP TABLE ai_providers; PRAGMA user_version = 30;",
             )
             .unwrap();
         drop(database);
@@ -2557,7 +2706,7 @@ mod tests {
         let database = HostDatabase::open(&path).unwrap();
         database
             .connection
-            .execute_batch("ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE terminal_timestamp_preferences; DROP TABLE ai_providers; PRAGMA user_version = 26;")
+            .execute_batch("ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; DROP TABLE terminal_timestamp_preferences; DROP TABLE ai_providers; PRAGMA user_version = 26;")
             .unwrap();
         drop(database);
         let database = HostDatabase::open(&path).unwrap();
@@ -3837,7 +3986,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&host(2, "COM5", None)).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; DROP TABLE ai_providers; PRAGMA user_version = 24;",
+                    "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; DROP TABLE ai_providers; PRAGMA user_version = 24;",
                 )
                 .unwrap();
         }
@@ -3865,7 +4014,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&host(2, "ubuntu", None)).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; DROP TABLE ai_providers; PRAGMA user_version = 25;",
+                    "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; DROP TABLE ai_providers; PRAGMA user_version = 25;",
                 )
                 .unwrap();
         }
@@ -3898,7 +4047,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             );
             db.insert_host(&host).unwrap();
             db.connection.execute_batch(
-                "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts; DROP TABLE ai_providers; PRAGMA user_version = 28;"
+                "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts; DROP TABLE ai_providers; PRAGMA user_version = 28;"
             ).unwrap();
         }
         let db = HostDatabase::open(&path).unwrap();
@@ -3941,7 +4090,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&serial).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; DROP TABLE ai_providers; PRAGMA user_version = 23;",
+                    "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; DROP TABLE ai_providers; PRAGMA user_version = 23;",
                 )
                 .unwrap();
         }
@@ -3969,7 +4118,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&saved).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; ALTER TABLE hosts DROP COLUMN terminal_encoding; DROP TABLE ai_providers; PRAGMA user_version = 22;",
+                    "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell; ALTER TABLE hosts DROP COLUMN terminal_encoding; DROP TABLE ai_providers; PRAGMA user_version = 22;",
                 )
                 .unwrap();
         }
@@ -3992,7 +4141,7 @@ INSERT INTO snippets (id, category_id, name, command) VALUES (1, 1, 'ps', 'docke
             db.insert_host(&host(1, "COM3", None)).unwrap();
             db.connection
                 .execute_batch(
-                    "ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts;
+                    "ALTER TABLE hosts DROP COLUMN legacy_algorithms; ALTER TABLE hosts DROP COLUMN backspace; DROP TABLE legacy_servers; ALTER TABLE hosts DROP COLUMN sync_browsing; ALTER TABLE hosts DROP COLUMN serial_dtr; ALTER TABLE hosts DROP COLUMN serial_rts;
 ALTER TABLE hosts DROP COLUMN device_log_settings; ALTER TABLE hosts DROP COLUMN monitor_settings; ALTER TABLE hosts DROP COLUMN serial_linux_shell;
 ALTER TABLE hosts DROP COLUMN terminal_encoding;
 ALTER TABLE hosts DROP COLUMN auto_reconnect;

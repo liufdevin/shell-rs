@@ -51,6 +51,10 @@ pub struct HostLogin {
     /// goes, as Xshell and OpenSSH never make it do.
     pub shell_only: bool,
     pub host_key_alias: Option<String>,
+    /// Also offer the server the old ciphers and key exchanges OpenSSH has
+    /// dropped, last, for a server that has nothing newer (issue #4). One
+    /// that has still agrees on a newer one ([`crate::algorithms`]).
+    pub legacy_algorithms: bool,
 }
 
 impl HostLogin {
@@ -74,6 +78,7 @@ impl HostLogin {
             route: LoginRoute::Direct,
             shell_only: false,
             host_key_alias: None,
+            legacy_algorithms: false,
         }
     }
 

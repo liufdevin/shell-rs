@@ -11,13 +11,14 @@ pub use gpui_kit::{
 };
 pub use semver::Version;
 pub use shellrs::app::{
-    CenterTab, CheckForUpdates, ClearTerminal, CloseScope, CloseTabs, CollapseAllGroups,
-    ConnectGroup, ConnectHost, CopyCredentialPublicKey, CopyHostAddress, CopyHostId,
-    DeleteCredential, DeleteForward, DeleteGroup, DeleteHost, DisconnectTerminal, EditCredential,
-    EditForward, EditHost, ExpandAllGroups, FindInTerminal, FindNextInTerminal,
-    FindPreviousInTerminal, FocusSearch, InstallCliCommand, NewHostInGroup, NewLocalTerminal,
-    OpenExplorer, OpenSettings, ReconnectTerminal, RemoveAgentSkill, RenameGroup, RenameTerminal,
-    StartForward, StopForward, ToggleHostPanel, ToggleToolSidebar,
+    AllowLegacyAlgorithms, AllowLegacyAlgorithmsInExplorer, CenterTab, CheckForUpdates,
+    ClearTerminal, CloseScope, CloseTabs, CollapseAllGroups, ConnectGroup, ConnectHost,
+    CopyCredentialPublicKey, CopyHostAddress, CopyHostId, DeleteCredential, DeleteForward,
+    DeleteGroup, DeleteHost, DisconnectTerminal, EditCredential, EditForward, EditHost,
+    ExpandAllGroups, FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, FocusSearch,
+    InstallCliCommand, NewHostInGroup, NewLocalTerminal, OpenExplorer, OpenSettings,
+    ReconnectTerminal, RemoveAgentSkill, RenameGroup, RenameTerminal, StartForward, StopForward,
+    ToggleHostPanel, ToggleToolSidebar,
 };
 pub use shellrs::cli::{AgentKind, IntegrationPaths};
 pub use shellrs::connection::{
@@ -41,8 +42,9 @@ pub use shellrs::settings::{
 };
 pub use shellrs::sftp::{
     DirectoryEntry, DirectoryListing, EDIT_LIMIT, EntryKind, FileBytes, FileMetadata, FileStamp,
-    LocalDirectoryProvider, ReadFailure, RemotePath, SaveFailure, SftpCommand, SftpEvent,
-    SftpRoute, SftpTransport, SftpTransportProvider, TextFile, UploadRequest,
+    LocalDirectoryProvider, OpenFailure, OpenWith, ReadFailure, RemotePath, SaveFailure,
+    SftpCommand, SftpEvent, SftpRoute, SftpTransport, SftpTransportProvider, TextFile,
+    UploadRequest,
 };
 pub use shellrs::terminal::{
     BackgroundCommand, ExecOutcome, FixedLocalTerminalTransportProvider,

@@ -232,6 +232,10 @@ async fn an_open_editor_translates_the_whole_document_and_keeps_code_untouched(
             .unwrap_or_default()
             .to_owned()
     });
+    assert_eq!(
+        translated,
+        "译文：# Title\n\nBody text.\n\n```sh\necho hello\n```\n"
+    );
     assert!(translated.contains("译文：# Title"));
     assert!(translated.contains("```sh\necho hello\n```"));
     assert!(!translated.contains("译文：```"));
@@ -250,6 +254,109 @@ async fn an_open_editor_translates_the_whole_document_and_keeps_code_untouched(
     in_frame(cx, handle, |window, _| {
         assert!(window.try_find("document-translation").is_none());
     });
+}
+
+#[gpui_kit::test]
+async fn editor_follows_terminal_font_and_theme_and_highlights_java(cx: &mut TestAppContext) {
+    use gpui_kit::component::ActiveTheme as _;
+    use shellrs::terminal::TerminalTheme;
+
+    let java_path = "/home/tester/Main.java";
+    let java_source = b"public class Main {\n    public static void main(String[] args) {\n        System.out.println(\"hello\");\n    }\n}\n";
+    let (handle, workspace, _) = open_server(cx, &[(java_path, java_source)]).await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(SFTP_TAB),
+                ExplorerCommand::Edit {
+                    remote: true,
+                    path: Some(java_path.into()),
+                },
+            )),
+            cx,
+        );
+    });
+    wait_for_editor(cx, handle, FIRST).await;
+    let language = cx.update(|cx| {
+        workspace
+            .read(cx)
+            .editor(FIRST)
+            .expect("editor open")
+            .read(cx)
+            .state()
+            .read(cx)
+            .language_name()
+    });
+    assert_eq!(language.as_ref(), "java");
+
+    let line_height = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            window.render_frame(cx);
+            workspace
+                .read(cx)
+                .editor(FIRST)
+                .expect("editor open")
+                .read(cx)
+                .state()
+                .read(cx)
+                .prepaint_caret_geometry()
+                .expect("editor prepainted")
+                .line_height()
+        })
+    };
+    let initial_height = line_height(cx);
+
+    cx.update(|cx| {
+        workspace
+            .read(cx)
+            .settings()
+            .clone()
+            .update(cx, |store, cx| {
+                store.update(
+                    |settings| {
+                        settings.terminal_font.size = 20.;
+                        settings.terminal_theme.app_follows = false;
+                        settings.terminal_theme.light = "solarized-light".into();
+                        settings.terminal_theme.dark = "dracula".into();
+                    },
+                    cx,
+                );
+            });
+    });
+    cx.run_until_parked();
+
+    let larger_height = line_height(cx);
+    assert!(
+        larger_height > initial_height,
+        "editor line height should grow with terminal font size: {initial_height:?} -> {larger_height:?}"
+    );
+
+    let (editor_bg, expected_bg) = cx.update(|cx| {
+        let mode = cx.theme().mode;
+        let expected_key = match mode {
+            gpui_kit::component::ThemeMode::Light => "solarized-light",
+            gpui_kit::component::ThemeMode::Dark => "dracula",
+        };
+        let expected = TerminalTheme::find(expected_key)
+            .expect("built-in terminal theme")
+            .background()
+            .to_rgb();
+        let actual = cx
+            .theme()
+            .highlight_theme
+            .style
+            .editor_background
+            .expect("editor background set from terminal theme")
+            .to_rgb();
+        (actual, expected)
+    });
+    let close = |a: f32, b: f32| (a - b).abs() <= 1.5 / 255.;
+    assert!(
+        close(editor_bg.r, expected_bg.r)
+            && close(editor_bg.g, expected_bg.g)
+            && close(editor_bg.b, expected_bg.b),
+        "editor background {editor_bg:?} should match terminal theme {expected_bg:?}"
+    );
 }
 
 #[gpui_kit::test]
@@ -505,7 +612,7 @@ async fn closing_an_edited_file_asks_whether_to_save_it(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-async fn a_binary_or_too_large_file_is_explained_not_opened(cx: &mut TestAppContext) {
+async fn a_binary_file_to_edit_or_a_too_large_one_is_explained_not_opened(cx: &mut TestAppContext) {
     let large = vec![b'a'; EDIT_LIMIT as usize + 1];
     let (handle, workspace, _) = open_server(
         cx,
@@ -515,7 +622,20 @@ async fn a_binary_or_too_large_file_is_explained_not_opened(cx: &mut TestAppCont
         ],
     )
     .await;
-    open_file(cx, handle, "remote-pane", "文件 甲.txt");
+    // 编辑 (F4) on a binary file; a double-click hands it to the default
+    // app instead (see `open_with`).
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(SFTP_TAB),
+                ExplorerCommand::Edit {
+                    remote: true,
+                    path: Some(REMOTE_FILE.into()),
+                },
+            )),
+            cx,
+        )
+    });
     wait_for(cx, handle, "ok").await;
     assert!(!is_open(&workspace, FIRST, cx));
 
@@ -524,6 +644,8 @@ async fn a_binary_or_too_large_file_is_explained_not_opened(cx: &mut TestAppCont
     wait_for(cx, handle, "download-confirm").await;
     in_frame(cx, handle, |window, cx| window.press("escape", cx));
 
+    // Too large, a double-click keeps the refusal: it would be copied here
+    // whole first.
     open_file(cx, handle, "remote-pane", "文件 乙.txt");
     wait_for(cx, handle, "ok").await;
     assert!(!is_open(&workspace, FIRST, cx));

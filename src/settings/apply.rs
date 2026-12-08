@@ -1,7 +1,9 @@
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
 use gpui_kit::*;
 
-use crate::explorer::{FileIconStyle, FileSizeFormat, SftpPaneLayout, ShowHiddenFiles};
+use crate::explorer::{
+    ExternalEditor, FileIconStyle, FileSizeFormat, SftpPaneLayout, ShowHiddenFiles,
+};
 use crate::host::ShowHostDetails;
 use crate::i18n::UiLocale;
 use crate::terminal::{BackgroundImage, TerminalBackground};
@@ -10,7 +12,7 @@ use crate::terminal::{
     is_font_installed,
 };
 
-use super::app_theme::{ui_theme, ui_theme_name};
+use super::app_theme::{editor_highlight_theme, ui_theme, ui_theme_name};
 use super::{AppSettings, DEFAULT_INTERFACE_FONT_FAMILY};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -82,6 +84,12 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
     let colors = TerminalColors::new(chosen);
     if cx.try_global::<TerminalColors>() != Some(&colors) {
         cx.set_global(colors);
+        window.refresh();
+    }
+
+    let highlight_theme = editor_highlight_theme(chosen);
+    if cx.theme().highlight_theme != highlight_theme {
+        Theme::global_mut(cx).highlight_theme = highlight_theme;
         window.refresh();
     }
 
@@ -180,6 +188,11 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
     // The SFTP lists observe it and list their rows again.
     if cx.try_global::<ShowHiddenFiles>() != Some(&settings.show_hidden) {
         cx.set_global(settings.show_hidden);
+    }
+
+    // Read when a file list's menu opens and when the command runs.
+    if cx.try_global::<ExternalEditor>() != Some(&settings.external_editor) {
+        cx.set_global(settings.external_editor.clone());
     }
 }
 

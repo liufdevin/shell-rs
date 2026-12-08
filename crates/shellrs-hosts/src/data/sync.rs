@@ -464,6 +464,11 @@ impl HostData {
                     notes: host.notes.to_string(),
                     terminal_encoding: (host.terminal_encoding != crate::TerminalEncoding::Utf8)
                         .then(|| host.terminal_encoding.key().to_owned()),
+                    legacy_algorithms: host.legacy_algorithms && host.is_ssh(),
+                    backspace: match host.backspace {
+                        crate::Backspace::Delete => sync::Backspace::Delete,
+                        crate::Backspace::ControlH => sync::Backspace::ControlH,
+                    },
                 }),
                 edited_ms: host.edited_ms,
             });
@@ -1129,11 +1134,17 @@ impl HostData {
                     .as_deref()
                     .and_then(crate::TerminalEncoding::from_key)
                     .unwrap_or_default();
+                draft.backspace = match data.backspace {
+                    sync::Backspace::Delete => crate::Backspace::Delete,
+                    sync::Backspace::ControlH => crate::Backspace::ControlH,
+                };
                 if let sync::Protocol::Telnet(telnet) = &data.protocol {
                     draft.protocol = Protocol::Telnet(TelnetSettings {
                         user_prompt: telnet.user_prompt.clone().unwrap_or_default().into(),
                         password_prompt: telnet.pass_prompt.clone().unwrap_or_default().into(),
                     });
+                } else {
+                    draft.legacy_algorithms = data.legacy_algorithms;
                 }
                 let mut fresh = Host::new(host_id, draft);
                 fresh.public_id = PublicId::from_stored(id.to_owned());
@@ -2055,6 +2066,8 @@ mod tests {
                 route: sync::Route::Direct,
                 notes: String::new(),
                 terminal_encoding: None,
+                legacy_algorithms: false,
+                backspace: sync::Backspace::Delete,
             }),
         };
         let export = store.sync_export();
@@ -2228,6 +2241,43 @@ mod tests {
             .get(&SecretRef::password("root", "bastion.example", 22))
             .unwrap();
         assert_eq!(mine.as_deref().map(String::as_str), Some("pw-mine"));
+    }
+
+    #[test]
+    fn a_host_allowing_old_algorithms_and_backspace_sync() {
+        use crate::Backspace;
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let web = a.store.insert(
+            HostDraft::new("web", "10.0.0.1", 22, "root", AuthKind::Password, None)
+                .with_legacy_algorithms(true)
+                .with_backspace(Backspace::ControlH),
+        );
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        assert_eq!(b.held(), a.held());
+        let synced = &b.store.hosts()[0];
+        assert!(synced.legacy_algorithms);
+        assert_eq!(synced.backspace, Backspace::ControlH);
+        let id = synced.id;
+        assert_eq!(a.sync(&vault, &keys), 0);
+        assert_eq!(b.sync(&vault, &keys), 0);
+
+        let off = b
+            .store
+            .host(id)
+            .unwrap()
+            .draft()
+            .with_legacy_algorithms(false)
+            .with_backspace(Backspace::Delete);
+        b.store.update(id, off);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        let host = a.store.host(web).unwrap();
+        assert!(!host.legacy_algorithms);
+        assert_eq!(host.backspace, Backspace::Delete);
+        assert_eq!(b.held(), a.held());
     }
 
     #[test]

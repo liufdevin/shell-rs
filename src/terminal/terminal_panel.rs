@@ -47,6 +47,10 @@ pub enum TerminalPanelEvent {
     Connected(RemoteTerminalId, HostId),
     PromptRequested(RemoteTerminalId, HostId, ConnectionPrompt),
     HostOsDetected(HostId, HostOs),
+    /// The connection failed on a server of old algorithms only, which the
+    /// tab's login did not offer: [`TerminalPanel::reconnect_allowing_legacy_algorithms`]
+    /// gets past it (issue #4).
+    NeedsLegacyAlgorithms(RemoteTerminalId, HostId),
     Notice(RemoteTerminalId, TerminalNotice),
     /// The shell reported another folder; the right sidebar's 文件 follows.
     DirectoryChanged(RemoteTerminalId, ReportedDirectory),
@@ -170,8 +174,9 @@ impl TerminalPanel {
         } = copy;
         let host_id = host.id;
         let protocol = host.kind();
-        let serial_modes = serial_modes
-            .unwrap_or_else(|| super::SerialPreferences::current(host.public_id.as_str(), cx));
+        let serial_modes = serial_modes.unwrap_or_else(|| {
+            super::SerialPreferences::current_for_host(host.public_id.as_str(), host.backspace, cx)
+        });
         let terminal = cx.new(|cx| {
             let name = host.name.clone();
             let mut terminal = TerminalView::new_connection(
@@ -212,6 +217,7 @@ impl TerminalPanel {
                 store.clone(),
             ));
             terminal.set_ended_actions(ReconnectTerminal(id), CloseTerminal(id), cx);
+            terminal.set_backspace(host.backspace);
             terminal.set_offers_processes(protocol == ProtocolKind::Ssh);
             terminal.take_dropped_files();
             terminal
@@ -293,6 +299,12 @@ impl TerminalPanel {
                     TerminalEvent::HostOsDetected(os) => {
                         this.host.os = Some(*os);
                         cx.emit(TerminalPanelEvent::HostOsDetected(this.host_id, *os));
+                    }
+                    TerminalEvent::NeedsLegacyAlgorithms => {
+                        cx.emit(TerminalPanelEvent::NeedsLegacyAlgorithms(
+                            this.id,
+                            this.host_id,
+                        ));
                     }
                     TerminalEvent::Notice(notice) => {
                         cx.emit(TerminalPanelEvent::Notice(this.id, notice.clone()));
@@ -445,6 +457,20 @@ impl TerminalPanel {
         if !window.has_active_dialog(cx) {
             window.focus(&focus, cx);
         }
+    }
+
+    /// [`Self::reconnect`], the tab's login offering the old algorithms
+    /// from now on, as the user allowed them for its host.
+    pub fn reconnect_allowing_legacy_algorithms(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let HostConnection::Ssh(login) = &mut self.connection {
+            login.legacy_algorithms = true;
+            self.host.legacy_algorithms = true;
+        }
+        self.reconnect(window, cx);
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
