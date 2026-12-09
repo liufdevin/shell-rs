@@ -209,6 +209,8 @@ pub struct FilePane {
     sync_browsing: Option<bool>,
     /// A file operation on this pane is running.
     busy: bool,
+    operation_status: Option<SharedString>,
+    archiving: bool,
     store: Entity<HostStore>,
     dispatch: FocusHandle,
     _subscriptions: Vec<Subscription>,
@@ -309,6 +311,8 @@ impl FilePane {
             follow: None,
             sync_browsing: None,
             busy: false,
+            operation_status: None,
+            archiving: false,
             store,
             dispatch,
             _subscriptions: subscriptions,
@@ -496,10 +500,28 @@ impl FilePane {
     }
     pub fn set_busy(&mut self, busy: bool, cx: &mut Context<Self>) {
         self.busy = busy;
+        if !busy {
+            self.operation_status = None;
+        }
+        cx.notify();
+    }
+    pub(super) fn set_operation_status(
+        &mut self,
+        status: Option<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
+        self.operation_status = status;
         cx.notify();
     }
     pub fn is_busy(&self) -> bool {
         self.busy
+    }
+    pub(super) fn set_archiving(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.archiving = enabled;
+        cx.notify();
+    }
+    pub(super) fn supports_archiving(&self) -> bool {
+        self.archiving
     }
     /// The places the 目录列表 select offers, as of the last local listing.
     pub fn places(&self) -> &[(Place, String)] {
@@ -597,6 +619,8 @@ impl FilePane {
             problem.clone().into()
         } else if self.connection == ConnectionState::Connecting {
             t!("explorer.list.connecting")
+        } else if let Some(status) = &self.operation_status {
+            status.clone()
         } else if let Some(name) = &self.opening {
             t!("explorer.status.opening", name = name)
         } else if self.slow_load {
@@ -941,6 +965,7 @@ impl FilePane {
             path: self.path.clone(),
             bookmarks: self.bookmarks(cx),
             can_modify: self.takes_commands() && !self.busy,
+            archiving: self.archiving,
             can_transfer: self.transfer_enabled,
             show_hidden: ShowHiddenFiles::get(self.side, cx),
             finds: self.is_remote() && !self.compact,
@@ -1265,6 +1290,17 @@ impl Render for FilePane {
         let operations = toolbar()
             .children(choose)
             .child(transfer)
+            .when(self.archiving, |row| {
+                row.child(
+                    tool(
+                        "archive",
+                        Icon::new(CatalogIcon::Boxes),
+                        t!("explorer.command.archive"),
+                        ExplorerCommand::Archive,
+                    )
+                    .disabled(selected == 0 || !state.can_modify),
+                )
+            })
             .child(Separator::vertical())
             .child(
                 tool(

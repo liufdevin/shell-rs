@@ -68,6 +68,30 @@ pub(crate) struct SftpClient {
     fingerprint: String,
 }
 impl SftpClient {
+    /// Run a command on this client's own connection, with its output
+    /// kept up to 64 KiB at each end. A client on someone else's channel
+    /// has no connection to run it on.
+    pub(crate) async fn exec(
+        &self,
+        command: &str,
+        stop: futures::future::BoxFuture<'static, ()>,
+    ) -> Result<crate::ExecOutcome> {
+        let ssh = self
+            .ssh
+            .as_ref()
+            .ok_or_else(|| anyhow!(SftpError::CommandUnsupported))?;
+        let channel = crate::open_exec(ssh, command, std::time::Duration::from_secs(30)).await?;
+        channel
+            .finish(
+                crate::ExecLimits {
+                    head: 64 * 1024,
+                    tail: 64 * 1024,
+                },
+                stop,
+            )
+            .await
+    }
+
     pub async fn connect(
         connector: &SshConnector,
         config: &SshConnectionConfig,

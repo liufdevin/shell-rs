@@ -102,7 +102,16 @@ icon_assets!(
         // AI 助手's 批准方式.
         Hand,
         ShieldCheck,
-        ShieldAlert
+        ShieldAlert,
+        Smartphone,
+        Tablet,
+        Cpu,
+        HardDrive,
+        Router,
+        Wifi,
+        Cloud,
+        Database,
+        Wrench
     ]
 );
 

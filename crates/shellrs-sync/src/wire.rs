@@ -106,6 +106,7 @@ pub struct HostData {
     /// What the Backspace key sends. A copy an older version wrote has none,
     /// which reads as DEL, and an older version keeps it as it is.
     pub backspace: Backspace,
+    pub icon: Option<String>,
 }
 
 /// What the Backspace key sends: DEL, as most terminals do, or Ctrl+H,
@@ -509,6 +510,7 @@ fn parse_host(key: &RecordKey, r: &Reader) -> Result<HostData, String> {
         },
         legacy_algorithms,
         backspace,
+        icon: r.later(|r| r.optional_string("icon"), "icon", None)?,
     })
 }
 
@@ -584,6 +586,7 @@ fn known_fields(kind: &Kind) -> &'static [&'static str] {
             "terminal_encoding",
             "legacy_algorithms",
             "backspace",
+            "icon",
         ],
         Kind::Bookmark => &["host", "path", "sort_order"],
         Kind::Forward => &[
@@ -674,6 +677,9 @@ fn fields(data: &RecordData) -> Vec<(&'static str, Value)> {
                 out.push(("terminal_encoding", json!(encoding)));
             }
             out.push(("legacy_algorithms", json!(host.legacy_algorithms)));
+            if let Some(icon) = &host.icon {
+                out.push(("icon", json!(icon)));
+            }
             out.push(("backspace", json!(host.backspace.as_str())));
             out
         }
@@ -885,6 +891,7 @@ pub(crate) mod tests {
             terminal_encoding: None,
             legacy_algorithms: false,
             backspace: Backspace::Delete,
+            icon: None,
         }
     }
 

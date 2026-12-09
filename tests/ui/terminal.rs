@@ -957,6 +957,163 @@ async fn command_terminal_edits_at_the_cursor_with_arrows_home_end_and_delete(
 }
 
 #[gpui_kit::test]
+async fn command_terminal_browses_history_by_prefix_and_restores_the_draft(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::NewCommandTerminal), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window
+            .try_find("status-connection")
+            .is_some_and(|status| status.label() == Some("ShellLF 命令终端"))
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.input("alpha", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx)
+            .lines()
+            .any(|line| line.trim_end() == "ShellLF> alpha")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.input("al", cx);
+        window.press("up", cx);
+        window.input("X", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx)
+            .lines()
+            .any(|line| line.trim_end() == "ShellLF> alphaX")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.press("secondary-u", cx);
+        window.input("draft", cx);
+        window.press("up", cx);
+        window.press("down", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx)
+            .lines()
+            .any(|line| line.trim_end() == "ShellLF> draft")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.press("secondary-u", cx);
+        window.input("al", cx);
+        window.press("tab", cx);
+        window.press("right", cx);
+        window.input("!", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx)
+            .lines()
+            .any(|line| line.trim_end() == "ShellLF> alpha!")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.press("secondary-u", cx);
+        window.input("history -c", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx).contains("命令历史已清空")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn ctrl_c_cancels_a_terminal_that_is_still_connecting(cx: &mut TestAppContext) {
+    let mut store = HostStore::empty();
+    let host = store.insert_unnotified(HostDraft::new(
+        "slow-host",
+        "192.0.2.55",
+        22,
+        "root",
+        AuthKind::Password,
+        None,
+    ));
+    let factory = Arc::new(FakeTerminalFactory {
+        behavior: FakeBehavior::ConnectingForever,
+        ..FakeTerminalFactory::default()
+    });
+    let (handle, workspace) = open_workspace_with_remote_factory(cx, store, factory);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ConnectHost(host)), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find(("terminal", 1_u64)).is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(1))
+                .unwrap()
+                .read(cx)
+                .lifecycle(cx),
+            TerminalLifecycle::Starting
+        );
+        window.press("ctrl-c", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .is_some_and(|terminal| {
+                matches!(
+                    terminal.read(cx).lifecycle(cx),
+                    TerminalLifecycle::Exited { .. }
+                )
+            })
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn command_terminal_completion_lists_saved_ssh_hosts(cx: &mut TestAppContext) {
+    let mut store = HostStore::empty();
+    store.insert_unnotified(HostDraft::new(
+        "board",
+        "10.0.0.18",
+        2222,
+        "deploy",
+        AuthKind::Password,
+        None,
+    ));
+    let (handle, workspace) = open_workspace_with_store(cx, store);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::NewCommandTerminal), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window
+            .try_find("status-connection")
+            .is_some_and(|status| status.label() == Some("ShellLF 命令终端"))
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.input("ssh ", cx);
+        window.press("tab", cx);
+        window.press("right", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        local_screen(&workspace, cx)
+            .lines()
+            .any(|line| line.trim_end() == "ShellLF> ssh -p 2222 deploy@10.0.0.18")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn tab_keys_are_sent_to_the_focused_terminal_when_recent_switching_is_disabled(
     cx: &mut TestAppContext,
 ) {

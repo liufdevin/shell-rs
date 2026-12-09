@@ -14,7 +14,10 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 
-use super::{EditorId, EditorKey, cursor_label, format_label, indentation, language_for};
+use super::{
+    EditorId, EditorKey, LineEdit, comment_style, cursor_label, format_label, indentation,
+    language_for,
+};
 use crate::app::{
     CatalogIcon, CenterTab, CloseEditor, EDITOR_CONTEXT, EditorAction, EditorCommand,
     EditorShortcut, TranslateEditor,
@@ -65,6 +68,12 @@ enum Phase {
     Reloading,
 }
 
+struct OccurrenceSelection {
+    text: Rope,
+    primary: std::ops::Range<usize>,
+    next: usize,
+}
+
 /// A center tab that edits one text file.
 pub struct EditorPanel {
     id: EditorId,
@@ -82,6 +91,7 @@ pub struct EditorPanel {
     /// Close the tab once the save under way succeeds (保存 when closing).
     close_after_save: bool,
     cursor: Position,
+    occurrence: Option<OccurrenceSelection>,
     /// The workspace's focus handle, which commands from dialogs and
     /// buttons are dispatched on.
     dispatch: FocusHandle,
@@ -111,15 +121,22 @@ impl EditorPanel {
                 .default_value(text)
         });
         let saved = state.read(cx).text().clone();
-        let subscriptions = vec![
+        let mut subscriptions = vec![
             cx.subscribe(&state, |this, _, event: &InputEvent, cx| {
                 if matches!(event, InputEvent::Change) {
+                    this.occurrence = None;
                     this.update_dirty(cx);
                 }
             }),
             // The cursor moves without a change of text.
             cx.observe(&state, |this, state, cx| {
-                let cursor = state.read(cx).cursor_position();
+                let state = state.read(cx);
+                if this.occurrence.as_ref().is_some_and(|occurrence| {
+                    occurrence.primary != state.selected_range() || occurrence.text != *state.text()
+                }) {
+                    this.occurrence = None;
+                }
+                let cursor = state.cursor_position();
                 if cursor != this.cursor {
                     this.cursor = cursor;
                     cx.emit(EditorPanelEvent::Changed(this.id));
@@ -129,6 +146,19 @@ impl EditorPanel {
             cx.observe_global::<TerminalFont>(|_, cx| cx.notify()),
             cx.observe_global::<TerminalColors>(|_, cx| cx.notify()),
         ];
+        if let EditorSource::Remote { explorer, .. } = &source
+            && let Some(explorer) = explorer.upgrade()
+        {
+            subscriptions.push(cx.observe(&explorer, |this, explorer, cx| {
+                if let EditorSource::Remote { host, .. } = &mut this.source {
+                    let icon = &explorer.read(cx).host().icon;
+                    if host.icon != *icon {
+                        host.icon = icon.clone();
+                        cx.notify();
+                    }
+                }
+            }));
+        }
         Self {
             id,
             source,
@@ -141,6 +171,7 @@ impl EditorPanel {
             phase: Phase::Idle,
             close_after_save: false,
             cursor: Position::default(),
+            occurrence: None,
             dispatch,
             tab_group: None,
             _task: None,
@@ -199,6 +230,82 @@ impl EditorPanel {
             .focus_handle(cx)
             .contains_focused(window, cx)
     }
+
+    fn apply_line_edit(&mut self, edit: LineEdit, window: &mut Window, cx: &mut Context<Self>) {
+        if self.phase == Phase::Reloading
+            || !self.state.read(cx).focus_handle(cx).is_focused(window)
+        {
+            return;
+        }
+        if edit == LineEdit::SelectNextOccurrence {
+            self.select_next_occurrence(cx);
+            return;
+        }
+        self.occurrence = None;
+        let state = self.state.read(cx);
+        let text = state.value().to_string();
+        let selection = state.selected_range();
+        let reversed = state.is_selection_reversed();
+        let language = language_for(&self.location.path());
+        let comment = if edit == LineEdit::ToggleBlockComment {
+            super::block_comment_style(language)
+        } else {
+            comment_style(language)
+        };
+        let change = edit.apply(&text, selection, comment);
+        self.state.update(cx, |state, cx| {
+            if text[change.range.clone()] != change.replacement {
+                state.set_selected_range(change.range, cx);
+                state.replace(change.replacement, window, cx);
+            }
+            state.set_selected_range_with_direction(change.selection, reversed, cx);
+        });
+    }
+
+    fn select_next_occurrence(&mut self, cx: &mut Context<Self>) {
+        let previous = self.occurrence.take();
+        let mut next_occurrence = None;
+        self.state.update(cx, |state, cx| {
+            let text = state.value().to_string();
+            let selection = state.selected_range();
+            if selection.is_empty() {
+                let word = super::word_range(&text, selection.start);
+                next_occurrence = Some(OccurrenceSelection {
+                    text: state.text().clone(),
+                    next: word.end,
+                    primary: word.clone(),
+                });
+                state.set_selected_range(word, cx);
+                return;
+            }
+            let after = previous
+                .filter(|previous| previous.primary == selection && previous.text == *state.text())
+                .map_or(selection.end, |previous| previous.next);
+            let needle = &text[selection.clone()];
+            let limit = if after <= selection.start {
+                selection.start
+            } else {
+                text.len()
+            };
+            let found = text[after..limit]
+                .find(needle)
+                .map(|offset| after + offset)
+                .or_else(|| {
+                    (after >= selection.end)
+                        .then(|| text[..selection.start].find(needle))
+                        .flatten()
+                });
+            if let Some(start) = found {
+                state.add_selection(start..start + needle.len(), cx);
+            }
+            next_occurrence = Some(OccurrenceSelection {
+                text: state.text().clone(),
+                next: found.map_or(selection.start, |start| start + needle.len()),
+                primary: selection,
+            });
+        });
+        self.occurrence = next_occurrence;
+    }
     /// 「行 12，列 5」 for the window's status line.
     pub fn cursor_label(&self) -> String {
         cursor_label(self.cursor.line, self.cursor.character)
@@ -245,6 +352,7 @@ impl EditorPanel {
             EditorCommand::CopyPath => {
                 cx.write_to_clipboard(ClipboardItem::new_string(self.location.path()))
             }
+            EditorCommand::Edit(edit) => self.apply_line_edit(edit, window, cx),
         }
     }
 
@@ -519,6 +627,7 @@ impl EditorPanel {
                 host.address.clone(),
                 host.os,
             )
+            .icon(host.icon.clone())
             .small()
             .into_any_element(),
             EditorSource::Local { .. } => Icon::new(CatalogIcon::Laptop)
@@ -764,6 +873,9 @@ impl Render for EditorPanel {
                 div()
                     .id(("editor-text", id.0))
                     .test_support()
+                    .capture_any_mouse_down(cx.listener(|this, _, _, _| {
+                        this.occurrence = None;
+                    }))
                     .flex_1()
                     .min_h_0()
                     .bg(editor_bg)

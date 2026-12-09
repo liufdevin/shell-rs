@@ -1,6 +1,6 @@
 [package]
 name = "shellrs"
-version = "0.1.25-beta-10"
+version = "0.1.25"
 edition = "2024"
 publish = false
 description = "SSH client and host manager: terminal, SFTP, port forwarding"
@@ -92,6 +92,7 @@ async-channel = "2"
 # update has to be drawn.
 async-io = "2"
 base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 flate2 = "1"
 clap = { version = "4", features = ["derive"] }
 dirs = "6"

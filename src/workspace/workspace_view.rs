@@ -92,9 +92,10 @@ use crate::ssh::{
 };
 use crate::sync::{SyncEvent, SyncService};
 use crate::terminal::{
-    DEFAULT_FONT_SIZE, HostTerminalTransports, LocalPtyTransportProvider, LocalTerminalId,
-    LocalTerminalKind, LocalTerminalPanel, LocalTerminalPanelEvent, RemoteTerminalId, SavedName,
-    SearchDirection, SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
+    CommandHistory, DEFAULT_FONT_SIZE, HostTerminalTransports, LocalPtyTransportProvider,
+    LocalTerminalId, LocalTerminalKind, LocalTerminalPanel, LocalTerminalPanelEvent,
+    RemoteTerminalId, SavedName, SearchDirection, SharedCommandHistory,
+    SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
     SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
     SharedTerminalTransportFactory, TerminalCopy, TerminalPanel, TerminalPanelEvent, TerminalView,
 };
@@ -244,6 +245,7 @@ pub struct Workspace {
     /// one that only records.
     pub(super) analytics: Option<super::analytics::Reporting>,
     local_terminal_provider: SharedLocalTerminalTransportProvider,
+    command_terminal_history: SharedCommandHistory,
     administrator_launcher:
         Option<Arc<dyn super::local_terminal_window::AdministratorTerminalLauncher>>,
     administrator_launch_pending: bool,
@@ -353,6 +355,9 @@ impl Workspace {
             window,
             cx,
         );
+        this.command_terminal_history =
+            CommandHistory::shared(crate::app::data_dir().join("command-history.json"));
+        this.sync_command_candidates(cx);
         this.ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
         this.administrator_launcher = Some(Arc::new(
             super::local_terminal_window::SystemAdministratorTerminalLauncher,
@@ -694,6 +699,7 @@ impl Workspace {
                 }
             }),
             cx.observe_in(&store, window, |this, _, window, cx| {
+                this.sync_command_candidates(cx);
                 this.sync_cli_server(cx);
                 // The system a host runs decides which tools it is offered.
                 this.sync_tool_sidebar(window, cx);
@@ -989,6 +995,7 @@ impl Workspace {
             lan,
             analytics: None,
             local_terminal_provider,
+            command_terminal_history: CommandHistory::memory(),
             administrator_launcher: None,
             administrator_launch_pending: false,
             host_terminals,
@@ -1836,7 +1843,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_terminal(host_id, None, window, cx);
+        self.open_remote_terminal(host_id, None, false, window, cx);
     }
 
     fn on_duplicate_terminal(
@@ -1850,7 +1857,7 @@ impl Workspace {
         };
         let source = source.read(cx);
         let (host_id, copy) = (source.host_id(), source.copy_for_new_tab(cx));
-        self.open_remote_terminal(host_id, Some(copy), window, cx);
+        self.open_remote_terminal(host_id, Some(copy), false, window, cx);
     }
 
     fn on_duplicate_active_terminal(
@@ -1868,6 +1875,7 @@ impl Workspace {
         &mut self,
         host_id: HostId,
         copy: Option<TerminalCopy>,
+        command_terminal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1880,12 +1888,19 @@ impl Workspace {
         }
         let terminal_id = RemoteTerminalId(self.next_remote_terminal_id);
         self.next_remote_terminal_id += 1;
+        let transports = self
+            .lan_serial_transports
+            .get(&host_id)
+            .cloned()
+            .unwrap_or_else(|| self.host_terminals.clone());
+        let transports = if command_terminal {
+            transports.for_command_terminal()
+        } else {
+            transports
+        };
         let (panel, subscription) = new_terminal_panel(
             &self.store,
-            self.lan_serial_transports
-                .get(&host_id)
-                .cloned()
-                .unwrap_or_else(|| self.host_terminals.clone()),
+            transports,
             terminal_id,
             host_id,
             copy,
@@ -2131,6 +2146,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync_command_candidates(cx);
         let id = LocalTerminalId(self.next_local_terminal_id);
         self.next_local_terminal_id += 1;
         let name = Some(SavedName {
@@ -2140,7 +2156,9 @@ impl Workspace {
         });
         let (panel, subscription) = new_local_terminal_panel(
             id,
-            crate::terminal::command_terminal_factory(),
+            crate::terminal::command_terminal_factory_with_history(
+                self.command_terminal_history.clone(),
+            ),
             name,
             window,
             cx,
@@ -2158,6 +2176,28 @@ impl Workspace {
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
         });
+    }
+
+    fn sync_command_candidates(&self, cx: &App) {
+        let store = self.store.read(cx);
+        let candidates = store
+            .hosts()
+            .iter()
+            .filter(|host| host.is_ssh())
+            .filter_map(|host| store.login(host.id))
+            .map(|login| {
+                let target = format!("{}@{}", login.user, login.host);
+                if login.port == 22 {
+                    format!("ssh {target}")
+                } else {
+                    format!("ssh -p {} {target}", login.port)
+                }
+            })
+            .collect();
+        self.command_terminal_history
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .set_candidates(candidates);
     }
 
     pub fn remote_management(&self) -> &Entity<crate::remote::Service> {
@@ -3502,7 +3542,9 @@ impl Workspace {
             let factory = if let Some(factory) = self.lan_local_factories.get(&action.0) {
                 factory.clone()
             } else if panel.read(cx).is_command_terminal() {
-                crate::terminal::command_terminal_factory()
+                crate::terminal::command_terminal_factory_with_history(
+                    self.command_terminal_history.clone(),
+                )
             } else if let Some(launch) = self.local_launches.get(&action.0) {
                 let mut launch = launch.clone();
                 if launch.shell.cmder_directory().is_none() {
@@ -4705,7 +4747,7 @@ fn new_local_terminal_panel(
                 let host = this.store.update(cx, |store, cx| {
                     store.insert_temporary(command.draft(), None, cx)
                 });
-                this.connect_host(host, window, cx);
+                this.open_remote_terminal(host, None, true, window, cx);
                 let id = *id;
                 cx.defer_in(window, move |this, window, cx| {
                     this.on_close_local_terminal(&CloseLocalTerminal(id), window, cx);
@@ -5046,7 +5088,7 @@ impl Workspace {
             let mut transports = self.host_terminals.clone();
             transports.serial = factory;
             self.lan_serial_transports.insert(host, transports);
-            self.open_remote_terminal(host, None, window, cx);
+            self.open_remote_terminal(host, None, false, window, cx);
             let key = format!("lan-device:{peer}:{device}");
             let panels: Vec<_> = self
                 .terminals

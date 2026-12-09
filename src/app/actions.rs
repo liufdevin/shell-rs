@@ -1076,6 +1076,7 @@ pub enum ExplorerCommand {
     Rename {
         remote: bool,
     },
+    Archive,
     New {
         remote: bool,
         kind: crate::explorer::NewEntryKind,
@@ -1166,6 +1167,7 @@ pub enum EditorCommand {
     /// 放弃修改 in the close question: close without saving.
     CloseConfirmed,
     CopyPath,
+    Edit(crate::editor::LineEdit),
 }
 
 #[derive(Action, Clone, PartialEq, Eq)]

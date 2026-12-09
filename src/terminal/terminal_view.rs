@@ -406,6 +406,7 @@ pub struct TerminalView {
     takes_dropped_files: bool,
     reconnect_action: Option<Box<dyn Action>>,
     close_action: Option<Box<dyn Action>>,
+    cancel_action: Option<Box<dyn Action>>,
     /// Set by Enter or Space after the connection ended, until the
     /// terminal starts again: keys queued meanwhile do not act twice.
     reconnect_pending: bool,
@@ -832,6 +833,7 @@ impl TerminalView {
             takes_dropped_files: false,
             reconnect_action: None,
             close_action: None,
+            cancel_action: None,
             reconnect_pending: false,
             find: None,
             translation: None,
@@ -953,6 +955,10 @@ impl TerminalView {
         self.close_action = Some(Box::new(close));
         self.engine
             .update(cx, |engine, _| engine.enable_reconnect_on_enter());
+    }
+
+    pub(super) fn set_cancel_action(&mut self, cancel: impl Action) {
+        self.cancel_action = Some(Box::new(cancel));
     }
 
     pub fn restart(&mut self, cx: &mut Context<Self>) {
@@ -2068,6 +2074,16 @@ impl TerminalView {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if self.focus_handle.is_focused(window)
+            && matches!(self.lifecycle(cx), TerminalLifecycle::Starting)
+            && event.keystroke.modifiers.control
+            && event.keystroke.key == "c"
+            && let Some(cancel) = self.cancel_action.as_ref()
+        {
+            window.dispatch_action(cancel.boxed_clone(), cx);
+            cx.stop_propagation();
+            return;
+        }
         let ended_action = match ended_key(event, &self.lifecycle(cx)) {
             Some(EndedKey::Reconnect) => self.reconnect_action.as_ref(),
             Some(EndedKey::Close) => self.close_action.as_ref(),

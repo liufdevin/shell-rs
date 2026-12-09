@@ -3,7 +3,10 @@ use super::error::{
     AgentProblem, AgentUnreachable, AuthError, ConnectError, ForwardProblem, KnownHostsError,
     MissingCredential, PasswordWanted, RouteFailure, WrapErr, find_cause, wrap,
 };
-use super::login::{DEFAULT_KEY_FILES, HostLogin, JumpLogin, LoginMethod, LoginRoute, ProxyLogin};
+use super::login::{
+    ConnectionProgress, DEFAULT_KEY_FILES, HostLogin, JumpLogin, LoginMethod, LoginRoute,
+    ProxyLogin,
+};
 use super::prompt::{
     AuthenticationRequest, ConnectionPrompt, ConnectionPromptField, ConnectionPromptKind,
     ConnectionPromptReply, ConnectionSecret,
@@ -58,17 +61,33 @@ static NEXT_PROMPT_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 pub struct SshConnectionConfig {
     login: HostLogin,
+    progress: Option<Arc<dyn Fn(ConnectionProgress) + Send + Sync>>,
 }
 
 impl From<&HostLogin> for SshConnectionConfig {
     fn from(login: &HostLogin) -> Self {
         Self {
             login: login.clone(),
+            progress: None,
         }
     }
 }
 
 impl SshConnectionConfig {
+    pub fn with_progress(
+        mut self,
+        progress: impl Fn(ConnectionProgress) + Send + Sync + 'static,
+    ) -> Self {
+        self.progress = Some(Arc::new(progress));
+        self
+    }
+
+    fn report(&self, progress: ConnectionProgress) {
+        if let Some(report) = &self.progress {
+            report(progress);
+        }
+    }
+
     /// See [`HostLogin::shell_only`].
     pub fn shell_only(&self) -> bool {
         self.login.shell_only
@@ -199,6 +218,7 @@ impl SshConnector {
         forwarded: Option<mpsc::UnboundedSender<ForwardedTcpip>>,
     ) -> Result<(client::Handle<SshClientHandler>, String)> {
         let login = &config.login;
+        config.report(ConnectionProgress::Resolving);
         let (host, port) = if let Some(resolver) = self.endpoint_resolver.clone() {
             let original = login.clone();
             tokio::task::spawn_blocking(move || resolver.resolve(&original)).await??
@@ -206,11 +226,23 @@ impl SshConnector {
             (login.host.clone(), login.port)
         };
         // Resolution changes where we dial, not the identity we trust or authenticate.
+        config.report(ConnectionProgress::Connecting);
         let tunnel = self
             .open_route(&login.route, &host, port, &broker, secrets)
             .await?;
-        self.log_in(tunnel, login, None, &broker, secrets, forwarded)
-            .await
+        let connected = self
+            .log_in(
+                tunnel,
+                login,
+                None,
+                &broker,
+                secrets,
+                forwarded,
+                Some(config),
+            )
+            .await?;
+        config.report(ConnectionProgress::OpeningShell);
+        Ok(connected)
     }
 
     /// A stream to `host:port` by `route`: a socket, through the proxy, or a
@@ -242,6 +274,7 @@ impl SshConnector {
 
     /// Open the SSH connection to `login`'s host over `tunnel` and log in.
     /// `jump_host` names a jump host, for its questions.
+    #[allow(clippy::too_many_arguments)]
     async fn log_in(
         &self,
         tunnel: Tunnel,
@@ -250,6 +283,7 @@ impl SshConnector {
         broker: &Arc<SshPrompts>,
         secrets: &SharedSecretSource,
         forwarded: Option<mpsc::UnboundedSender<ForwardedTcpip>>,
+        progress: Option<&SshConnectionConfig>,
     ) -> Result<(SshHandle, String)> {
         let fingerprint = Arc::new(Mutex::new(String::new()));
         let handler = SshClientHandler {
@@ -263,12 +297,18 @@ impl SshConnector {
             fingerprint: fingerprint.clone(),
             forwarded,
         };
+        if let Some(config) = progress {
+            config.report(ConnectionProgress::VerifyingHost);
+        }
         let connect = async {
             client::connect_stream(ssh_config(login.legacy_algorithms), tunnel, handler)
                 .await
                 .wrap_err(ConnectError::Handshake)
         };
         let mut handle = step(broker, connect).await?;
+        if let Some(config) = progress {
+            config.report(ConnectionProgress::Authenticating);
+        }
         let prompts = Asker {
             prompts: broker,
             jump_host,
@@ -351,7 +391,7 @@ impl SshConnector {
             None => Box::new(step(broker, tcp(&hop.host, hop.port, self.nat64)).await?),
         };
         let (handle, _) = self
-            .log_in(tunnel, hop, Some(name), broker, secrets, None)
+            .log_in(tunnel, hop, Some(name), broker, secrets, None, None)
             .await?;
         let (next_host, next_port) = next;
         let open = async {
@@ -966,9 +1006,14 @@ async fn authenticate(
     let mut methods = remaining_methods(first);
     let mut partial = false;
 
-    // A login without a password tries the agent quietly and moves on; a
-    // login that is only the agent says what went wrong with it.
-    if matches!(method, LoginMethod::NoPassword | LoginMethod::Agent) {
+    // A local credential that needs nothing typed is tried first: a password
+    // login asks only after the agent and default keys have had their turn,
+    // as OpenSSH does. A login that is only the agent still says what went
+    // wrong with it.
+    if matches!(
+        method,
+        LoginMethod::Password | LoginMethod::NoPassword | LoginMethod::Agent
+    ) {
         if methods.contains(&MethodKind::PublicKey) {
             match try_agent(handle, user, &connector.agent).await? {
                 Ok(result) => {
@@ -989,29 +1034,24 @@ async fn authenticate(
         }
     }
 
-    if matches!(method, LoginMethod::NoPassword | LoginMethod::Key)
-        && methods.contains(&MethodKind::PublicKey)
+    if matches!(
+        method,
+        LoginMethod::Password | LoginMethod::NoPassword | LoginMethod::Key
+    ) && methods.contains(&MethodKind::PublicKey)
     {
         let paths = key_paths(login, connector.key_dir.as_deref())?;
         for path in paths {
-            let Some(key) = load_private_key(&path, secrets, broker).await? else {
+            let passphrase_path = (method == LoginMethod::Key).then_some(path.as_path());
+            let Some(key) = load_private_key(&path, secrets, broker, passphrase_path).await? else {
                 continue;
             };
-            let hash = handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|_| anyhow!(AuthError::RsaHash))?
-                .flatten();
-            let result = handle
-                .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                .await
-                .map_err(|_| anyhow!(AuthError::KeyFailed))?;
+            let result = public_key_auth(handle, user, key).await?;
             if result.success() {
                 return Ok(());
             }
-            partial = is_partial(&result);
+            partial |= is_partial(&result);
             methods = remaining_methods(result);
-            if partial {
+            if partial || !methods.contains(&MethodKind::PublicKey) {
                 break;
             }
         }
@@ -1159,6 +1199,22 @@ async fn try_agent(
     Ok(last.ok_or(AgentProblem::Unsigned))
 }
 
+async fn public_key_auth(
+    handle: &mut SshHandle,
+    user: &str,
+    key: russh::keys::PrivateKey,
+) -> Result<AuthResult> {
+    let hash = handle
+        .best_supported_rsa_hash()
+        .await
+        .map_err(|_| anyhow!(AuthError::RsaHash))?
+        .flatten();
+    handle
+        .authenticate_publickey(user, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+        .await
+        .map_err(|_| anyhow!(AuthError::KeyFailed))
+}
+
 #[cfg(unix)]
 async fn connect_agent(location: &AgentLocation) -> Result<Agent, AgentProblem> {
     use russh::keys::agent::client::AgentClient;
@@ -1241,6 +1297,7 @@ async fn load_private_key(
     path: &Path,
     secrets: &SharedSecretSource,
     broker: Asker<'_>,
+    passphrase_path: Option<&Path>,
 ) -> Result<Option<russh::keys::PrivateKey>> {
     if !path.exists() {
         return Ok(None);
@@ -1248,14 +1305,18 @@ async fn load_private_key(
     match load_secret_key(path, None) {
         Ok(key) => return Ok(Some(key)),
         Err(russh::keys::Error::KeyIsEncrypted) => {}
+        Err(_) if passphrase_path.is_none() => return Ok(None),
         Err(_) => bail!(AuthError::KeyUnreadable {
             path: path.to_path_buf(),
         }),
     }
+    let Some(passphrase_path) = passphrase_path else {
+        return Ok(None);
+    };
     // Passphrases are saved per key file, so one saved answer unlocks the same
     // key for every host that uses it.
     let mut saved_rejected = false;
-    if let Some(saved) = read_secret(secrets, &SecretRef::passphrase(path)).await {
+    if let Some(saved) = read_secret(secrets, &SecretRef::passphrase(passphrase_path)).await {
         if let Ok(key) = load_secret_key(path, Some(saved.as_str())) {
             return Ok(Some(key));
         }
@@ -1268,7 +1329,7 @@ async fn load_private_key(
                 rejected: saved_rejected,
             },
             AuthenticationRequest::Passphrase {
-                key_path: path.to_path_buf(),
+                key_path: passphrase_path.to_path_buf(),
                 saved_rejected,
             },
         )

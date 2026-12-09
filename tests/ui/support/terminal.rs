@@ -8,6 +8,8 @@ type WritesByRun = Arc<Mutex<Vec<(usize, Vec<u8>)>>>;
 pub enum FakeBehavior {
     #[default]
     Running,
+    /// Authenticate forever: no Started, so the tab stays in Starting.
+    ConnectingForever,
     ExitFirst,
     FailFirst,
     ReportsOs(HostOs),
@@ -206,6 +208,14 @@ impl TerminalTransport for FakeTerminalTransport {
         commands: mpsc::Receiver<TerminalTransportCommand>,
         events: async_channel::Sender<TerminalTransportEvent>,
     ) -> anyhow::Result<()> {
+        if matches!(self.behavior, FakeBehavior::ConnectingForever) {
+            while let Ok(command) = commands.recv() {
+                if matches!(command, TerminalTransportCommand::Shutdown) {
+                    break;
+                }
+            }
+            return Ok(());
+        }
         if matches!(self.behavior, FakeBehavior::FailFirst) && self.run == 1 {
             anyhow::bail!("测试启动失败");
         }

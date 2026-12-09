@@ -7,7 +7,9 @@ use super::{
     TransferAnswer, TransferProgress, TransferQuestion, UploadRequest,
     edit::{ReadFailure, SaveFailure},
 };
-use crate::{ConnectionPrompt, ConnectionPromptReply, HostLogin, Latency, SftpChannel};
+use crate::{
+    ConnectionPrompt, ConnectionPromptReply, ExecOutcome, HostLogin, Latency, SftpChannel,
+};
 use anyhow::Result;
 use futures::future::BoxFuture;
 use std::{path::PathBuf, sync::Arc};
@@ -34,6 +36,13 @@ pub enum RemoteOperation {
     /// Create an empty file; fails if the name exists.
     CreateFile {
         path: RemotePath,
+    },
+    /// `tar -czf` selected names in `directory` into `name`. The server
+    /// needs `tar` and `gzip`.
+    Archive {
+        directory: RemotePath,
+        names: Vec<String>,
+        name: String,
     },
     SetPermissions {
         paths: Vec<RemotePath>,
@@ -246,4 +255,15 @@ pub trait SftpChannelOpener: Send + Sync + 'static {
     /// [`TerminalNotConnected`](super::TerminalNotConnected) while there is
     /// no connection to open it on, which is retried like a dropped one.
     fn open(&self) -> BoxFuture<'static, Result<SftpChannel>>;
+
+    /// Run a command on this connection, for an operation that needs the
+    /// server's own tools. Openers that cannot run commands leave this.
+    fn exec(
+        &self,
+        command: String,
+        stop: BoxFuture<'static, ()>,
+    ) -> BoxFuture<'static, Result<ExecOutcome>> {
+        let _ = (command, stop);
+        Box::pin(async move { Err(super::SftpError::CommandUnsupported.into()) })
+    }
 }

@@ -593,6 +593,7 @@ fn converted(host: &Host, protocol: ProtocolChoice) -> HostDraft {
         ProtocolChoice::Telnet => HostDraft::telnet("", "", TELNET_PORT, None),
         ProtocolChoice::Serial => HostDraft::serial("", "", SerialSettings::default(), None),
     };
+    draft.icon = old.icon;
     draft.name = old.name;
     draft.group = old.group;
     draft.notes = old.notes;

@@ -27,6 +27,11 @@ pub enum PaneOperation {
         from: String,
         to: String,
     },
+    Archive {
+        directory: String,
+        names: Vec<String>,
+        name: String,
+    },
     Create {
         kind: NewEntryKind,
         name: String,
@@ -45,6 +50,7 @@ pub(super) struct PendingOperation {
     /// The title of the notification that says it failed.
     failure: fn() -> SharedString,
     select: Option<String>,
+    select_directory: Option<String>,
     /// A new file, to open in the editor once it exists (WinSCP does).
     edit: Option<String>,
     /// Paths 查找文件 deleted: its window hears how it went, and says it.
@@ -57,6 +63,7 @@ impl PaneOperation {
         match self {
             PaneOperation::Delete(_) => || t!("explorer.operation.delete_failed"),
             PaneOperation::Rename { .. } => || t!("explorer.operation.rename_failed"),
+            PaneOperation::Archive { .. } => || t!("explorer.archive.failed"),
             PaneOperation::Create { .. } | PaneOperation::CreateFolders { .. } => {
                 || t!("explorer.operation.create_failed")
             }
@@ -69,6 +76,7 @@ impl PaneOperation {
         match self {
             PaneOperation::Rename { to, .. } => Some(to.clone()),
             PaneOperation::Create { name, .. } => Some(name.clone()),
+            PaneOperation::Archive { name, .. } => Some(name.clone()),
             _ => None,
         }
     }
@@ -88,6 +96,15 @@ impl PaneOperation {
             PaneOperation::Rename { from, to } => RemoteOperation::Rename {
                 from: directory.join(from)?,
                 to: directory.join(to)?,
+            },
+            PaneOperation::Archive {
+                directory,
+                names,
+                name,
+            } => RemoteOperation::Archive {
+                directory: RemotePath::new(directory.as_str())?,
+                names: names.clone(),
+                name: name.clone(),
             },
             PaneOperation::Create {
                 kind: NewEntryKind::Folder,
@@ -125,6 +142,9 @@ impl PaneOperation {
             PaneOperation::Delete(names) => provider.trash(&paths(names)),
             PaneOperation::Rename { from, to } => {
                 provider.rename(&directory.join(from), &directory.join(to))
+            }
+            PaneOperation::Archive { .. } => {
+                anyhow::bail!("{}", t!("explorer.archive.remote_only"))
             }
             PaneOperation::Create {
                 kind: NewEntryKind::Folder,
@@ -183,12 +203,21 @@ impl ExplorerPanel {
                 remote,
                 failure: operation.failure_title(),
                 select: operation.result_name(),
+                select_directory: match &operation {
+                    PaneOperation::Archive { directory, .. } => Some(directory.clone()),
+                    _ => None,
+                },
                 edit,
                 found: None,
                 sync_folder,
             },
         );
-        pane.update(cx, |pane, cx| pane.set_busy(true, cx));
+        pane.update(cx, |pane, cx| {
+            pane.set_busy(true, cx);
+            if let PaneOperation::Archive { name, .. } = &operation {
+                pane.set_operation_status(Some(t!("explorer.archive.running", name = name)), cx);
+            }
+        });
         if remote {
             match operation.to_remote(&directory) {
                 Ok(operation) => self.send(SftpCommand::Operate {
@@ -230,7 +259,12 @@ impl ExplorerPanel {
         let pane = self.pane(pending.remote).clone();
         pane.update(cx, |pane, cx| {
             pane.set_busy(false, cx);
-            if let (Ok(()), Some(name)) = (&result, pending.select) {
+            if let (Ok(()), Some(name)) = (&result, pending.select)
+                && pending
+                    .select_directory
+                    .as_ref()
+                    .is_none_or(|directory| *directory == pane.path())
+            {
                 pane.select_after_load(name);
             }
         });
@@ -283,6 +317,7 @@ impl ExplorerPanel {
                 remote: true,
                 failure: || t!("explorer.operation.delete_failed"),
                 select: None,
+                select_directory: None,
                 edit: None,
                 found: Some(paths.clone()),
                 sync_folder: None,

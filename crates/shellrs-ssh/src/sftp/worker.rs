@@ -14,7 +14,8 @@ use super::{
     journal::{DownloadJournal, Journal},
     meter::TransferMeter,
     model::{scp_local_target, scp_remote_target},
-    operations, sync,
+    operations::{self, CommandOutput, CommandRunner},
+    sync,
     upload::UploadBatch,
 };
 use crate::{LATENCY_INTERVAL, SshConnectionConfig, SshConnector, SshPrompts};
@@ -163,6 +164,11 @@ impl SftpWorker {
             let client = client.clone();
             let busy = busy.clone();
             let cancel_tx = cancel_tx.clone();
+            let operation_shutdown = shutdown.clone();
+            let opener = match &self.route {
+                SftpRoute::Channel { opener, .. } => Some(opener.clone()),
+                SftpRoute::Login(_) => None,
+            };
             tokio::spawn(async move {
                 while let Ok(command) = commands.recv().await {
                     match command {
@@ -212,11 +218,32 @@ impl SftpWorker {
                             let shared = client.clone();
                             let connected = client.read().await.clone();
                             let events = events.clone();
+                            let opener = opener.clone();
+                            let shutdown = operation_shutdown.clone();
                             tokio::spawn(async move {
                                 let result = match connected {
                                     Some(connected) => {
-                                        match operations::run(connected.as_ref(), &operation).await
-                                        {
+                                        let result = match &operation {
+                                            super::RemoteOperation::Archive { .. } => {
+                                                let runner = ExecRoute {
+                                                    client: connected.clone(),
+                                                    opener,
+                                                    shared: shared.clone(),
+                                                    shutdown,
+                                                };
+                                                operations::archive(
+                                                    connected.as_ref(),
+                                                    &runner,
+                                                    &operation,
+                                                )
+                                                .await
+                                            }
+                                            _ => {
+                                                operations::run(connected.as_ref(), &operation)
+                                                    .await
+                                            }
+                                        };
+                                        match result {
                                             Ok(()) => Ok(()),
                                             Err(error) => {
                                                 drop_broken(&shared, &connected, &events, &error)
@@ -849,4 +876,53 @@ async fn forget(
             .send(EngineEvent::Disconnected(Disconnect::Dropped))
             .await;
     }
+}
+
+/// The command channel of whichever connection the worker has: the SFTP
+/// client's own for a login of its own, or the opener's beside a terminal.
+struct ExecRoute {
+    client: Arc<SftpClient>,
+    opener: Option<Arc<dyn super::SftpChannelOpener>>,
+    shared: Arc<RwLock<Option<Arc<SftpClient>>>>,
+    shutdown: watch::Receiver<bool>,
+}
+
+impl CommandRunner for ExecRoute {
+    fn run(&self, command: String) -> futures::future::BoxFuture<'static, Result<CommandOutput>> {
+        let client = self.client.clone();
+        let opener = self.opener.clone();
+        let shared = self.shared.clone();
+        let mut shutdown = self.shutdown.clone();
+        Box::pin(async move {
+            let stopped_client = client.clone();
+            let stop = Box::pin(async move {
+                tokio::select! {
+                    () = replaced(&shared, &stopped_client) => {},
+                    () = stopped_client.closed() => {},
+                    _ = shutdown.wait_for(|shutdown| *shutdown) => {},
+                }
+            });
+            let outcome = match opener {
+                Some(opener) => opener.exec(command, stop).await?,
+                None => client.exec(&command, stop).await?,
+            };
+            if outcome.end == crate::ExecEnd::Stopped {
+                return Err(Cancelled.into());
+            }
+            Ok(CommandOutput {
+                exit: match outcome.end {
+                    crate::ExecEnd::Exited(Some(crate::ExecExit::Code(code))) => Some(code),
+                    _ => None,
+                },
+                stdout: kept_text(&outcome.stdout),
+                stderr: kept_text(&outcome.stderr),
+            })
+        })
+    }
+}
+
+fn kept_text(bytes: &crate::KeptBytes) -> String {
+    let mut output = String::from_utf8_lossy(bytes.head()).into_owned();
+    output.push_str(&String::from_utf8_lossy(&bytes.tail()));
+    output
 }

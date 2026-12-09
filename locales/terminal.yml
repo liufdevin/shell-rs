@@ -371,8 +371,20 @@ terminal.command.closed:
   zh-CN: 命令终端已关闭
   en: Command terminal closed
 terminal.command.usage:
-  zh-CN: 用法：ssh 用户名@地址 [-p 端口] 或 ssh -l 用户名 地址；exit 退出命令提示符
-  en: "Usage: ssh user@host [-p port] or ssh -l user host; exit ends the command prompt"
+  zh-CN: 用法：ssh 用户名@地址 [-p 端口] 或 ssh -l 用户名 地址；history 查看历史，history -c 清空历史，Ctrl+R 搜索历史，exit 退出命令提示符
+  en: "Usage: ssh user@host [-p port] or ssh -l user host; history lists commands, history -c clears them, Ctrl+R searches; exit ends the command prompt"
+terminal.command.history_search:
+  zh-CN: 搜索：%{query}（再按 Ctrl+R 查找更早的匹配）
+  en: "Search: %{query} (press Ctrl+R again for an earlier match)"
+terminal.command.history_empty:
+  zh-CN: 还没有命令历史。
+  en: No command history yet.
+terminal.command.history_cleared:
+  zh-CN: 命令历史已清空。
+  en: Command history cleared.
+terminal.command.history_clear_failed:
+  zh-CN: 无法清空命令历史：%{error}
+  en: "Could not clear command history: %{error}"
 
 terminal.htop_hint.message:
   zh-CN: htop 核心列表占满了屏幕，进程列表已被遮挡

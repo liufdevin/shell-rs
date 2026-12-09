@@ -1,5 +1,32 @@
 _version: 2
 
+explorer.command.archive:
+  zh-CN: 打包…
+  en: Create archive…
+explorer.archive.title:
+  zh-CN: 打包选中项目
+  en: Archive selected items
+explorer.archive.label:
+  zh-CN: 压缩包名称
+  en: Archive name
+explorer.archive.commit:
+  zh-CN: 打包
+  en: Create archive
+explorer.archive.description.one:
+  en: "Create a tar.gz archive of the selected item in %{path}. The server needs tar and gzip."
+explorer.archive.description.other:
+  zh-CN: "将选中的 %{count} 个项目打包为 tar.gz，保存在 %{path}。服务器需提供 tar 和 gzip。"
+  en: "Create a tar.gz archive of %{count} selected items in %{path}. The server needs tar and gzip."
+explorer.archive.running:
+  zh-CN: 正在打包 %{name}…
+  en: Creating %{name}…
+explorer.archive.failed:
+  zh-CN: 打包失败
+  en: Couldn’t create archive
+explorer.archive.remote_only:
+  zh-CN: 打包仅支持远程文件
+  en: Archiving is available for remote files only
+
 # The SFTP tab: the two file lists, their toolbars and menus, the dialogs
 # they open, the transfer queue and the preview.
 

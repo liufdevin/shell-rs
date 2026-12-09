@@ -44,6 +44,7 @@ struct RecentRow {
     name: SharedString,
     address: String,
     group: Option<SharedString>,
+    icon: Option<SharedString>,
     os: Option<HostOs>,
     protocol: ProtocolKind,
     /// The host's own address, which colours a mark without a brand.
@@ -84,6 +85,7 @@ impl RecentHosts {
                 group: host
                     .group
                     .map(|id| SharedString::from(store.group_path(id))),
+                icon: host.icon.clone(),
                 os: host.os,
                 protocol: host.kind(),
                 host_address: host.address.clone(),
@@ -207,6 +209,7 @@ impl RecentHosts {
                             row.host_address.clone(),
                             row.os,
                         )
+                        .icon(row.icon.clone())
                         .protocol(row.protocol),
                     )
                     .child(

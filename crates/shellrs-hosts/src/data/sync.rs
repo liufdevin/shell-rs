@@ -465,6 +465,7 @@ impl HostData {
                     terminal_encoding: (host.terminal_encoding != crate::TerminalEncoding::Utf8)
                         .then(|| host.terminal_encoding.key().to_owned()),
                     legacy_algorithms: host.legacy_algorithms && host.is_ssh(),
+                    icon: host.icon.as_deref().map(str::to_owned),
                     backspace: match host.backspace {
                         crate::Backspace::Delete => sync::Backspace::Delete,
                         crate::Backspace::ControlH => sync::Backspace::ControlH,
@@ -1134,6 +1135,7 @@ impl HostData {
                     .as_deref()
                     .and_then(crate::TerminalEncoding::from_key)
                     .unwrap_or_default();
+                draft.icon = data.icon.clone().map(Into::into);
                 draft.backspace = match data.backspace {
                     sync::Backspace::Delete => crate::Backspace::Delete,
                     sync::Backspace::ControlH => crate::Backspace::ControlH,
@@ -2068,6 +2070,7 @@ mod tests {
                 terminal_encoding: None,
                 legacy_algorithms: false,
                 backspace: sync::Backspace::Delete,
+                icon: None,
             }),
         };
         let export = store.sync_export();
@@ -2241,6 +2244,26 @@ mod tests {
             .get(&SecretRef::password("root", "bastion.example", 22))
             .unwrap();
         assert_eq!(mine.as_deref().map(String::as_str), Some("pw-mine"));
+    }
+
+    #[test]
+    fn a_host_icon_syncs_and_can_return_to_automatic() {
+        let (vault, keys) = vault();
+        let mut a = Device::new('a');
+        let mut b = Device::new('b');
+        let mut draft = HostDraft::telnet("switch", "switch.local", 23, None);
+        draft.icon = Some("network".into());
+        let id = a.store.insert(draft);
+        a.sync(&vault, &keys);
+        b.sync(&vault, &keys);
+        let host = &b.store.hosts()[0];
+        assert_eq!(host.icon.as_deref(), Some("network"));
+        let mut draft = host.draft();
+        draft.icon = None;
+        b.store.update(host.id, draft);
+        b.sync(&vault, &keys);
+        a.sync(&vault, &keys);
+        assert!(a.store.host(id).unwrap().icon.is_none());
     }
 
     #[test]

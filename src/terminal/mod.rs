@@ -5,6 +5,7 @@ mod box_drawing;
 mod broadcast;
 mod cmder;
 mod command_group;
+mod command_history;
 mod command_terminal;
 #[cfg(any(windows, test))]
 mod conpty_startup;
@@ -47,6 +48,8 @@ pub use background::{BackgroundImage, TerminalBackground};
 pub(crate) use broadcast::BroadcastSelection;
 pub use cmder::Cmder;
 pub(crate) use command_group::CommandGroupStatus;
+pub(crate) use command_history::{CommandHistory, SharedCommandHistory};
+pub(crate) use command_terminal::command_terminal_factory_with_history;
 pub use command_terminal::{SshCommand, command_terminal_factory};
 pub use directory::ReportedDirectory;
 pub use directory_setup::{

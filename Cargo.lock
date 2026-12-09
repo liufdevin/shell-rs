@@ -9039,7 +9039,7 @@ dependencies = [
 
 [[package]]
 name = "shellrs"
-version = "0.1.25-beta-10"
+version = "0.1.25"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -9057,6 +9057,7 @@ dependencies = [
  "futures",
  "global-hotkey",
  "gpui-kit",
+ "image",
  "keyring",
  "libc",
  "minisign",
@@ -9133,7 +9134,7 @@ dependencies = [
 
 [[package]]
 name = "shellrs-cli"
-version = "0.1.25-beta-10"
+version = "0.1.25"
 dependencies = [
  "anyhow",
  "clap",

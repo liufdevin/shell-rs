@@ -26,6 +26,7 @@ pub struct HostMark {
     name: SharedString,
     address: SharedString,
     os: Option<HostOs>,
+    icon: Option<SharedString>,
     protocol: ProtocolKind,
     /// The connection the mark stands for on a tab, when it has one.
     state: Option<ConnectionState>,
@@ -48,12 +49,18 @@ impl HostMark {
             name: name.into(),
             address: address.into(),
             os,
+            icon: None,
             protocol: ProtocolKind::Ssh,
             state: None,
             presence: None,
             size: Size::Medium,
             tooltip: true,
         }
+    }
+
+    pub fn icon(mut self, icon: Option<SharedString>) -> Self {
+        self.icon = icon;
+        self
     }
 
     /// The mark of a Telnet or serial host, whatever `os` says: the name's
@@ -91,7 +98,7 @@ impl Sizable for HostMark {
 }
 
 impl RenderOnce for HostMark {
-    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let compact = matches!(self.size, Size::XSmall | Size::Small);
         let icon = |icon: Icon| {
             if compact {
@@ -103,7 +110,11 @@ impl RenderOnce for HostMark {
         };
         let own: Hsla = rgb(mark_color(&self.address)).into();
         let white: Hsla = rgb(MARK_INK).into();
-        let os = self.os.filter(|_| self.protocol.is_ssh());
+        let os = self
+            .icon
+            .as_deref()
+            .and_then(super::host_icon::system)
+            .or_else(|| self.os.filter(|_| self.protocol.is_ssh()));
         let (background, ink, glyph, description) = match os {
             Some(os) => {
                 let (background, ink) = match (os.brand_color(), os.brand_foreground()) {
@@ -148,6 +159,38 @@ impl RenderOnce for HostMark {
             ),
         };
         let offline = self.state.filter(|state| !state.is_connected());
+        let presence = self
+            .presence
+            .filter(|_| self.protocol == ProtocolKind::Serial && self.state.is_none());
+        let custom = self.icon.as_ref().and_then(|value| {
+            if let Some((_, preset)) = super::host_icon::PRESETS
+                .iter()
+                .find(|(key, _)| value.as_ref() == *key)
+            {
+                return Some(icon(Icon::new(*preset)));
+            }
+            if !value.starts_with(super::host_icon::PNG_PREFIX) {
+                return None;
+            }
+            let image = window.use_asset::<super::host_icon::Thumbnail>(value, cx)??;
+            Some(
+                img(image)
+                    .size_full()
+                    .rounded_full_style(cx)
+                    .object_fit(ObjectFit::Contain)
+                    .grayscale(offline.is_some() || presence.is_some_and(|p| !p.is_online()))
+                    .into_any_element(),
+            )
+        });
+        let (background, ink, glyph, description) = match custom {
+            Some(glyph) => (
+                own,
+                white,
+                glyph,
+                super::host_icon::label(self.icon.as_deref()),
+            ),
+            None => (background, ink, glyph, description),
+        };
         let (background, ink, description) = match offline {
             Some(state) => (
                 cx.theme().muted,
@@ -160,10 +203,7 @@ impl RenderOnce for HostMark {
             ),
             None => (background, ink, description),
         };
-        let (background, ink, description) = match self
-            .presence
-            .filter(|_| self.protocol == ProtocolKind::Serial && self.state.is_none())
-        {
+        let (background, ink, description) = match presence {
             Some(presence) => (
                 if presence.is_online() {
                     background

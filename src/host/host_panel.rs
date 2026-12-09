@@ -518,6 +518,7 @@ impl Render for HostPanel {
                 .iter()
                 .map(|host| {
                     let mark = MarkOf {
+                        icon: host.icon.clone(),
                         os: host.os,
                         protocol: host.kind(),
                         address: host.address.clone(),
@@ -788,6 +789,7 @@ fn group_host_counts(
 
 /// What a host row's mark is drawn from, taken in `render`.
 struct MarkOf {
+    icon: Option<SharedString>,
     os: Option<HostOs>,
     protocol: ProtocolKind,
     address: SharedString,
@@ -928,6 +930,7 @@ fn render_row(
                     mark.map(|mark| mark.address.clone()).unwrap_or_default(),
                     mark.and_then(|mark| mark.os),
                 )
+                .icon(mark.and_then(|mark| mark.icon.clone()))
                 .protocol(mark.map(|mark| mark.protocol).unwrap_or_default())
                 .when_some(mark.and_then(|mark| mark.presence), |mark, presence| {
                     mark.serial_presence(presence)

@@ -14,6 +14,7 @@ use gpui_kit::*;
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::*;
+use crate::editor::LineEdit;
 use crate::i18n::t;
 use crate::terminal::{TERMINAL_FIND_KEY_CONTEXT, TERMINAL_KEY_CONTEXT, terminal_key_bindings};
 
@@ -64,6 +65,9 @@ const TERMINAL: &[&str] = &[TERMINAL_KEY_CONTEXT];
 /// The find keys work from the terminal and from inside the find bar.
 const TERMINAL_AND_FIND: &[&str] = &[TERMINAL_KEY_CONTEXT, TERMINAL_FIND_KEY_CONTEXT];
 const EDITOR: &[&str] = &[EDITOR_CONTEXT];
+/// The file body, below the editor tab's toolbar. Line commands belong here
+/// so they cannot intercept the same keys in forms or side panels.
+const EDITOR_TEXT: &[&str] = &["FileEditor > Input"];
 
 /// What a shortcut is unless the user changed it. Other platforms keep Ctrl
 /// with a letter for the shell inside a terminal, so the terminal's own
@@ -85,7 +89,7 @@ macro_rules! shortcut {
 }
 
 /// The shortcuts of 设置 › 键盘快捷键, in the order the page lists them.
-pub static SHORTCUTS: [Shortcut; 37] = [
+pub static SHORTCUTS: [Shortcut; 48] = [
     shortcut!(
         "new-host",
         "app.shortcut.new_host",
@@ -433,6 +437,105 @@ pub static SHORTCUTS: [Shortcut; 37] = [
         "ctrl-s",
         EditorShortcut(EditorCommand::Save)
     ),
+    shortcut!(
+        "editor-toggle-comment",
+        "app.shortcut.editor_toggle_comment",
+        Editor,
+        EDITOR_TEXT,
+        "cmd-/",
+        "ctrl-/",
+        EditorShortcut(EditorCommand::Edit(LineEdit::ToggleComment))
+    ),
+    shortcut!(
+        "editor-duplicate-down",
+        "app.shortcut.editor_duplicate_down",
+        Editor,
+        EDITOR_TEXT,
+        "alt-shift-down",
+        "shift-alt-down",
+        EditorShortcut(EditorCommand::Edit(LineEdit::Duplicate { down: true }))
+    ),
+    shortcut!(
+        "editor-duplicate-up",
+        "app.shortcut.editor_duplicate_up",
+        Editor,
+        EDITOR_TEXT,
+        "alt-shift-up",
+        "shift-alt-up",
+        EditorShortcut(EditorCommand::Edit(LineEdit::Duplicate { down: false }))
+    ),
+    shortcut!(
+        "editor-move-line-down",
+        "app.shortcut.editor_move_line_down",
+        Editor,
+        EDITOR_TEXT,
+        "alt-down",
+        "alt-down",
+        EditorShortcut(EditorCommand::Edit(LineEdit::Move { down: true }))
+    ),
+    shortcut!(
+        "editor-move-line-up",
+        "app.shortcut.editor_move_line_up",
+        Editor,
+        EDITOR_TEXT,
+        "alt-up",
+        "alt-up",
+        EditorShortcut(EditorCommand::Edit(LineEdit::Move { down: false }))
+    ),
+    shortcut!(
+        "editor-delete-line",
+        "app.shortcut.editor_delete_line",
+        Editor,
+        EDITOR_TEXT,
+        "cmd-shift-k",
+        "ctrl-shift-k",
+        EditorShortcut(EditorCommand::Edit(LineEdit::Delete))
+    ),
+    shortcut!(
+        "editor-block-comment",
+        "app.shortcut.editor_block_comment",
+        Editor,
+        EDITOR_TEXT,
+        "alt-shift-a",
+        "alt-shift-a",
+        EditorShortcut(EditorCommand::Edit(LineEdit::ToggleBlockComment))
+    ),
+    shortcut!(
+        "editor-insert-line-below",
+        "app.shortcut.editor_insert_line_below",
+        Editor,
+        EDITOR_TEXT,
+        "cmd-enter",
+        "ctrl-enter",
+        EditorShortcut(EditorCommand::Edit(LineEdit::Insert { above: false }))
+    ),
+    shortcut!(
+        "editor-insert-line-above",
+        "app.shortcut.editor_insert_line_above",
+        Editor,
+        EDITOR_TEXT,
+        "cmd-shift-enter",
+        "ctrl-shift-enter",
+        EditorShortcut(EditorCommand::Edit(LineEdit::Insert { above: true }))
+    ),
+    shortcut!(
+        "editor-select-line",
+        "app.shortcut.editor_select_line",
+        Editor,
+        EDITOR_TEXT,
+        "cmd-l",
+        "ctrl-l",
+        EditorShortcut(EditorCommand::Edit(LineEdit::SelectLine))
+    ),
+    shortcut!(
+        "editor-next-occurrence",
+        "app.shortcut.editor_next_occurrence",
+        Editor,
+        EDITOR_TEXT,
+        "cmd-d",
+        "ctrl-d",
+        EditorShortcut(EditorCommand::Edit(LineEdit::SelectNextOccurrence))
+    ),
 ];
 
 impl Shortcut {
@@ -496,6 +599,7 @@ impl Shortcut {
                 .contexts
                 .iter()
                 .any(|context| other.contexts.contains(context))
+            || (self.group == ShortcutGroup::Editor && other.group == ShortcutGroup::Editor)
     }
 
     /// Each keystroke it is bound to under `keys`: one, or one per digit.
@@ -1066,7 +1170,54 @@ fn fixed_context_bindings() -> Vec<KeyBinding> {
     );
     bindings.extend(file_list_key_bindings());
     bindings.extend(find_results_key_bindings());
+    bindings.extend(editor_text_key_bindings());
     bindings
+}
+
+fn editor_text_key_bindings() -> Vec<KeyBinding> {
+    use gpui_kit::base::input::{AddCursorAbove, AddCursorBelow};
+    use gpui_kit::component::input::Redo;
+
+    let context = Some("FileEditor > Input");
+    vec![
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-k cmd-c"
+            } else {
+                "ctrl-k ctrl-c"
+            },
+            EditorShortcut(EditorCommand::Edit(LineEdit::AddComment)),
+            context,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-k cmd-u"
+            } else {
+                "ctrl-k ctrl-u"
+            },
+            EditorShortcut(EditorCommand::Edit(LineEdit::RemoveComment)),
+            context,
+        ),
+        KeyBinding::new(primary!("shift-z"), Redo, context),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-up"
+            } else {
+                "ctrl-alt-up"
+            },
+            AddCursorAbove,
+            context,
+        ),
+        KeyBinding::new(
+            if cfg!(target_os = "macos") {
+                "cmd-alt-down"
+            } else {
+                "ctrl-alt-down"
+            },
+            AddCursorBelow,
+            context,
+        ),
+    ]
 }
 
 /// 查找文件's results take the remote file list's keys for what they offer:

@@ -1,4 +1,97 @@
 _version: 2
+host.icon.field:
+  zh-CN: 主机图标
+  en: Host icon
+host.icon.auto:
+  zh-CN: 自动
+  en: Automatic
+host.icon.custom:
+  zh-CN: 自定义图片
+  en: Custom image
+host.icon.choose:
+  zh-CN: 选择图片…
+  en: Choose image…
+host.icon.failed:
+  zh-CN: 无法读取图标。请选择 8 MiB 以内、宽高不超过 4096 像素的 PNG、JPEG 或 WebP 图片。
+  en: Could not read the icon. Choose a PNG, JPEG or WebP up to 8 MiB and 4096 pixels per side.
+host.icon.server:
+  zh-CN: 服务器
+  en: Server
+host.icon.board:
+  zh-CN: 开发板
+  en: Development board
+host.icon.laptop:
+  zh-CN: 笔记本
+  en: Laptop
+host.icon.network:
+  zh-CN: 网络设备
+  en: Network device
+host.icon.containers:
+  zh-CN: 容器
+  en: Containers
+host.icon.radio:
+  zh-CN: 无线设备
+  en: Wireless device
+host.icon.devices:
+  zh-CN: 设备与服务
+  en: Devices and services
+host.icon.systems:
+  zh-CN: 操作系统
+  en: Operating systems
+host.icon.desktop:
+  zh-CN: 台式机
+  en: Desktop
+host.icon.phone:
+  zh-CN: 手机
+  en: Phone
+host.icon.tablet:
+  zh-CN: 平板
+  en: Tablet
+host.icon.cpu:
+  zh-CN: 处理器
+  en: Processor
+host.icon.gpu:
+  zh-CN: 显卡
+  en: GPU
+host.icon.drive:
+  zh-CN: 硬盘
+  en: Drive
+host.icon.storage:
+  zh-CN: 存储服务器
+  en: Storage server
+host.icon.router:
+  zh-CN: 路由器
+  en: Router
+host.icon.wifi:
+  zh-CN: 无线网络
+  en: Wi-Fi
+host.icon.cloud:
+  zh-CN: 云服务器
+  en: Cloud server
+host.icon.database:
+  zh-CN: 数据库
+  en: Database
+host.icon.terminal:
+  zh-CN: 终端
+  en: Terminal
+host.icon.code:
+  zh-CN: 开发环境
+  en: Development
+host.icon.security:
+  zh-CN: 安全网关
+  en: Security gateway
+host.icon.kubernetes:
+  zh-CN: Kubernetes
+  en: Kubernetes
+host.icon.home:
+  zh-CN: 家庭服务器
+  en: Home server
+host.icon.tools:
+  zh-CN: 运维工具
+  en: Maintenance
+host.icon.bookmark:
+  zh-CN: 收藏
+  en: Favorite
 host.panel.show_details:
   zh-CN: 显示主机详情
   en: Show host details

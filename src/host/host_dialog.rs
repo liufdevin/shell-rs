@@ -2,7 +2,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
+    WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     collapsible::Collapsible,
@@ -235,6 +236,10 @@ pub struct HostForm {
     /// A 临时连接's form: no group, route or notes, a name it may leave out,
     /// and a commit that saves nothing.
     temporary: bool,
+    icon: Option<SharedString>,
+    importing_icon: bool,
+    icon_choices_open: bool,
+    icon_systems: bool,
     name: Entity<InputState>,
     protocol: ProtocolKind,
     /// Why an edit cannot change the protocol, if anything holds it.
@@ -744,6 +749,14 @@ impl HostForm {
             store,
             editing,
             temporary: false,
+            icon: draft.icon.clone(),
+            importing_icon: false,
+            icon_choices_open: false,
+            icon_systems: draft
+                .icon
+                .as_deref()
+                .and_then(crate::shared::host_icon::system)
+                .is_some(),
             name,
             protocol,
             protocol_lock,
@@ -977,6 +990,7 @@ impl HostForm {
     }
 
     fn with_log_file(&self, mut draft: HostDraft, cx: &App) -> HostDraft {
+        draft.icon = self.icon.clone();
         draft.device_logs = self.device_logs.clone();
         draft.monitor.channel = self
             .monitor_channel
@@ -1052,6 +1066,192 @@ impl HostForm {
                     )
                 }),
         )
+    }
+
+    fn name_field(&self, cx: &mut Context<Self>) -> Field {
+        use crate::shared::HostMark;
+        let field = Field::new().label(t!("host.dialog.name")).col_span(4);
+        let input = Input::new(&self.name).id("host-name").small();
+        if self.temporary {
+            return field.child(input);
+        }
+        let address = if self.protocol == ProtocolKind::Serial {
+            &self.device
+        } else {
+            &self.address
+        };
+        let address = address.read(cx).value();
+        let name = self.name.read(cx).value();
+        let os = self.editing.and_then(|id| self.store.read(cx).host(id)?.os);
+        let preview = HostMark::new(
+            "host-icon-preview",
+            if name.is_empty() {
+                address.clone()
+            } else {
+                name
+            },
+            address,
+            os,
+        )
+        .protocol(self.protocol)
+        .icon(self.icon.clone())
+        .small();
+        let row = input.prefix(preview).suffix(
+            Button::new("host-icon-picker")
+                .xsmall()
+                .ghost()
+                .label(t!("host.icon.field"))
+                .icon(if self.icon_choices_open {
+                    IconName::ChevronDown
+                } else {
+                    IconName::ChevronRight
+                })
+                .toggled(self.icon_choices_open)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.icon_choices_open = !this.icon_choices_open;
+                    cx.notify();
+                })),
+        );
+        field.child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(row)
+                .when(self.icon_choices_open, |column| {
+                    column.child(self.icon_choices(cx))
+                }),
+        )
+    }
+
+    fn icon_choices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        use crate::shared::{HostMark, host_icon};
+        let choice = |id, value: Option<SharedString>| {
+            let selected = self.icon == value;
+            Button::new(id)
+                .small()
+                .outline()
+                .selected(selected)
+                .toggled(selected)
+                .disabled(self.importing_icon)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.icon = value.clone();
+                    this.icon_choices_open = false;
+                    this.name.update(cx, |input, cx| input.focus(window, cx));
+                    cx.notify();
+                }))
+        };
+        let custom = self
+            .icon
+            .as_deref()
+            .is_some_and(|value| value.starts_with(host_icon::PNG_PREFIX));
+        let entries: Vec<(&str, SharedString)> = if self.icon_systems {
+            crate::host::HostOs::ALL
+                .iter()
+                .map(|system| (system.as_str(), format!("os:{}", system.as_str()).into()))
+                .collect()
+        } else {
+            host_icon::PRESETS
+                .iter()
+                .map(|(key, _)| (*key, (*key).into()))
+                .collect()
+        };
+        let address = self.address.read(cx).value();
+        let catalog = div()
+            .id("host-icon-catalog")
+            .test_support()
+            .grid()
+            .grid_cols(4)
+            .gap_2()
+            .children(entries.into_iter().map(|(key, value)| {
+                let label = host_icon::label(Some(&value));
+                let preview = HostMark::new(
+                    SharedString::from(format!("host-icon-option-{key}")),
+                    label.clone(),
+                    address.clone(),
+                    None,
+                )
+                .icon(Some(value.clone()))
+                .without_tooltip()
+                .small();
+                choice(key, Some(value))
+                    .w_full()
+                    .min_w_0()
+                    .justify_start()
+                    .accessibility_label(label.clone())
+                    .tooltip(label.clone())
+                    .child(preview)
+                    .child(div().min_w_0().truncate().child(label))
+            }));
+        v_flex()
+            .w_full()
+            .gap_2()
+            .child(
+                h_flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(choice("host-icon-auto", None).label(t!("host.icon.auto")))
+                    .child(
+                        Button::new("host-icon-file")
+                            .small()
+                            .outline()
+                            .selected(custom)
+                            .label(t!("host.icon.choose"))
+                            .loading(self.importing_icon)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.choose_icon(window, cx)),
+                            ),
+                    ),
+            )
+            .child(
+                SegmentedControl::new("host-icon-category")
+                    .selected_index(Some(usize::from(self.icon_systems)))
+                    .segments([
+                        Segment::new(t!("host.icon.devices")),
+                        Segment::new(t!("host.icon.systems")),
+                    ])
+                    .on_change(cx.listener(|this, index: &usize, _, cx| {
+                        this.icon_systems = *index == 1;
+                        cx.notify();
+                    })),
+            )
+            .child(catalog)
+    }
+
+    fn choose_icon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.importing_icon = true;
+        cx.notify();
+        let chosen = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(t!("host.icon.choose")),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = match chosen.await {
+                Ok(Ok(Some(paths))) => match paths.into_iter().next() {
+                    Some(path) => cx
+                        .background_spawn(async move { crate::shared::host_icon::import(&path) })
+                        .await
+                        .map(Some),
+                    None => Ok(None),
+                },
+                Ok(Ok(None)) => Ok(None),
+                Ok(Err(error)) => Err(error),
+                Err(error) => Err(error.into()),
+            };
+            this.update_in(cx, |this, window, cx| {
+                this.importing_icon = false;
+                match result {
+                    Ok(Some(icon)) => this.icon = Some(icon),
+                    Ok(None) => {}
+                    Err(_) => window
+                        .push_notification(form_error_notification(t!("host.icon.failed")), cx),
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn choose_log_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1697,6 +1897,9 @@ impl HostForm {
     }
 
     pub fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.importing_icon {
+            return false;
+        }
         if let Some(problem) = self.password_problem(cx) {
             window.push_notification(form_error_notification(problem), cx);
             return false;
@@ -2578,12 +2781,7 @@ impl Render for HostForm {
         // every other field takes a row of its own.
         let form = Form::new()
             .columns(4)
-            .child(
-                Field::new()
-                    .label(t!("host.dialog.name"))
-                    .col_span(4)
-                    .child(Input::new(&self.name).id("host-name").small()),
-            )
+            .child(self.name_field(cx))
             .child(self.protocol_field(cx));
         let form = match self.protocol {
             ProtocolKind::Ssh => self.ssh_fields(form, cx),
@@ -3018,8 +3216,13 @@ fn form_footer(form: &Entity<HostForm>, commit_label: SharedString, cx: &App) ->
                         .child(Button::new("cancel").label(t!("common.cancel")).small()),
                 )
                 .child(
-                    DialogAction::new()
-                        .child(Button::new("commit").primary().label(commit_label).small()),
+                    DialogAction::new().child(
+                        Button::new("commit")
+                            .primary()
+                            .label(commit_label)
+                            .disabled(form.read(cx).importing_icon)
+                            .small(),
+                    ),
                 ),
         )
 }

@@ -217,6 +217,7 @@ impl TerminalPanel {
                 store.clone(),
             ));
             terminal.set_ended_actions(ReconnectTerminal(id), CloseTerminal(id), cx);
+            terminal.set_cancel_action(DisconnectTerminal(id));
             terminal.set_backspace(host.backspace);
             terminal.set_offers_processes(protocol == ProtocolKind::Ssh);
             terminal.take_dropped_files();
@@ -232,6 +233,7 @@ impl TerminalPanel {
             }),
             cx.observe(&store, |this, store, cx| {
                 if let Some(host) = store.read(cx).host(this.host_id) {
+                    this.host.icon = host.icon.clone();
                     let settings = super::TerminalConnectionSettings {
                         auto_reconnect: host.auto_reconnect,
                         reconnect_delay_secs: host.reconnect_delay_secs,
@@ -887,6 +889,7 @@ impl Panel for TerminalPanel {
                 address,
                 os,
             )
+            .icon(self.host.icon.clone())
             .protocol(self.host.kind())
             .connection_state(state)
             .small(),

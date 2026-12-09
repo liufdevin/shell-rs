@@ -389,6 +389,7 @@ fn host_dropdown(
                                         host.address.clone(),
                                         host.os,
                                     )
+                                    .icon(host.icon.clone())
                                     .protocol(host.protocol)
                                     .when_some(presence, |mark, state| mark.serial_presence(state))
                                     .small()

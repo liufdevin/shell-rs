@@ -756,6 +756,7 @@ fn checked_host(
     })?;
     if let Some(host) = old {
         draft.terminal_encoding = host.terminal_encoding;
+        draft.icon = host.icon.clone();
     }
     draft.legacy_algorithms = old
         .filter(|_| draft.protocol.is_ssh())

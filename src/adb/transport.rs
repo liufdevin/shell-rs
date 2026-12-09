@@ -717,6 +717,7 @@ impl Worker {
     fn operate(&mut self, operation: RemoteOperation) -> Result<()> {
         self.verify()?;
         let script = match operation {
+            RemoteOperation::Archive { .. } => bail!(t!("adb.unsupported")),
             RemoteOperation::Delete { paths } => {
                 let mut scripts = Vec::new();
                 for path in paths {

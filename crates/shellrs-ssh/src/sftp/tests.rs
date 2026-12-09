@@ -1325,6 +1325,203 @@ fn deleting_a_tree_removes_links_but_never_what_they_point_to() {
     });
 }
 
+/// Runs the archive command the operation asks for and puts the archive
+/// there, as the server's `tar` would.
+struct ArchiveRunner {
+    remote: std::rc::Rc<Remote>,
+    commands: RefCell<Vec<String>>,
+    exit: Option<u32>,
+    stderr: String,
+}
+
+impl super::operations::CommandRunner for ArchiveRunner {
+    fn run(
+        &self,
+        command: String,
+    ) -> futures::future::BoxFuture<'static, Result<super::operations::CommandOutput>> {
+        self.commands.borrow_mut().push(command);
+        let directory = self
+            .remote
+            .nodes
+            .borrow()
+            .keys()
+            .find(|path| path.contains("/.shelllf-archive-"))
+            .unwrap()
+            .clone();
+        self.remote
+            .file(&format!("{directory}/archive.tar.gz"), b"tar");
+        let output = super::operations::CommandOutput {
+            exit: self.exit,
+            stdout: String::new(),
+            stderr: self.stderr.clone(),
+        };
+        Box::pin(async move { Ok(output) })
+    }
+}
+
+#[test]
+fn archiving_quotes_the_selection_and_needs_the_archive_to_appear() {
+    runtime().block_on(async {
+        let remote = std::rc::Rc::new(Remote::new());
+        remote.file("/home/tester/文件 甲.txt", b"a");
+        remote.dir("/home/tester/目录", 0o755);
+        let runner = ArchiveRunner {
+            remote: remote.clone(),
+            commands: RefCell::new(Vec::new()),
+            exit: Some(0),
+            stderr: String::new(),
+        };
+        super::operations::archive(
+            remote.as_ref(),
+            &runner,
+            &RemoteOperation::Archive {
+                directory: remote_path("/home/tester"),
+                names: vec!["文件 甲.txt".into(), "a'b".into(), "目录".into()],
+                name: "归档.tar.gz".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let commands = runner.commands.borrow();
+        assert_eq!(commands.len(), 1);
+        assert!(
+            commands[0]
+                .starts_with("cd '/home/tester' && tar -czf '/home/tester/.shelllf-archive-")
+        );
+        assert!(commands[0].ends_with("/archive.tar.gz' './文件 甲.txt' './a'\\''b' './目录'"));
+        assert_eq!(remote.bytes("/home/tester/归档.tar.gz"), b"tar");
+        assert!(
+            !remote
+                .nodes
+                .borrow()
+                .keys()
+                .any(|path| path.contains(".shelllf-archive-"))
+        );
+    });
+}
+
+#[test]
+fn archiving_never_replaces_an_existing_file() {
+    runtime().block_on(async {
+        let remote = std::rc::Rc::new(Remote::new());
+        remote.file("/home/tester/归档.tar.gz", b"old");
+        let runner = ArchiveRunner {
+            remote: remote.clone(),
+            commands: RefCell::new(Vec::new()),
+            exit: Some(0),
+            stderr: String::new(),
+        };
+        let error = super::operations::archive(
+            remote.as_ref(),
+            &runner,
+            &RemoteOperation::Archive {
+                directory: remote_path("/home/tester"),
+                names: vec!["文件 甲.txt".into()],
+                name: "归档.tar.gz".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("already exists"));
+        assert!(runner.commands.borrow().is_empty());
+    });
+}
+
+#[test]
+fn archiving_reports_what_tar_said_when_it_fails() {
+    runtime().block_on(async {
+        let remote = std::rc::Rc::new(Remote::new());
+        let runner = ArchiveRunner {
+            remote: remote.clone(),
+            commands: RefCell::new(Vec::new()),
+            exit: Some(2),
+            stderr: "tar: gzip: not found".into(),
+        };
+        let error = super::operations::archive(
+            remote.as_ref(),
+            &runner,
+            &RemoteOperation::Archive {
+                directory: remote_path("/home/tester"),
+                names: vec!["文件 甲.txt".into()],
+                name: "归档.tar.gz".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("tar: gzip: not found"));
+        assert!(
+            !remote
+                .nodes
+                .borrow()
+                .keys()
+                .any(|path| path.contains(".shelllf-archive-"))
+        );
+    });
+}
+
+#[test]
+fn archiving_rejects_paths_in_the_selection_before_running_commands() {
+    runtime().block_on(async {
+        let remote = std::rc::Rc::new(Remote::new());
+        let runner = ArchiveRunner {
+            remote: remote.clone(),
+            commands: RefCell::new(Vec::new()),
+            exit: Some(0),
+            stderr: String::new(),
+        };
+        for selected in [
+            vec![],
+            vec!["..".into()],
+            vec!["a/b".into()],
+            vec!["\0".into()],
+        ] {
+            assert!(
+                super::operations::archive(
+                    remote.as_ref(),
+                    &runner,
+                    &RemoteOperation::Archive {
+                        directory: remote_path("/home/tester"),
+                        names: selected,
+                        name: "归档.tar.gz".into(),
+                    },
+                )
+                .await
+                .is_err()
+            );
+        }
+        assert!(runner.commands.borrow().is_empty());
+        assert!(remote.nodes.borrow().is_empty());
+    });
+}
+
+#[test]
+fn archiving_removes_the_partial_file_when_publishing_fails() {
+    runtime().block_on(async {
+        let remote = std::rc::Rc::new(Remote::new());
+        remote.fault.set(Some(Fault::RejectRename(1)));
+        let runner = ArchiveRunner {
+            remote: remote.clone(),
+            commands: RefCell::new(Vec::new()),
+            exit: Some(0),
+            stderr: String::new(),
+        };
+        assert!(
+            super::operations::archive(
+                remote.as_ref(),
+                &runner,
+                &RemoteOperation::Archive {
+                    directory: remote_path("/home/tester"),
+                    names: vec!["a".into()],
+                    name: "归档.tar.gz".into(),
+                },
+            )
+            .await
+            .is_err()
+        );
+        assert!(remote.nodes.borrow().is_empty());
+    });
+}
+
 #[test]
 fn recursive_permissions_skip_links_and_can_keep_directories_searchable() {
     runtime().block_on(async {

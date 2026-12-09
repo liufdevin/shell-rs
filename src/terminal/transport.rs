@@ -523,6 +523,10 @@ pub trait TerminalTransportFactory: Send + Sync + 'static {
 /// immediately and lets UI tests inject a deterministic fake.
 pub trait RemoteTerminalTransportProvider: Send + Sync + 'static {
     fn factory_for(&self, login: &HostLogin) -> SharedTerminalTransportFactory;
+
+    fn factory_for_command_terminal(&self, login: &HostLogin) -> SharedTerminalTransportFactory {
+        self.factory_for(login)
+    }
 }
 
 pub type SharedRemoteTerminalTransportProvider = Arc<dyn RemoteTerminalTransportProvider>;
@@ -555,12 +559,28 @@ pub struct HostTerminalTransports {
 }
 
 impl HostTerminalTransports {
+    pub(crate) fn for_command_terminal(&self) -> Self {
+        Self {
+            ssh: Arc::new(CommandTerminalSshProvider(self.ssh.clone())),
+            telnet: self.telnet.clone(),
+            serial: self.serial.clone(),
+        }
+    }
+
     pub fn factory_for(&self, connection: &HostConnection) -> SharedTerminalTransportFactory {
         match connection {
             HostConnection::Ssh(login) => self.ssh.factory_for(login),
             HostConnection::Telnet(login) => self.telnet.factory_for(login),
             HostConnection::Serial(line) => self.serial.factory_for(line),
         }
+    }
+}
+
+struct CommandTerminalSshProvider(SharedRemoteTerminalTransportProvider);
+
+impl RemoteTerminalTransportProvider for CommandTerminalSshProvider {
+    fn factory_for(&self, login: &HostLogin) -> SharedTerminalTransportFactory {
+        self.0.factory_for_command_terminal(login)
     }
 }
 

@@ -15,6 +15,89 @@ const FILES: u64 = 1;
 const REMOTE_FILE: &str = "/home/tester/文件 甲.txt";
 
 #[gpui_kit::test]
+async fn files_sidebar_highlights_selected_rows_across_all_columns(cx: &mut TestAppContext) {
+    let fixture = open(cx, FakeSftpProvider::default());
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    in_frame(cx, fixture.handle, |window, cx| {
+        window
+            .within(("remote-pane", FILES))
+            .click("name:文件 甲.txt", cx);
+        modified_click(
+            window,
+            ("remote-pane", FILES),
+            "name:文件 乙.txt",
+            gpui_kit::Modifiers::secondary_key(cx),
+            cx,
+        );
+    });
+    in_frame(cx, fixture.handle, |window, _| {
+        let pane = window.within(("remote-pane", FILES));
+        for name in ["文件 甲.txt", "文件 乙.txt"] {
+            let background = pane.find(ElementId::Name(format!("file-background:{name}").into()));
+            let row = pane.find(ElementId::Name(format!("file:{name}").into()));
+            let size = pane.find(ElementId::Name(format!("size:{name}").into()));
+            assert_eq!(background.selected(), Some(true));
+            assert!((background.bounds().left() - row.bounds().left()).abs() <= px(1.));
+            assert!((background.bounds().right() - row.bounds().right()).abs() <= px(1.));
+            assert!(background.bounds().right() >= size.bounds().right());
+        }
+        assert_eq!(pane.find("file-background:目录").selected(), Some(false));
+    });
+}
+
+#[gpui_kit::test]
+async fn files_sidebar_archives_files_and_directories(cx: &mut TestAppContext) {
+    use shellrs::sftp::RemoteOperation;
+    let fixture = open(cx, FakeSftpProvider::default());
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.within(("remote-pane", FILES)).click("name:目录", cx);
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(FILES),
+                ExplorerCommand::SelectAll { remote: true },
+            )),
+            cx,
+        );
+    });
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.within(("remote-pane", FILES)).click("archive", cx);
+    });
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.click("commit", cx);
+    });
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(3),
+        |window, cx| {
+            window.render_frame(cx);
+            window
+                .within(("remote-pane", FILES))
+                .try_find("name:archive.tar.gz")
+                .is_some()
+        },
+    )
+    .await;
+    let operations = fixture.sftp.operations.lock().unwrap();
+    let [
+        RemoteOperation::Archive {
+            directory,
+            names,
+            name,
+        },
+    ] = operations.as_slice()
+    else {
+        panic!("expected one archive: {operations:?}");
+    };
+    assert_eq!(directory.as_str(), "/home/tester");
+    assert_eq!(name, "archive.tar.gz");
+    assert_eq!(names.len(), 4);
+    assert!(names.contains(&"文件 甲.txt".into()));
+    assert!(names.contains(&"目录".into()));
+    assert_eq!(*fixture.sftp.on_terminal.lock().unwrap(), 1);
+}
+
+#[gpui_kit::test]
 async fn files_queue_scrolls_to_a_batch_as_it_is_added(cx: &mut TestAppContext) {
     let fixture = open(cx, FakeSftpProvider::default());
     show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;

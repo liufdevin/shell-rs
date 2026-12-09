@@ -371,6 +371,8 @@ pub struct Host {
     pub legacy_algorithms: bool,
     /// What the Backspace key sends in its terminal.
     pub backspace: Backspace,
+    /// An optional badge preset or embedded thumbnail. None follows OS detection.
+    pub icon: Option<SharedString>,
     /// Order among hosts in the same group.
     pub sort_order: i64,
     /// Detected on every successful connection and persisted, so the tree can
@@ -416,6 +418,7 @@ impl Host {
             device_logs: draft.device_logs,
             legacy_algorithms: draft.legacy_algorithms,
             backspace: draft.backspace,
+            icon: draft.icon,
             sort_order: 0,
             os: None,
             sidebar_tool: None,
@@ -482,6 +485,7 @@ impl Host {
             device_logs: self.device_logs.clone(),
             legacy_algorithms: self.legacy_algorithms,
             backspace: self.backspace,
+            icon: self.icon.clone(),
         }
     }
 }
@@ -599,6 +603,8 @@ pub struct HostDraft {
     pub legacy_algorithms: bool,
     /// See [`Host::backspace`].
     pub backspace: Backspace,
+    /// An optional badge preset or embedded thumbnail. None follows OS detection.
+    pub icon: Option<SharedString>,
 }
 
 impl HostDraft {
@@ -635,6 +641,7 @@ impl HostDraft {
             device_logs: crate::DeviceLogSettings::default(),
             legacy_algorithms: false,
             backspace: Backspace::Delete,
+            icon: None,
         }
     }
 
@@ -776,9 +783,11 @@ impl HostDraft {
             self.name.clone()
         };
         let notes = self.notes.trim().to_string();
-        Ok(Self::serial(name, self.address, settings, self.group)
+        let mut draft = Self::serial(name, self.address, settings, self.group)
             .with_notes(notes)
-            .with_backspace(self.backspace))
+            .with_backspace(self.backspace);
+        draft.icon = self.icon;
+        Ok(draft)
     }
 }
 

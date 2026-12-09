@@ -140,6 +140,8 @@ sync; there is no setting to keep them out.
 Every field listed is written, `null` where it has none: a record missing one
 is damaged, kept and passed on but not used.
 
+The optional host field `icon` is a built-in icon key or `png:` followed by a base64-encoded PNG thumbnail (at most 64 × 64 pixels). Omitting it uses the automatic host icon. Clients that do not recognize a key preserve it when editing the host.
+
 The optional host field `terminal_encoding` is `utf-8`, `gbk` or `gb18030`; an absent field means UTF-8. Writers may omit the field for UTF-8. Unknown values are parked rather than silently interpreted as another encoding. Older clients preserve the field as an unknown field when updating a host.
 
 The kinds marked ⁵ were added after ShellRS 0.1.20-beta.5. An older version

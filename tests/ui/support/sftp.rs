@@ -165,7 +165,17 @@ impl SftpTransport for FakeSftpTransport {
                         p if p == "/srv" || p.starts_with("/srv/") => {
                             Ok(tree_listing(&self.files, p))
                         }
-                        _ => Ok(fake_listing(path.as_str())),
+                        _ => {
+                            let mut entries = fake_listing(path.as_str()).entries().to_vec();
+                            entries.extend(
+                                files_listing(&self.files, path.as_str())
+                                    .entries()
+                                    .iter()
+                                    .filter(|entry| entry.name().ends_with(".tar.gz"))
+                                    .cloned(),
+                            );
+                            Ok(DirectoryListing::new(path.as_str(), entries))
+                        }
                     };
                     events.send_blocking(SftpEvent::Listed { request_id, result })?;
                 }
@@ -182,6 +192,16 @@ impl SftpTransport for FakeSftpTransport {
                     }
                     if let shellrs::sftp::RemoteOperation::CreateDirectories { path } = &operation {
                         self.missing.lock().unwrap().remove(path.as_str());
+                    }
+                    if let shellrs::sftp::RemoteOperation::Archive {
+                        directory, name, ..
+                    } = &operation
+                        && !refused
+                    {
+                        self.files.lock().unwrap().insert(
+                            directory.join(name)?.to_string(),
+                            (b"archive".to_vec(), 100),
+                        );
                     }
                     self.operations.lock().unwrap().push(operation);
                     events.send_blocking(SftpEvent::Operated {

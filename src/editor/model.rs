@@ -137,6 +137,439 @@ pub fn format_label(format: TextFormat) -> String {
     format!("{encoding} · {lines}")
 }
 
+/// The common VS Code line commands, kept here so their text ranges are
+/// testable without a window. The editor owns focus and applies the result.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineEdit {
+    ToggleComment,
+    ToggleBlockComment,
+    AddComment,
+    RemoveComment,
+    Duplicate { down: bool },
+    Move { down: bool },
+    Delete,
+    Insert { above: bool },
+    SelectLine,
+    SelectNextOccurrence,
+}
+
+impl LineEdit {
+    pub fn apply(
+        self,
+        text: &str,
+        selection: std::ops::Range<usize>,
+        comment: Option<CommentStyle>,
+    ) -> TextChange {
+        let lines = Lines::new(text);
+        let (first, last) = lines.selected_rows(&selection);
+        match self {
+            Self::ToggleComment | Self::AddComment | Self::RemoveComment => match comment {
+                Some(CommentStyle::Line(prefix)) => {
+                    toggle_line_comment(text, &lines, first, last, prefix, selection, self)
+                }
+                Some(CommentStyle::Block(open, close)) => {
+                    toggle_block_comment(text, selection, open, close)
+                }
+                None => TextChange::unchanged(text, selection),
+            },
+            Self::ToggleBlockComment => match comment {
+                Some(CommentStyle::Block(open, close)) => {
+                    toggle_block_comment(text, selection, open, close)
+                }
+                _ => TextChange::unchanged(text, selection),
+            },
+            Self::Duplicate { down } => {
+                let start = lines.start(first);
+                let end = lines.end(last);
+                let copied = &text[start..end];
+                let block_end = lines.end_with_break(last);
+                let line_break = line_break(text);
+                let (at, inserted) = if !down {
+                    (start, format!("{copied}{line_break}"))
+                } else if block_end > end {
+                    (block_end, text[start..block_end].to_owned())
+                } else {
+                    (end, format!("{line_break}{copied}"))
+                };
+                let delta = if down { inserted.len() } else { 0 };
+                TextChange::insert(at, inserted, selection.start + delta..selection.end + delta)
+            }
+            Self::Move { down } => move_lines(text, &lines, first, last, down, selection),
+            Self::Delete => {
+                let mut start = lines.start(first);
+                let end = lines.end_with_break(last);
+                if end == text.len() && lines.end(last) == end && first > 0 {
+                    start = lines.end(first - 1);
+                }
+                TextChange::replace(start..end, "")
+            }
+            Self::Insert { above } => {
+                let current = &text[lines.start(first)..lines.end(first)];
+                let indentation = &current[..current.len() - current.trim_start().len()];
+                let line_break = line_break(text);
+                let (at, inserted, caret) = if above {
+                    let at = lines.start(first);
+                    (
+                        at,
+                        format!("{indentation}{line_break}"),
+                        at + indentation.len(),
+                    )
+                } else {
+                    let at = lines.end(last);
+                    (
+                        at,
+                        format!("{line_break}{indentation}"),
+                        at + line_break.len() + indentation.len(),
+                    )
+                };
+                TextChange::insert(at, inserted, caret..caret)
+            }
+            Self::SelectLine => {
+                let end = if selection.start == lines.start(first)
+                    && selection.end == lines.end_with_break(last)
+                    && selection.end < text.len()
+                {
+                    lines.end_with_break(last + 1)
+                } else {
+                    lines.end_with_break(last)
+                };
+                let mut change = TextChange::unchanged(text, selection);
+                change.selection = lines.start(first)..end;
+                change
+            }
+            Self::SelectNextOccurrence => TextChange::unchanged(text, selection),
+        }
+    }
+}
+
+/// How a language's comment command wraps a line or selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommentStyle {
+    Line(&'static str),
+    Block(&'static str, &'static str),
+}
+
+/// The comment style VS Code applies for a highlighted language.
+pub fn comment_style(language: &str) -> Option<CommentStyle> {
+    Some(match language {
+        "rust" | "c" | "cpp" | "csharp" | "java" | "javascript" | "typescript" | "tsx"
+        | "kotlin" | "scala" | "swift" | "go" | "proto" | "php" | "zig" | "json" => {
+            CommentStyle::Line("// ")
+        }
+        "bash" | "yaml" | "toml" | "python" | "ruby" | "make" | "properties" | "nginx" | "ini"
+        | "cmake" | "graphql" => CommentStyle::Line("# "),
+        "sql" | "lua" => CommentStyle::Line("-- "),
+        "css" => CommentStyle::Block("/* ", " */"),
+        "html" | "xml" | "markdown" => CommentStyle::Block("<!-- ", " -->"),
+        _ => return None,
+    })
+}
+
+pub fn block_comment_style(language: &str) -> Option<CommentStyle> {
+    match language {
+        "html" | "xml" | "markdown" => Some(CommentStyle::Block("<!-- ", " -->")),
+        "css" | "rust" | "c" | "cpp" | "csharp" | "java" | "javascript" | "typescript" | "tsx"
+        | "kotlin" | "scala" | "swift" | "go" | "proto" | "php" | "sql" | "json" => {
+            Some(CommentStyle::Block("/* ", " */"))
+        }
+        "lua" => Some(CommentStyle::Block("--[[ ", " ]]")),
+        _ => None,
+    }
+}
+
+pub fn word_range(text: &str, caret: usize) -> std::ops::Range<usize> {
+    let caret = caret.min(text.len());
+    let is_word = |character: char| character.is_alphanumeric() || character == '_';
+    let start = text[..caret]
+        .char_indices()
+        .rev()
+        .take_while(|(_, character)| is_word(*character))
+        .last()
+        .map_or(caret, |(offset, _)| offset);
+    let end = text[caret..]
+        .char_indices()
+        .take_while(|(_, character)| is_word(*character))
+        .last()
+        .map_or(caret, |(offset, character)| {
+            caret + offset + character.len_utf8()
+        });
+    start..end
+}
+
+/// What a line command does to a document, and where its selection lands.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TextChange {
+    pub range: std::ops::Range<usize>,
+    pub replacement: String,
+    pub selection: std::ops::Range<usize>,
+}
+
+impl TextChange {
+    fn insert(at: usize, text: String, selection: std::ops::Range<usize>) -> Self {
+        Self {
+            range: at..at,
+            selection,
+            replacement: text,
+        }
+    }
+
+    fn unchanged(text: &str, selection: std::ops::Range<usize>) -> Self {
+        Self {
+            range: selection.clone(),
+            replacement: text[selection.clone()].to_owned(),
+            selection,
+        }
+    }
+
+    fn replace(range: std::ops::Range<usize>, text: &str) -> Self {
+        Self {
+            selection: range.start..range.start + text.len(),
+            range,
+            replacement: text.to_owned(),
+        }
+    }
+}
+
+struct Lines<'a> {
+    text: &'a str,
+    starts: Vec<usize>,
+}
+
+impl<'a> Lines<'a> {
+    fn new(text: &'a str) -> Self {
+        let mut starts = vec![0];
+        starts.extend(text.match_indices('\n').map(|(offset, _)| offset + 1));
+        Self { text, starts }
+    }
+
+    fn row(&self, offset: usize) -> usize {
+        self.starts
+            .partition_point(|start| *start <= offset)
+            .saturating_sub(1)
+    }
+
+    fn selected_rows(&self, selection: &std::ops::Range<usize>) -> (usize, usize) {
+        let start = self.row(selection.start.min(self.text.len()));
+        let mut end = self.row(selection.end.min(self.text.len()));
+        if selection.end > selection.start && self.start(end) == selection.end && end > start {
+            end -= 1;
+        }
+        (start, end)
+    }
+
+    fn start(&self, row: usize) -> usize {
+        self.starts[row.min(self.starts.len() - 1)]
+    }
+
+    fn end(&self, row: usize) -> usize {
+        let end = self.text[self.start(row)..]
+            .find('\n')
+            .map_or(self.text.len(), |offset| self.start(row) + offset);
+        if end > self.start(row) && self.text.as_bytes()[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        }
+    }
+
+    fn end_with_break(&self, row: usize) -> usize {
+        self.starts.get(row + 1).copied().unwrap_or(self.text.len())
+    }
+}
+
+fn toggle_line_comment(
+    text: &str,
+    lines: &Lines<'_>,
+    first: usize,
+    last: usize,
+    prefix: &str,
+    selection: std::ops::Range<usize>,
+    command: LineEdit,
+) -> TextChange {
+    let start = lines.start(first);
+    let end = lines.end(last);
+    let rows: Vec<std::ops::Range<usize>> = (first..=last)
+        .map(|row| lines.start(row)..lines.end(row))
+        .filter(|range| first == last || !text[range.clone()].trim().is_empty())
+        .collect();
+    let marker = prefix.trim_end();
+    let all_commented = !rows.is_empty()
+        && rows
+            .iter()
+            .all(|range| text[range.clone()].trim_start().starts_with(marker));
+    let remove =
+        command == LineEdit::RemoveComment || (command == LineEdit::ToggleComment && all_commented);
+    let mut edits = Vec::new();
+    let mut replacement = String::new();
+    let mut cursor = start;
+    for row in rows {
+        let indentation = text[row.clone()].len() - text[row.clone()].trim_start().len();
+        let change_at = row.start + indentation;
+        replacement.push_str(&text[cursor..change_at]);
+        if remove && text[change_at..].starts_with(marker) {
+            let removed = if text[change_at..].starts_with(prefix) {
+                prefix.len()
+            } else {
+                marker.len()
+            };
+            edits.push((change_at..change_at + removed, 0));
+            replacement.push_str(&text[change_at + removed..row.end]);
+        } else if remove
+            || (command == LineEdit::AddComment && text[change_at..].starts_with(marker))
+        {
+            replacement.push_str(&text[change_at..row.end]);
+        } else {
+            edits.push((change_at..change_at, prefix.len()));
+            replacement.push_str(prefix);
+            replacement.push_str(&text[change_at..row.end]);
+        }
+        cursor = row.end;
+    }
+    replacement.push_str(&text[cursor..end]);
+    let mut change = TextChange::replace(start..end, &replacement);
+    change.selection =
+        adjusted_offset(selection.start, &edits)..adjusted_offset(selection.end, &edits);
+    change
+}
+
+fn toggle_block_comment(
+    text: &str,
+    selection: std::ops::Range<usize>,
+    open: &str,
+    close: &str,
+) -> TextChange {
+    let lines = Lines::new(text);
+    let (first, last) = lines.selected_rows(&selection);
+    let range = if selection.is_empty() {
+        lines.start(first)..lines.end(last)
+    } else {
+        selection.clone()
+    };
+    let (start, end) = (range.start, range.end);
+    let selected = &text[start..end];
+    let trimmed = selected.trim();
+    if trimmed.starts_with(open.trim_end()) && trimmed.ends_with(close.trim_start()) {
+        let opening = selected.find(open.trim_end()).unwrap_or(0);
+        let closing = selected.rfind(close.trim_start()).unwrap_or(selected.len());
+        let mut opening_end = opening + open.trim_end().len();
+        let mut closing_start = closing;
+        if opening_end > closing_start {
+            return TextChange::unchanged(text, selection);
+        }
+        if selected[opening_end..closing_start].starts_with(' ') {
+            opening_end += 1;
+        }
+        if selected[opening_end..closing_start].ends_with(' ') {
+            closing_start -= 1;
+        }
+        let mut replacement = selected[..opening].to_owned();
+        replacement.push_str(&selected[opening_end..closing_start]);
+        replacement.push_str(&selected[closing + close.trim_start().len()..]);
+        let mut change = TextChange::replace(start..end, &replacement);
+        let edits = [
+            (start + opening..start + opening_end, 0),
+            (
+                start + closing_start..start + closing + close.trim_start().len(),
+                0,
+            ),
+        ];
+        change.selection =
+            adjusted_offset(selection.start, &edits)..adjusted_offset(selection.end, &edits);
+        change
+    } else {
+        let mut change = TextChange::replace(start..end, &format!("{open}{selected}{close}"));
+        change.selection = if selection.is_empty() {
+            selection.start + open.len()..selection.end + open.len()
+        } else {
+            start..start + change.replacement.len()
+        };
+        change
+    }
+}
+
+fn move_lines(
+    text: &str,
+    lines: &Lines<'_>,
+    first: usize,
+    last: usize,
+    down: bool,
+    selection: std::ops::Range<usize>,
+) -> TextChange {
+    let start = lines.start(first);
+    let end = lines.end_with_break(last);
+    let selected = &text[start..end];
+    let line_break = line_break(text);
+    let (range, replacement, selection_start) = if down {
+        if last + 1 >= lines.starts.len() {
+            return TextChange::unchanged(text, selection);
+        }
+        let next_end = lines.end_with_break(last + 1);
+        let next = &text[end..next_end];
+        if next.ends_with('\n') {
+            (
+                start..next_end,
+                format!("{next}{selected}"),
+                start + next.len(),
+            )
+        } else {
+            let selected = strip_line_break(selected);
+            (
+                start..next_end,
+                format!("{next}{line_break}{selected}"),
+                start + next.len() + line_break.len(),
+            )
+        }
+    } else {
+        if first == 0 {
+            return TextChange::unchanged(text, selection);
+        }
+        let previous_start = lines.start(first - 1);
+        let previous = &text[previous_start..start];
+        if selected.ends_with('\n') {
+            (
+                previous_start..end,
+                format!("{selected}{previous}"),
+                previous_start,
+            )
+        } else {
+            let previous = strip_line_break(previous);
+            (
+                previous_start..end,
+                format!("{selected}{line_break}{previous}"),
+                previous_start,
+            )
+        }
+    };
+    TextChange {
+        selection: (selection_start + selection.start - start).min(text.len())
+            ..(selection_start + selection.end - start).min(text.len()),
+        range,
+        replacement,
+    }
+}
+
+fn adjusted_offset(offset: usize, edits: &[(std::ops::Range<usize>, usize)]) -> usize {
+    let mut adjusted = offset;
+    for (range, inserted) in edits {
+        if offset >= range.end {
+            adjusted = adjusted + inserted - range.len();
+        } else if offset > range.start {
+            adjusted -= offset - range.start;
+        }
+    }
+    adjusted
+}
+
+fn line_break(text: &str) -> &'static str {
+    if text.contains("\r\n") { "\r\n" } else { "\n" }
+}
+
+fn strip_line_break(text: &str) -> &str {
+    text.strip_suffix("\r\n")
+        .or_else(|| text.strip_suffix('\n'))
+        .unwrap_or(text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::languages::register_languages;
@@ -343,5 +776,72 @@ mod tests {
         )
         .unwrap();
         assert_eq!(format_label(gbk.format()), "GBK · CRLF");
+    }
+
+    fn changed(text: &str, change: &TextChange) -> String {
+        let mut output = text.to_owned();
+        output.replace_range(change.range.clone(), &change.replacement);
+        output
+    }
+
+    #[test]
+    fn comment_shortcuts_use_each_language_s_marker_and_toggle_back() {
+        let text = "  let a = 1;\nlet b = 2;\n";
+        let comment = LineEdit::ToggleComment.apply(text, 0..text.len(), comment_style("rust"));
+        assert_eq!(changed(text, &comment), "  // let a = 1;\n// let b = 2;\n");
+        let uncommented = LineEdit::ToggleComment.apply(
+            &changed(text, &comment),
+            comment.selection.clone(),
+            comment_style("rust"),
+        );
+        assert_eq!(changed(&changed(text, &comment), &uncommented), text);
+
+        let shell = "echo one\necho two\n";
+        let comment = LineEdit::ToggleComment.apply(shell, 0..shell.len(), comment_style("bash"));
+        assert_eq!(changed(shell, &comment), "# echo one\n# echo two\n");
+    }
+
+    #[test]
+    fn duplicate_and_move_keep_the_file_s_line_endings() {
+        let text = "a\nb\n";
+        let duplicate = LineEdit::Duplicate { down: true }.apply(text, 0..1, None);
+        assert_eq!(changed(text, &duplicate), "a\na\nb\n");
+
+        let final_line = LineEdit::Duplicate { down: false }.apply("a\nb", 2..3, None);
+        assert_eq!(changed("a\nb", &final_line), "a\nb\nb");
+
+        let down = LineEdit::Move { down: true }.apply(text, 0..1, None);
+        assert_eq!(changed(text, &down), "b\na\n");
+        let up = LineEdit::Move { down: false }.apply("a\nb", 2..3, None);
+        assert_eq!(changed("a\nb", &up), "b\na");
+
+        let crlf = "a\r\nb\r\n";
+        let duplicate = LineEdit::Duplicate { down: true }.apply(crlf, 0..1, None);
+        assert_eq!(changed(crlf, &duplicate), "a\r\na\r\nb\r\n");
+    }
+
+    #[test]
+    fn block_comments_and_delete_line_toggle_without_leaving_padding() {
+        let text = "body {}\n";
+        let commented =
+            LineEdit::ToggleComment.apply(text, 0..text.len() - 1, comment_style("css"));
+        assert_eq!(changed(text, &commented), "/* body {} */\n");
+        let plain = LineEdit::ToggleComment.apply(
+            &changed(text, &commented),
+            commented.selection.clone(),
+            comment_style("css"),
+        );
+        assert_eq!(changed(&changed(text, &commented), &plain), text);
+
+        let deleted = LineEdit::Delete.apply("a\nb\n", 0..1, None);
+        assert_eq!(changed("a\nb\n", &deleted), "b\n");
+    }
+
+    #[test]
+    fn a_plain_text_comment_shortcut_leaves_text_and_selection_alone() {
+        let text = "one\ntwo\n";
+        let unchanged = LineEdit::ToggleComment.apply(text, 4..7, None);
+        assert_eq!(unchanged.replacement, "two");
+        assert_eq!(unchanged.selection, 4..7);
     }
 }

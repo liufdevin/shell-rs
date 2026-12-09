@@ -10,6 +10,16 @@ use super::secret::SecretRef;
 /// in order: OpenSSH's defaults, less the ones it has dropped.
 pub const DEFAULT_KEY_FILES: [&str; 3] = ["id_ed25519", "id_ecdsa", "id_rsa"];
 
+/// What a terminal connection is doing before its shell is ready.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionProgress {
+    Resolving,
+    Connecting,
+    VerifyingHost,
+    Authenticating,
+    OpeningShell,
+}
+
 /// Which authentication methods a login tries. Each one starts by asking
 /// the server to let the user in with nothing at all, which a server without
 /// authentication grants.

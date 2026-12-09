@@ -5,6 +5,99 @@ use crate::support::*;
 use shellrs::host::SerialSettings;
 
 #[gpui_kit::test]
+async fn host_icon_can_be_chosen_imported_and_reset(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-address", cx);
+        window.input("board.local", cx);
+        window.click("host-icon-picker", cx);
+    });
+    in_frame(cx, handle, |window, cx| window.click("board", cx));
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-icon-preview").label(), Some("开发板"));
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    let id = cx.update(|cx| workspace.read(cx).store().read(cx).hosts()[0].id);
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(("host-os", id.0)).label(), Some("开发板"));
+        window.click(("host-row", id.0), cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-icon-picker", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("cloud").visible());
+        assert!(window.find("database").visible());
+        window.within("host-icon-category").click(1usize, cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        let catalog = window.find("host-icon-catalog").bounds();
+        let first = window.find("ubuntu").bounds();
+        let last = window.find("netbsd").bounds();
+        assert!(first.left() >= catalog.left() && last.right() <= catalog.right());
+        window.click("windows", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-icon-preview").label(), Some("Windows"));
+        assert!(window.try_find("host-icon-catalog").is_none());
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+    cx.update(|cx| {
+        let store = workspace.read(cx).store().read(cx);
+        assert_eq!(store.host(id).unwrap().icon.as_deref(), Some("os:windows"));
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(("host-os", id.0)).label(), Some("Windows"));
+        window.click(("host-row", id.0), cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx);
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("icon.png");
+    image::RgbaImage::from_pixel(128, 90, image::Rgba([25, 56, 87, 255]))
+        .save(&file)
+        .unwrap();
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-icon-picker", cx)
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-icon-file", cx));
+    cx.simulate_path_prompt_response(|_| Some(vec![file.clone()]));
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.find("host-icon-preview").label() == Some("自定义图片")
+    })
+    .await;
+    std::fs::remove_file(file).unwrap();
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(("host-os", id.0)).label(), Some("自定义图片"));
+        window.click(("host-row", id.0), cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-icon-picker", cx)
+    });
+    in_frame(cx, handle, |window, cx| window.click("host-icon-auto", cx));
+    in_frame(cx, handle, |window, cx| window.click("commit", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    cx.update(|cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .store()
+                .read(cx)
+                .host(id)
+                .unwrap()
+                .icon
+                .is_none()
+        )
+    });
+}
+
+#[gpui_kit::test]
 async fn host_option_notes_appear_only_once_the_option_is_enabled(cx: &mut TestAppContext) {
     let (handle, _workspace) = open_workspace_with_store(cx, HostStore::empty());
     in_frame(cx, handle, |window, cx| window.click("new-host-panel", cx));

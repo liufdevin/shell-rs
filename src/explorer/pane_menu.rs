@@ -35,6 +35,7 @@ pub(super) struct PaneMenuState {
     pub bookmarks: Vec<String>,
     /// Commands that change files can run now.
     pub can_modify: bool,
+    pub archiving: bool,
     /// A transfer can start now.
     pub can_transfer: bool,
     /// 显示隐藏文件 is on for this side.
@@ -116,6 +117,16 @@ pub(super) fn item_menu(menu: PopupMenu, state: &PaneMenuState) -> PopupMenu {
         (t!("explorer.command.download"), CatalogIcon::Download)
     } else {
         (t!("explorer.command.upload"), CatalogIcon::Upload)
+    };
+    let menu = if state.archiving {
+        menu.menu_with_icon_and_disabled(
+            t!("explorer.command.archive"),
+            Icon::new(CatalogIcon::Boxes),
+            state.action(ExplorerCommand::Archive),
+            none,
+        )
+    } else {
+        menu
     };
     menu.menu_with_icon_and_disabled(
         verb,

@@ -6,6 +6,7 @@ mod context_menu;
 mod detail_row;
 mod dialog;
 mod format;
+pub(crate) mod host_icon;
 mod host_mark;
 mod latency_label;
 mod metrics;

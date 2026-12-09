@@ -120,6 +120,39 @@ app.shortcut.terminal_zoom_reset:
 app.shortcut.editor_save:
   zh-CN: 保存
   en: Save
+app.shortcut.editor_toggle_comment:
+  zh-CN: 注释或取消注释
+  en: Toggle line comment
+app.shortcut.editor_duplicate_down:
+  zh-CN: 向下复制行
+  en: Copy line down
+app.shortcut.editor_duplicate_up:
+  zh-CN: 向上复制行
+  en: Copy line up
+app.shortcut.editor_move_line_down:
+  zh-CN: 下移当前行
+  en: Move line down
+app.shortcut.editor_move_line_up:
+  zh-CN: 上移当前行
+  en: Move line up
+app.shortcut.editor_delete_line:
+  zh-CN: 删除当前行
+  en: Delete line
+app.shortcut.editor_block_comment:
+  zh-CN: 切换块注释
+  en: Toggle block comment
+app.shortcut.editor_insert_line_below:
+  zh-CN: 在下方插入行
+  en: Insert line below
+app.shortcut.editor_insert_line_above:
+  zh-CN: 在上方插入行
+  en: Insert line above
+app.shortcut.editor_select_line:
+  zh-CN: 选中当前行
+  en: Select current line
+app.shortcut.editor_next_occurrence:
+  zh-CN: 添加下一个匹配项
+  en: Add next occurrence
 app.shortcut.switch_to_tab:
   zh-CN: 切换到标签 1…9
   en: Switch to tab 1…9

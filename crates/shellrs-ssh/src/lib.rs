@@ -44,7 +44,8 @@ pub use exec::{
 };
 pub use latency::{LATENCY_INTERVAL, Latency, LatencyLevel, round_trip};
 pub use login::{
-    DEFAULT_KEY_FILES, HostLogin, JumpLogin, LoginMethod, LoginRoute, ProxyKind, ProxyLogin,
+    ConnectionProgress, DEFAULT_KEY_FILES, HostLogin, JumpLogin, LoginMethod, LoginRoute,
+    ProxyKind, ProxyLogin,
 };
 pub use probe::{HOST_OS_KEYS, HostOsProbe, PROBE_COMMAND, ProbeOutcome, WINDOWS_PROBE_COMMAND};
 pub use prompt::{

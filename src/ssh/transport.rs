@@ -2,8 +2,8 @@ use super::describe::{
     describe_channel_error, describe_error, describe_login_error, describe_lost,
 };
 use super::{
-    ChannelError, ConnectError, HostOsProbe, LATENCY_INTERVAL, ProbeOutcome, PtySize,
-    SshConnectionConfig, SshConnector, SshHandle, SshPrompts, hang_up,
+    ChannelError, ConnectError, ConnectionProgress, HostOsProbe, LATENCY_INTERVAL, ProbeOutcome,
+    PtySize, SshConnectionConfig, SshConnector, SshHandle, SshPrompts, hang_up,
     host_needs_legacy_algorithms, open_exec, open_probe, open_sftp_channel, open_shell, resize_pty,
     round_trip, run_exec, run_terminal_worker, why_lost, write_shell,
 };
@@ -55,6 +55,15 @@ impl RemoteTerminalTransportProvider for SshTerminalTransportProvider {
         Arc::new(SshTerminalTransport {
             config: SshConnectionConfig::from(login),
             connector: self.connector.clone(),
+            show_connection_progress: false,
+        })
+    }
+
+    fn factory_for_command_terminal(&self, login: &HostLogin) -> SharedTerminalTransportFactory {
+        Arc::new(SshTerminalTransport {
+            config: SshConnectionConfig::from(login),
+            connector: self.connector.clone(),
+            show_connection_progress: true,
         })
     }
 }
@@ -65,6 +74,7 @@ impl RemoteTerminalTransportProvider for SshTerminalTransportProvider {
 struct SshTerminalTransport {
     config: SshConnectionConfig,
     connector: SshConnector,
+    show_connection_progress: bool,
 }
 
 impl TerminalTransportFactory for SshTerminalTransport {
@@ -94,9 +104,34 @@ impl SshTerminalTransport {
         mut io_rx: tokio_mpsc::UnboundedReceiver<TerminalTransportCommand>,
         events: Sender<TerminalTransportEvent>,
     ) -> Result<()> {
+        let mut config = self.config.clone();
+        if self.show_connection_progress {
+            let progress = events.clone();
+            config = config.with_progress(move |step| {
+                let message = match step {
+                    ConnectionProgress::Resolving => {
+                        t!("ssh.connection_progress.resolving")
+                    }
+                    ConnectionProgress::Connecting => {
+                        t!("ssh.connection_progress.connecting")
+                    }
+                    ConnectionProgress::VerifyingHost => {
+                        t!("ssh.connection_progress.verifying_host")
+                    }
+                    ConnectionProgress::Authenticating => {
+                        t!("ssh.connection_progress.authenticating")
+                    }
+                    ConnectionProgress::OpeningShell => {
+                        t!("ssh.connection_progress.opening_shell")
+                    }
+                };
+                let _ = progress.try_send(TerminalTransportEvent::Output(
+                    format!("{message}\r\n").into_bytes(),
+                ));
+            });
+        }
         // Said in the terminal: down to the cause, which says what to fix.
-        let (handle, fingerprint) = match self.connector.connect(&self.config, broker.clone()).await
-        {
+        let (handle, fingerprint) = match self.connector.connect(&config, broker.clone()).await {
             Ok(connected) => connected,
             Err(error) => {
                 // The fix is a click away.
@@ -391,6 +426,7 @@ async fn answer_open_exec(handle: &SshHandle, request: ExecChannelRequest) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::i18n::t;
     use crate::secrets::{
         InMemorySecretStore, NoSecretStore, SecretRef, SecretStore as _, SharedSecretSource,
     };
@@ -1207,16 +1243,26 @@ mod tests {
         commands: mpsc::Sender<TerminalTransportCommand>,
         events: async_channel::Receiver<TerminalTransportEvent>,
         worker: thread::JoinHandle<Result<()>>,
+        startup: String,
         _directory: tempfile::TempDir,
     }
 
     fn open_terminal(server: &RunningTestServer) -> OpenTerminal {
+        open_terminal_with(server, false)
+    }
+
+    fn open_terminal_with(server: &RunningTestServer, command_terminal: bool) -> OpenTerminal {
         let directory = tempfile::tempdir().unwrap();
         let provider = SshTerminalTransportProvider::with_connector(SshConnector::new(
             directory.path().join("known_hosts"),
             Arc::new(NoSecretStore),
         ));
-        let factory = provider.factory_for(&HostLogin::of(&password_host(server.port), None));
+        let login = HostLogin::of(&password_host(server.port), None);
+        let factory = if command_terminal {
+            provider.factory_for_command_terminal(&login)
+        } else {
+            provider.factory_for(&login)
+        };
         let (commands, command_rx) = mpsc::channel();
         let (event_tx, events) = async_channel::unbounded();
         let worker = thread::spawn(move || {
@@ -1224,6 +1270,7 @@ mod tests {
                 .create()
                 .run(TerminalSize::DEFAULT, command_rx, event_tx)
         });
+        let mut startup = String::new();
         loop {
             match events.recv_blocking().unwrap() {
                 TerminalTransportEvent::Prompt(prompt) => commands
@@ -1232,6 +1279,9 @@ mod tests {
                         reply: trust_and_type_password(prompt.kind()),
                     })
                     .unwrap(),
+                TerminalTransportEvent::Output(bytes) => {
+                    startup.push_str(&String::from_utf8_lossy(&bytes));
+                }
                 TerminalTransportEvent::Started => break,
                 TerminalTransportEvent::Failed(error) => panic!("SSH failed: {error}"),
                 _ => {}
@@ -1241,6 +1291,7 @@ mod tests {
             commands,
             events,
             worker,
+            startup,
             _directory: directory,
         }
     }
@@ -1277,6 +1328,35 @@ mod tests {
             matches!(&end, TerminalTransportEvent::Lost(reason) if !reason.is_empty()),
             "{end:?}"
         );
+    }
+
+    #[test]
+    fn connection_progress_shows_only_in_the_command_terminal() {
+        let Some(server) = start_server(TestAuth::Password) else {
+            return;
+        };
+        let normal = open_terminal(&server);
+        assert!(
+            !normal
+                .startup
+                .contains(t!("ssh.connection_progress.resolving").as_ref())
+        );
+        normal.end_with(b"exit\n");
+
+        let command = open_terminal_with(&server, true);
+        for message in [
+            t!("ssh.connection_progress.resolving"),
+            t!("ssh.connection_progress.connecting"),
+            t!("ssh.connection_progress.verifying_host"),
+            t!("ssh.connection_progress.authenticating"),
+            t!("ssh.connection_progress.opening_shell"),
+        ] {
+            assert!(
+                command.startup.contains(message.as_ref()),
+                "missing {message:?}"
+            );
+        }
+        command.end_with(b"exit\n");
     }
 
     #[test]
@@ -1624,10 +1704,83 @@ mod tests {
         }
     }
 
-    #[cfg(unix)]
     fn random_key() -> russh::keys::PrivateKey {
         let mut rng = russh::keys::key::safe_rng();
         russh::keys::PrivateKey::random(&mut rng, russh::keys::Algorithm::Ed25519).unwrap()
+    }
+
+    #[test]
+    fn a_password_host_tries_its_default_key_before_asking_for_one() {
+        let key = random_key();
+        let Some(server) = start_server(TestAuth::PublicKey(key.public_key().clone())) else {
+            eprintln!("loopback sockets are unavailable in this sandbox; skipping");
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        key.write_openssh_file(
+            directory.path().join("id_ed25519"),
+            russh::keys::ssh_key::LineEnding::LF,
+        )
+        .unwrap();
+        let login = HostLogin::manual("127.0.0.1", server.port, "tester", AuthKind::Password);
+        let connector = SshConnector::new(
+            directory.path().join("known_hosts"),
+            Arc::new(NoSecretStore),
+        )
+        .with_agent(crate::ssh::AgentLocation::None)
+        .with_default_key_dir(Some(directory.path().to_path_buf()));
+        assert_eq!(
+            test_through(connector, crate::connection::LoginTest::typed(login)),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn a_connection_reports_progress_until_the_shell_opens() {
+        let Some(server) = start_server(TestAuth::Password) else {
+            eprintln!("loopback sockets are unavailable in this sandbox; skipping");
+            return;
+        };
+        let directory = tempfile::tempdir().unwrap();
+        let known_hosts = directory.path().join("known_hosts");
+        trust_server(server.port, &known_hosts);
+        let host = password_host(server.port);
+        let keychain = Arc::new(InMemorySecretStore::default());
+        keychain
+            .set(&host.password_secret(), TEST_PASSWORD)
+            .unwrap();
+        let login = HostLogin::of(&host, None);
+        let stages = Arc::new(Mutex::new(Vec::new()));
+        let reported = stages.clone();
+        let config = SshConnectionConfig::from(&login).with_progress(move |stage| {
+            reported.lock().unwrap().push(stage);
+        });
+        let connector = SshConnector::new(&known_hosts, keychain)
+            .with_agent(crate::ssh::AgentLocation::None)
+            .with_default_key_dir(None);
+        let (_shutdown, shutdown) = tokio::sync::watch::channel(false);
+        let broker = Arc::new(SshPrompts::new(Arc::new(|_| true), shutdown));
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (handle, _) = runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(20), connector.connect(&config, broker))
+                .await
+                .expect("in time")
+                .unwrap()
+        });
+        assert_eq!(
+            *stages.lock().unwrap(),
+            [
+                ConnectionProgress::Resolving,
+                ConnectionProgress::Connecting,
+                ConnectionProgress::VerifyingHost,
+                ConnectionProgress::Authenticating,
+                ConnectionProgress::OpeningShell,
+            ]
+        );
+        runtime.block_on(crate::ssh::hang_up(handle, "test finished"));
     }
 
     /// Log in to `server` as an agent credential would, with the agent at

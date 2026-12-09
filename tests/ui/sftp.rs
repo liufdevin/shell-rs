@@ -1690,6 +1690,114 @@ async fn local_places_are_read_again_with_each_listing(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
+async fn sftp_archives_the_selection_and_selects_the_result(cx: &mut TestAppContext) {
+    use shellrs::sftp::RemoteOperation;
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, workspace) = open_workspace_with_sftp(cx, provider.clone());
+    open_test_explorer(cx, handle).await;
+    in_frame(cx, handle, |window, _| {
+        assert!(!enabled(
+            &window.within(("remote-pane", SFTP_TAB)).find("archive")
+        ));
+    });
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .click("name:文件 甲.txt", cx);
+        modified_click(
+            window,
+            ("remote-pane", SFTP_TAB),
+            "name:文件 乙.txt",
+            gpui_kit::Modifiers::secondary_key(cx),
+            cx,
+        );
+    });
+    let names = cx.update(|cx| pane_selection(&workspace, true, cx));
+    assert_eq!(names.len(), 2);
+    assert!(names.contains(&"文件 甲.txt".into()));
+    assert!(names.contains(&"文件 乙.txt".into()));
+    in_frame(cx, handle, |window, cx| {
+        assert!(
+            window
+                .within(("local-pane", SFTP_TAB))
+                .try_find("archive")
+                .is_none()
+        );
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .click("archive", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("entry-name").value(), Some("archive.tar.gz"));
+        window.click("entry-name", cx);
+        window.press("secondary-a", cx);
+        window.input("备份", cx);
+        window.click("commit", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.render_frame(cx);
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .try_find("name:备份.tar.gz")
+            .is_some()
+            && pane_selection(&workspace, true, cx) == ["备份.tar.gz"]
+    })
+    .await;
+    assert_eq!(
+        provider.operations.lock().unwrap().as_slice(),
+        [RemoteOperation::Archive {
+            directory: RemotePath::new("/home/tester").unwrap(),
+            names,
+            name: "备份.tar.gz".into(),
+        }]
+    );
+}
+
+#[gpui_kit::test]
+async fn sftp_archive_validates_names_and_cancels_without_sending(cx: &mut TestAppContext) {
+    let provider = Arc::new(FakeSftpProvider::default());
+    provider.change_file("/home/tester/existing.tar.gz", b"old");
+    let (handle, _) = open_workspace_with_sftp(cx, provider.clone());
+    open_test_explorer(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .click("name:目录", cx);
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .click("archive", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("entry-name").value(), Some("目录.tar.gz"));
+    });
+    for (typed, error) in [
+        ("", "名称不能为空"),
+        ("a/b", "名称不能包含「/」"),
+        ("existing", "已有名为「existing.tar.gz」的项目"),
+    ] {
+        in_frame(cx, handle, |window, cx| {
+            window.click("entry-name", cx);
+            window.press("secondary-a", cx);
+            window.press("backspace", cx);
+            window.input(typed, cx);
+            window.click("commit", cx);
+        });
+        in_frame(cx, handle, |window, _| {
+            assert!(
+                window.find("form-error").label().unwrap().contains(error),
+                "{:?}",
+                window.find("form-error").label()
+            );
+        });
+    }
+    in_frame(cx, handle, |window, cx| {
+        window.press("escape", cx);
+    });
+    assert!(provider.operations.lock().unwrap().is_empty());
+    assert_eq!(provider.file("/home/tester/existing.tar.gz"), b"old");
+}
+
+#[gpui_kit::test]
 async fn sftp_file_commands_confirm_validate_and_send_one_operation(cx: &mut TestAppContext) {
     use shellrs::app::{ExplorerAction, ExplorerCommand};
     use shellrs::explorer::NewEntryKind;
@@ -2177,6 +2285,31 @@ async fn sftp_clicking_outside_the_names_clears_the_selection(cx: &mut TestAppCo
     })
     .unwrap();
     assert_eq!(selection(cx), ["文件 乙.txt", "文件 甲.txt"]);
+}
+
+#[gpui_kit::test]
+async fn selected_files_highlight_the_whole_row(cx: &mut TestAppContext) {
+    let provider = Arc::new(FakeSftpProvider::default());
+    let (handle, _) = open_workspace_with_sftp(cx, provider);
+    open_test_explorer(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within(("remote-pane", SFTP_TAB))
+            .click("name:文件 甲.txt", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        let pane = window.within(("remote-pane", SFTP_TAB));
+        let background = pane.find("file-background:文件 甲.txt");
+        let name = pane.find("name-cell:文件 甲.txt");
+        let size = pane.find("size:文件 甲.txt");
+        assert_eq!(background.selected(), Some(true));
+        assert!(background.bounds().left() <= name.bounds().left());
+        assert!(background.bounds().right() >= size.bounds().right());
+        assert_eq!(
+            pane.find("file-background:文件 乙.txt").selected(),
+            Some(false)
+        );
+    });
 }
 
 #[gpui_kit::test]

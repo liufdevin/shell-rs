@@ -108,6 +108,12 @@ pub enum SftpError {
     },
     /// Over the error a sync's delete failed with.
     DeleteFailed,
+    /// The operation needs a command the connection cannot run.
+    CommandUnsupported,
+    /// `tar` or `gzip` failed, or the command could not be run.
+    ArchiveFailed {
+        reason: String,
+    },
 }
 
 impl fmt::Display for SftpError {
@@ -140,6 +146,8 @@ impl fmt::Display for SftpError {
                 write!(f, "reconnecting in {seconds} s ({attempt}/3)")
             }
             Self::DeleteFailed => f.write_str("couldn't delete"),
+            Self::CommandUnsupported => f.write_str("this connection can't run commands"),
+            Self::ArchiveFailed { reason } => write!(f, "couldn't create the archive: {reason}"),
         }
     }
 }

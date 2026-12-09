@@ -48,6 +48,7 @@ pub struct QuickHost {
     /// The full group path (`公司 / MySQL 集群`), when it has a group.
     pub group: Option<SharedString>,
     pub notes: SharedString,
+    pub icon: Option<SharedString>,
     pub os: Option<HostOs>,
     pub protocol: ProtocolKind,
 }
@@ -92,6 +93,7 @@ pub fn quick_hosts(store: &HostStore) -> Vec<QuickHost> {
             .group
             .map(|group| SharedString::from(store.group_path(group))),
         notes: host.notes.clone(),
+        icon: host.icon.clone(),
         os: host.os,
         protocol: host.kind(),
     };
@@ -315,6 +317,7 @@ impl ListDelegate for QuickConnectList {
                                 host.address.clone(),
                                 host.os,
                             )
+                            .icon(host.icon.clone())
                             .protocol(host.protocol)
                             .without_tooltip()
                             .small(),
@@ -544,6 +547,7 @@ mod tests {
             endpoint: "deploy@172.16.1.166:22".into(),
             group: Some("公司 / CI".into()),
             notes: "构建服务器".into(),
+            icon: None,
             os: None,
             protocol: crate::host::ProtocolKind::Ssh,
         }

@@ -461,11 +461,6 @@ impl TableDelegate for FileListing {
         };
         let parent = entry.is_parent();
         match self.columns[col_ix].key.as_ref() {
-            // As in WinSCP without full row select, the name cell is the item:
-            // it shows the hover, the selection and the cursor, and takes the
-            // clicks; the rest of the row is empty space. Only the icon and
-            // text drag files: a drag from the rest of the cell draws a
-            // selection rectangle.
             "name" => {
                 let selection = &self.context.selection;
                 let selected = selection.contains(&entry.name);
@@ -495,12 +490,8 @@ impl TableDelegate for FileListing {
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .map(|this| {
-                        if selected {
-                            this.bg(cx.theme().tokens.table_active)
-                        } else {
-                            this.hover(|this| this.bg(cx.theme().tokens.table_hover))
-                        }
+                    .when(!selected, |this| {
+                        this.hover(|this| this.bg(cx.theme().tokens.table_hover))
                     })
                     .child(label.test_support().aria_selected(selected));
                 self.name_events(cell, &entry.name)
@@ -554,18 +545,25 @@ impl TableDelegate for FileListing {
         };
         let name = entry.name.to_string();
         let context = &self.context;
-        // The hover, the selection and the cursor show on the name cell, see
-        // `render_td`. `DataTable` paints its hover over the whole row after
-        // this row's own style, so the row covers it with the table's own
-        // (opaque) background, under the cells.
-        // A hidden file, when shown, is lighter than the rest, every column
-        // of it.
+        let selected = context.selection.contains(&name);
         let row = div()
             .id(ElementId::Name(format!("file:{name}").into()))
             .when(entry.is_hidden(), |row| {
                 row.text_color(cx.theme().muted_foreground)
             })
-            .child(div().absolute().inset_0().bg(cx.theme().tokens.table))
+            .child(
+                div()
+                    .id(ElementId::Name(format!("file-background:{name}").into()))
+                    .test_support()
+                    .aria_selected(selected)
+                    .absolute()
+                    .inset_0()
+                    .bg(if selected {
+                        cx.theme().tokens.table_active
+                    } else {
+                        cx.theme().tokens.table
+                    }),
+            )
             // Where this row paints tells where every row is. Offsets are
             // explicit: an absolute child without them lands below the cells.
             .child({

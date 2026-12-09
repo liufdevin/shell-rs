@@ -5,7 +5,7 @@ use crate::app::ExplorerCommand;
 use crate::i18n::{t, tn};
 use crate::shared::{commit_footer, dismiss_form_error, form_error_notification};
 use gpui_kit::component::{
-    Sizable as _, WindowExt as _,
+    ActiveTheme as _, Sizable as _, WindowExt as _,
     button::ButtonVariant,
     dialog::DialogButtonProps,
     form::{Field, Form},
@@ -44,22 +44,35 @@ pub fn validate_entry_name(
 enum NameIntent {
     Rename(String),
     New(NewEntryKind),
+    Archive {
+        directory: String,
+        names: Vec<String>,
+    },
 }
 
 struct NameForm {
     input: Entity<InputState>,
     label: SharedString,
+    description: Option<SharedString>,
 }
 impl Render for NameForm {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        v_flex().gap_2().child(
-            Form::new().child(
-                Field::new()
-                    .label(self.label.clone())
-                    .required(true)
-                    .child(Input::new(&self.input).id("entry-name").small()),
-            ),
-        )
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .children(self.description.clone().map(|description| {
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(description)
+            }))
+            .child(
+                Form::new().child(
+                    Field::new()
+                        .label(self.label.clone())
+                        .required(true)
+                        .child(Input::new(&self.input).id("entry-name").small()),
+                ),
+            )
     }
 }
 
@@ -146,6 +159,19 @@ impl ExplorerPanel {
         self.open_name_dialog(remote, NameIntent::New(kind), window, cx);
     }
 
+    pub(super) fn open_archive(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let pane = self.remote.read(cx);
+        let names = pane.selected_names(cx);
+        if names.is_empty() || !pane.supports_archiving() {
+            return;
+        }
+        let intent = NameIntent::Archive {
+            directory: pane.path(),
+            names,
+        };
+        self.open_name_dialog(true, intent, window, cx);
+    }
+
     fn open_name_dialog(
         &mut self,
         remote: bool,
@@ -177,9 +203,27 @@ impl ExplorerPanel {
                 t!("explorer.new.commit"),
                 t!("explorer.new.label"),
             ),
+            NameIntent::Archive { names, .. } => (
+                t!("explorer.archive.title"),
+                archive_default_name(names, &existing),
+                t!("explorer.archive.commit"),
+                t!("explorer.archive.label"),
+            ),
+        };
+        let description = match &intent {
+            NameIntent::Archive { directory, names } => Some(tn!(
+                "explorer.archive.description",
+                names.len(),
+                path = directory
+            )),
+            _ => None,
         };
         let input = cx.new(|cx| InputState::new(window, cx).default_value(initial));
-        let form = cx.new(|_| NameForm { input, label });
+        let form = cx.new(|_| NameForm {
+            input,
+            label,
+            description,
+        });
         let sender = self.sender();
         let focus = window.focused(cx);
         window.open_dialog(cx, move |dialog, _, _| {
@@ -198,9 +242,17 @@ impl ExplorerPanel {
                     );
                     move |_, window, cx| {
                         let name = form.read(cx).input.read(cx).value().to_string();
+                        let name = if matches!(intent, NameIntent::Archive { .. })
+                            && !name.ends_with(".tar.gz")
+                            && !name.trim().is_empty()
+                        {
+                            format!("{name}.tar.gz")
+                        } else {
+                            name
+                        };
                         let original = match &intent {
                             NameIntent::Rename(from) => Some(from.as_str()),
-                            NameIntent::New(_) => None,
+                            NameIntent::New(_) | NameIntent::Archive { .. } => None,
                         };
                         if let Err(error) = validate_entry_name(&name, original, &existing) {
                             window.push_notification(form_error_notification(error), cx);
@@ -212,6 +264,11 @@ impl ExplorerPanel {
                                 to: name,
                             },
                             NameIntent::New(kind) => PaneOperation::Create { kind: *kind, name },
+                            NameIntent::Archive { directory, names } => PaneOperation::Archive {
+                                directory: directory.clone(),
+                                names: names.clone(),
+                                name,
+                            },
                         };
                         sender.send(ExplorerCommand::Operate { remote, operation }, window, cx);
                         true
@@ -230,9 +287,37 @@ impl ExplorerPanel {
     }
 }
 
+fn archive_default_name(names: &[String], existing: &[String]) -> String {
+    let base = if let [name] = names {
+        name.as_str()
+    } else {
+        "archive"
+    };
+    let mut name = format!("{base}.tar.gz");
+    let mut suffix = 2;
+    while existing.contains(&name) {
+        name = format!("{base}-{suffix}.tar.gz");
+        suffix += 1;
+    }
+    name
+}
+
 #[cfg(test)]
 mod tests {
-    use super::validate_entry_name;
+    use super::{archive_default_name, validate_entry_name};
+
+    #[test]
+    fn archive_default_names_avoid_existing_archives() {
+        let existing = ["archive.tar.gz", "archive-2.tar.gz", "目录.tar.gz"].map(str::to_string);
+        assert_eq!(
+            archive_default_name(&["目录".into()], &existing),
+            "目录-2.tar.gz"
+        );
+        assert_eq!(
+            archive_default_name(&["a".into(), "b".into()], &existing),
+            "archive-3.tar.gz"
+        );
+    }
 
     #[test]
     fn names_are_checked_against_the_listing() {

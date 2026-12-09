@@ -204,6 +204,15 @@ impl ExplorerPanel {
                 cx,
             )
         });
+        remote.update(cx, |pane, cx| {
+            pane.set_archiving(
+                matches!(
+                    route,
+                    SftpRoute::Login | SftpRoute::NetworkSidebar | SftpRoute::Terminal(_)
+                ),
+                cx,
+            );
+        });
         // Listing a folder such as Downloads makes macOS ask for access,
         // which a pane nobody sees has no business doing.
         let sync_browsing = !sidebar && host.sync_browsing;
@@ -281,7 +290,14 @@ impl ExplorerPanel {
             }
         };
         let subscriptions = vec![
-            cx.observe(&store, |_, _, cx| cx.notify()),
+            cx.observe(&store, |this, store, cx| {
+                if !this.external
+                    && let Some(host) = store.read(cx).host(this.host_id)
+                {
+                    this.host.icon = host.icon.clone();
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(&local, window, pane_event(false)),
             cx.subscribe_in(&remote, window, pane_event(true)),
             // Focus listeners run inside a draw, where a view's `notify` is
@@ -1028,6 +1044,7 @@ impl ExplorerPanel {
             ExplorerCommand::Delete { remote } => self.confirm_delete(*remote, window, cx),
             ExplorerCommand::DeletePaths { paths } => self.delete_paths(paths.clone(), window, cx),
             ExplorerCommand::Rename { remote } => self.open_rename(*remote, window, cx),
+            ExplorerCommand::Archive => self.open_archive(window, cx),
             ExplorerCommand::New { remote, kind } => self.open_new(*remote, *kind, window, cx),
             ExplorerCommand::Properties { remote } => self.open_properties(*remote, window, cx),
             ExplorerCommand::Operate { remote, operation } => {
@@ -1205,6 +1222,7 @@ impl Panel for ExplorerPanel {
         let state = self.connection_state();
         // The host's mark, as on the host's terminal tabs.
         let mark = HostMark::new(("explorer-tab-os", id.0), name, address, os)
+            .icon(self.host.icon.clone())
             .connection_state(state)
             .small();
         let transfer = self
@@ -1310,7 +1328,8 @@ fn needs_connection(command: &ExplorerCommand) -> bool {
         | C::Properties { remote }
         | C::Operate { remote, .. }
         | C::CreateSyncFolder { remote, .. } => *remote,
-        C::FindFiles
+        C::Archive
+        | C::FindFiles
         | C::Reveal { .. }
         | C::DeletePaths { .. }
         | C::Transfer { .. }

@@ -211,4 +211,74 @@ impl SftpChannelOpener for TerminalChannels {
                 .map_err(|refusal| anyhow!(refusal))
         })
     }
+
+    fn exec(
+        &self,
+        command: String,
+        stop: BoxFuture<'static, ()>,
+    ) -> BoxFuture<'static, Result<shellrs_ssh::ExecOutcome>> {
+        let answer = self.open_exec(command);
+        Box::pin(async move {
+            let command = answer
+                .await
+                .map_err(|_| anyhow!(TerminalNotConnected))?
+                .map_err(|refusal| anyhow!(refusal))?;
+            command
+                .finish(
+                    shellrs_ssh::ExecLimits {
+                        head: 64 * 1024,
+                        tail: 64 * 1024,
+                    },
+                    stop,
+                )
+                .await
+                .map_err(|error| anyhow!(error))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SftpChannelOpener;
+    use crate::terminal::{
+        BackgroundCommand, ExecEnd, ExecLimits, ExecOutcome, KeptBytes, TerminalChannels,
+        TerminalTransportCommand,
+    };
+
+    #[test]
+    fn archive_command_uses_a_side_channel_and_receives_cancellation() {
+        let channels = TerminalChannels::default();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        channels.attach(sender);
+        let result = channels.exec("tar -czf backup.tar.gz ./file".into(), Box::pin(async {}));
+        let TerminalTransportCommand::OpenExec(request) = receiver.recv().unwrap() else {
+            panic!("expected a command channel");
+        };
+        assert_eq!(request.command, "tar -czf backup.tar.gz ./file");
+        request
+            .reply
+            .send(Ok(BackgroundCommand::new(|limits, stop| {
+                Box::pin(async move {
+                    assert_eq!(
+                        limits,
+                        ExecLimits {
+                            head: 64 * 1024,
+                            tail: 64 * 1024,
+                        }
+                    );
+                    stop.await;
+                    Ok(ExecOutcome {
+                        stdout: KeptBytes::new(limits),
+                        stderr: KeptBytes::new(limits),
+                        end: ExecEnd::Stopped,
+                    })
+                })
+            })))
+            .unwrap();
+        assert_eq!(
+            futures::executor::block_on(result).unwrap().end,
+            ExecEnd::Stopped
+        );
+        assert!(receiver.try_recv().is_err());
+    }
 }

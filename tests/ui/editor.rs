@@ -49,6 +49,21 @@ fn open_file(cx: &mut TestAppContext, handle: WindowHandle<Root>, pane: &'static
     });
 }
 
+fn edit_remote_path(cx: &mut TestAppContext, handle: WindowHandle<Root>, path: &str) {
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(SFTP_TAB),
+                ExplorerCommand::Edit {
+                    remote: true,
+                    path: Some(path.into()),
+                },
+            )),
+            cx,
+        );
+    });
+}
+
 async fn wait_for_editor(cx: &mut TestAppContext, handle: WindowHandle<Root>, id: EditorId) {
     cx.wait_for(handle.into(), Duration::from_secs(2), move |window, cx| {
         window.render_frame(cx);
@@ -431,6 +446,125 @@ async fn saving_writes_the_file_back_and_clears_the_mark(cx: &mut TestAppContext
     let expected = provider.writes.lock().unwrap()[1].2;
     assert_eq!(expected, Some(fake_stamp(b"# hello world\n", 101)));
     assert_eq!(text_of(&workspace, FIRST, cx), "# xhello world\n");
+}
+
+#[gpui_kit::test]
+async fn vscode_line_shortcuts_edit_the_file_body_and_undo(cx: &mut TestAppContext) {
+    let path = "/home/tester/deploy.sh";
+    let (handle, workspace, _) = open_server(cx, &[(path, b"echo one\necho two\n")]).await;
+    edit_remote_path(cx, handle, path);
+    wait_for_editor(cx, handle, FIRST).await;
+
+    in_frame(cx, handle, |window, cx| {
+        window.press("secondary-a", cx);
+        window.press("secondary-/", cx);
+    });
+    assert_eq!(text_of(&workspace, FIRST, cx), "# echo one\n# echo two\n");
+
+    in_frame(cx, handle, |window, cx| window.press("secondary-z", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\necho two\n");
+
+    in_frame(cx, handle, |window, cx| window.press("secondary-/", cx));
+    in_frame(cx, handle, |window, cx| window.press("secondary-/", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\necho two\n");
+    in_frame(cx, handle, |window, cx| window.press("secondary-k", cx));
+    in_frame(cx, handle, |window, cx| window.press("secondary-c", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "# echo one\n# echo two\n");
+    in_frame(cx, handle, |window, cx| window.press("secondary-k", cx));
+    in_frame(cx, handle, |window, cx| window.press("secondary-u", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\necho two\n");
+    in_frame(cx, handle, |window, cx| window.press("secondary-f", cx));
+    in_frame(cx, handle, |window, cx| window.press("secondary-/", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\necho two\n");
+}
+
+#[gpui_kit::test]
+async fn vscode_move_copy_delete_and_insert_shortcuts_work_in_the_focused_file(
+    cx: &mut TestAppContext,
+) {
+    let path = "/home/tester/deploy.sh";
+    let (handle, workspace, _) = open_server(cx, &[(path, b"echo one\necho two")]).await;
+    edit_remote_path(cx, handle, path);
+    wait_for_editor(cx, handle, FIRST).await;
+    in_frame(cx, handle, |window, cx| window.press("shift-alt-down", cx));
+    assert_eq!(
+        text_of(&workspace, FIRST, cx),
+        "echo one\necho one\necho two"
+    );
+    in_frame(cx, handle, |window, cx| window.press("alt-down", cx));
+    assert_eq!(
+        text_of(&workspace, FIRST, cx),
+        "echo one\necho two\necho one"
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.press("secondary-shift-k", cx)
+    });
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\necho two");
+    in_frame(cx, handle, |window, cx| window.press("secondary-enter", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\necho two\n");
+    in_frame(cx, handle, |window, cx| window.press("secondary-z", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\necho two");
+}
+
+#[gpui_kit::test]
+async fn vscode_next_occurrence_edits_all_selected_words(cx: &mut TestAppContext) {
+    let path = "/home/tester/deploy.sh";
+    let (handle, workspace, _) = open_server(cx, &[(path, b"hello hello hello\n")]).await;
+    edit_remote_path(cx, handle, path);
+    wait_for_editor(cx, handle, FIRST).await;
+    in_frame(cx, handle, |window, cx| window.press("secondary-d", cx));
+    in_frame(cx, handle, |window, cx| window.press("secondary-d", cx));
+    in_frame(cx, handle, |window, cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("world".into()));
+        window.press("secondary-v", cx);
+    });
+    assert_eq!(text_of(&workspace, FIRST, cx), "world world hello\n");
+    in_frame(cx, handle, |window, cx| window.press("secondary-z", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "hello hello hello\n");
+    in_frame(cx, handle, |_, cx| {
+        let editor = workspace.read(cx).editor(FIRST).unwrap().clone();
+        let state = editor.read(cx).state().clone();
+        state.update(cx, |state, cx| state.set_selected_range(12..12, cx));
+    });
+    in_frame(cx, handle, |window, cx| window.press("secondary-d", cx));
+    in_frame(cx, handle, |window, cx| window.press("secondary-d", cx));
+    in_frame(cx, handle, |window, cx| window.press("secondary-v", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "world hello world\n");
+}
+
+#[gpui_kit::test]
+async fn vscode_comment_shortcut_respects_custom_keys_and_disabling(cx: &mut TestAppContext) {
+    let path = "/home/tester/deploy.sh";
+    let (handle, workspace, _) = open_server(cx, &[(path, b"echo one\n")]).await;
+    edit_remote_path(cx, handle, path);
+    wait_for_editor(cx, handle, FIRST).await;
+    let shortcut = shellrs::app::Shortcut::find("editor-toggle-comment").unwrap();
+    let custom = if cfg!(target_os = "macos") {
+        "cmd-alt-/"
+    } else {
+        "ctrl-alt-/"
+    };
+    cx.update(|cx| {
+        let settings = workspace.read(cx).settings().clone();
+        settings.update(cx, |settings, cx| {
+            settings.update(
+                |settings| settings.shortcuts.set(shortcut, custom.into()),
+                cx,
+            );
+        });
+    });
+    in_frame(cx, handle, |window, cx| window.press("secondary-/", cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "echo one\n");
+    in_frame(cx, handle, |window, cx| window.press(custom, cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "# echo one\n");
+    cx.update(|cx| {
+        let settings = workspace.read(cx).settings().clone();
+        settings.update(cx, |settings, cx| {
+            settings.update(|settings| settings.shortcuts.disable(shortcut), cx);
+        });
+    });
+    in_frame(cx, handle, |window, cx| window.press(custom, cx));
+    assert_eq!(text_of(&workspace, FIRST, cx), "# echo one\n");
 }
 
 #[gpui_kit::test]
