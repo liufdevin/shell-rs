@@ -318,6 +318,11 @@ impl SyncService {
         if self.location.is_none() || self.attention.is_some() || !self.available(cx) {
             return None;
         }
+        // Quitting is not the way to retry a server that just failed: the
+        // records stay on this computer and the next launch syncs them.
+        if matches!(self.phase, SyncPhase::Failed(_)) {
+            return None;
+        }
         let revision = self.store.read(cx).sync_revision();
         if self.round.is_none() {
             if self.job_running || self.synced_revision == Some(revision) {

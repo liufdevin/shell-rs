@@ -471,6 +471,45 @@ async fn quitting_waits_for_the_last_edit_to_sync(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn quitting_does_not_retry_the_round_that_already_failed(cx: &mut TestAppContext) {
+    let folder = Arc::new(MemoryStore::new());
+    let desk = desk(cx, &folder);
+    set_up_on_the_desk(cx, &desk).await;
+    let sync = desk.sync(cx);
+    desk.store(cx).update(cx, |store, cx| {
+        store.insert(
+            HostDraft::new(
+                "retry-later",
+                "10.0.3.2",
+                22,
+                "root",
+                AuthKind::Password,
+                None,
+            ),
+            cx,
+        );
+    });
+    folder.fail_next(|op| matches!(op, Op::Put(_)), StoreError::Timeout);
+    sync.update(cx, |sync, cx| sync.sync_now(cx));
+    cx.wait_for(desk.handle.into(), Duration::from_secs(2), |_, cx| {
+        matches!(sync.read(cx).snapshot(cx).phase, SyncPhase::Failed(_))
+    })
+    .await;
+
+    let operations = folder.operations().len();
+    assert!(
+        sync.update(cx, |sync, cx| sync.sync_before_quit(cx))
+            .is_none()
+    );
+    cx.run_until_parked();
+    assert_eq!(folder.operations().len(), operations);
+    assert!(matches!(
+        sync.read_with(cx, |sync, cx| sync.snapshot(cx).phase),
+        SyncPhase::Failed(_)
+    ));
+}
+
+#[gpui_kit::test]
 async fn turning_sync_off_keeps_the_data_and_can_take_the_file_too(cx: &mut TestAppContext) {
     let folder = Arc::new(MemoryStore::new());
     let desk = desk(cx, &folder);

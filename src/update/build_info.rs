@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 
 /// This build's version, from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const DISPLAY_VERSION: &str = env!("SHELLLF_DISPLAY_VERSION");
 
 /// The commit the release was built from.
 pub const COMMIT: Option<&str> = option_env!("SHELLRS_COMMIT");

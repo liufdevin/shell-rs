@@ -112,7 +112,7 @@ What `shelllf-cli credentials show <ID> --json` prints can be edited and passed 
 /// command never reads them. One given to it to save goes to the keychain
 /// and is never printed back.
 #[derive(Debug, Parser)]
-#[command(name = "shelllf-cli", version, after_help = AFTER_HELP)]
+#[command(name = "shelllf-cli", version = crate::update::build_info::DISPLAY_VERSION, after_help = AFTER_HELP)]
 struct Cli {
     #[command(subcommand)]
     command: Command,

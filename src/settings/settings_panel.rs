@@ -1576,7 +1576,7 @@ fn about_groups(_: &SettingsPanel, _: &App) -> Vec<SettingGroup> {
         SettingGroup::new()
             .title(crate::app::APP_NAME)
             .items([SettingItem::render(|_, _, cx| {
-                let version = SharedString::from(format!("v{}", build_info::VERSION));
+                let version = SharedString::from(format!("v{}", build_info::DISPLAY_VERSION));
                 let build = SharedString::from(build_description());
                 h_flex()
                     .w_full()

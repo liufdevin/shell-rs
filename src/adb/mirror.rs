@@ -10,6 +10,8 @@ use std::{
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
 
 fn executable_name() -> &'static str {
@@ -59,6 +61,7 @@ pub(super) fn find_scrcpy() -> Option<PathBuf> {
 }
 
 pub(super) struct ScrcpyProcess {
+    executable: PathBuf,
     child: Child,
     group: CommandGroup,
     log: File,
@@ -70,17 +73,18 @@ pub(super) fn mirror_command(
     executable: &Path,
     adb: &Path,
     audio: bool,
+    package: Option<&str>,
 ) -> Command {
     let mut command = Command::new(executable);
+    let title = package.unwrap_or(device.display_name());
     command
         .args(["--serial", device.serial(), "--window-title"])
-        .arg(format!(
-            "ShellLF · {} ({})",
-            device.display_name(),
-            device.serial()
-        ))
+        .arg(format!("ShellLF · {title} ({})", device.serial()))
         .env("ADB", adb)
         .stdin(Stdio::null());
+    if package.is_some() {
+        command.args(["--new-display", "--no-vd-system-decorations"]);
+    }
     if let Some(server) = device.server_socket() {
         command
             .env("ADB_SERVER_SOCKET", server)
@@ -104,15 +108,42 @@ pub(super) fn mirror_command(
     command
 }
 
+fn command_for_device(
+    device: &AdbConnection,
+    executable: &Path,
+    audio: bool,
+    package: Option<&str>,
+) -> Result<Command> {
+    let executable = validate_scrcpy(executable)?;
+    let adb = device
+        .program()
+        .and_then(|path| dunce::canonicalize(path).ok())
+        .ok_or_else(|| anyhow!(t!("adb.missing")))?;
+    Ok(mirror_command(device, &executable, &adb, audio, package))
+}
+
+pub(super) fn list_apps(
+    device: &AdbConnection,
+    executable: &Path,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    let mut command = command_for_device(device, executable, false, None)?;
+    command.arg("--list-apps");
+    let bytes = super::client::run_tool(command, Duration::from_secs(45), &mut || {
+        cancel.load(Ordering::Acquire) || device.remote_cancelled()
+    })?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
 impl ScrcpyProcess {
-    pub(super) fn start(device: &AdbConnection, executable: &Path, audio: bool) -> Result<Self> {
-        let executable = validate_scrcpy(executable)?;
-        let adb = device
-            .program()
-            .and_then(|path| path.canonicalize().ok())
-            .ok_or_else(|| anyhow!(t!("adb.missing")))?;
+    pub(super) fn start(
+        device: &AdbConnection,
+        executable: &Path,
+        audio: bool,
+        package: Option<&str>,
+    ) -> Result<Self> {
         let log = tempfile::tempfile()?;
-        let mut command = mirror_command(device, &executable, &adb, audio);
+        let mut command = command_for_device(device, executable, audio, package)?;
         command
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
@@ -129,6 +160,7 @@ impl ScrcpyProcess {
             "scrcpy started; waiting for mirroring window"
         );
         Ok(Self {
+            executable: executable.to_path_buf(),
             child,
             group,
             log,
@@ -196,6 +228,11 @@ impl MirrorProcess for ScrcpyProcess {
         }
     }
 }
+impl ScrcpyProcess {
+    pub(super) fn executable(&self) -> &Path {
+        &self.executable
+    }
+}
 
 #[cfg(windows)]
 fn has_visible_window(process: u32) -> bool {
@@ -252,7 +289,7 @@ mod tests {
         let device = AdbConnection::new(adb.clone(), "192.0.2.1:5555".into())
             .unwrap()
             .with_name("Helper A133");
-        let command = mirror_command(&device, &executable, &adb, false);
+        let command = mirror_command(&device, &executable, &adb, false, None);
         let args: Vec<_> = command
             .get_args()
             .map(|arg| arg.to_str().unwrap())
@@ -285,13 +322,35 @@ mod tests {
         let executable = dir.path().join(executable_name());
         let adb = dir.path().join("adb");
         let device = AdbConnection::new(adb.clone(), "board".into()).unwrap();
-        let command = mirror_command(&device, &executable, &adb, true);
+        let command = mirror_command(&device, &executable, &adb, true, None);
         assert!(
             !command
                 .get_args()
                 .any(|arg| arg == "--no-audio" || arg == "--no-control")
         );
         assert!(command.get_args().any(|arg| arg == "board"));
+    }
+
+    #[test]
+    fn app_windows_target_a_new_display_without_forcing_an_app_restart() {
+        let adb = Path::new("adb");
+        let device = AdbConnection::new(adb.into(), "board".into()).unwrap();
+        let command = mirror_command(
+            &device,
+            Path::new("scrcpy"),
+            adb,
+            false,
+            Some("com.example.app"),
+        );
+        let args: Vec<_> = command
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--new-display"));
+        assert!(!args.iter().any(|arg| arg.starts_with("--start-app")));
+        assert!(args.contains(&"ShellLF · com.example.app (board)"));
+        assert!(args.contains(&"--no-vd-system-decorations"));
+        assert!(!args.contains(&"--no-vd-destroy-content"));
     }
 
     #[test]
@@ -307,7 +366,7 @@ mod tests {
         ] {
             let executable = dir.path().join(name);
             std::fs::write(&executable, b"not a native scrcpy executable").unwrap();
-            let error = match ScrcpyProcess::start(&device, &executable, false) {
+            let error = match ScrcpyProcess::start(&device, &executable, false, None) {
                 Ok(_) => panic!("a GUI or script was started instead of native scrcpy"),
                 Err(error) => error,
             };

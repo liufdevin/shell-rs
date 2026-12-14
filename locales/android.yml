@@ -90,17 +90,74 @@ android.apps:
   zh-CN: 启动应用
   en: Launch an app
 android.apps_hint:
-  zh-CN: 搜索已安装的应用包名…
-  en: Search installed packages…
+  zh-CN: 搜索应用名称或包名…
+  en: Search by name or package…
+android.apps_before_load:
+  zh-CN: 先读取设备上的应用
+  en: Load apps to search
+android.apps_available:
+  zh-CN: "搜索 %{count} 个应用…"
+  en: "Search apps (%{count})…"
+android.apps_empty:
+  zh-CN: 未读取到应用。请解锁设备后重试。
+  en: No apps found. Unlock the device and try again.
 android.load_apps:
   zh-CN: 读取应用
   en: Load apps
 android.launch:
-  zh-CN: 启动
-  en: Launch
+  zh-CN: 独立窗口启动…
+  en: Open in new window…
 android.package_note:
-  zh-CN: 无桌面入口的应用无法直接启动。
-  en: Apps without a launcher activity cannot be opened directly.
+  zh-CN: 选择应用或输入包名，按回车在独立窗口中打开。部分设备启动时主屏会短暂切换。
+  en: Select an app or enter a package and press Enter to open a separate window. The main screen may switch briefly on some devices.
+android.no_secondary_display:
+  zh-CN: 独立应用窗口需要 Android 10 或更高版本。
+  en: Separate app windows require Android 10 or later.
+android.app_window_display_missing:
+  zh-CN: scrcpy 未创建虚拟屏，应用窗口无法启动。
+  en: scrcpy did not create a virtual display, so the app window could not start.
+android.app_window_not_found:
+  zh-CN: 未找到新启动的应用任务。
+  en: The newly launched app task was not found.
+android.app_window_not_on_display:
+  zh-CN: "应用已启动，但系统没有把它放到虚拟屏 %{display}。"
+  en: "The app started, but the system did not move it to virtual display %{display}."
+android.app_window_shared_task:
+  zh-CN: 应用与已有窗口位于同一个任务栈，未自动移动，以免关闭主屏上正在使用的应用。
+  en: The app shares a task stack with existing windows. It was not moved automatically, to avoid closing work on the main screen.
+android.tether:
+  zh-CN: 反向供网
+  en: Reverse tethering
+android.tether_start:
+  zh-CN: 开始供网
+  en: Share connection
+android.tether_stop:
+  zh-CN: 停止供网
+  en: Stop sharing
+android.tether_note:
+  zh-CN: 通过 ADB 共享电脑网络。首次使用会安装 gnirehtet，请在设备上允许 VPN 连接。
+  en: Share this computer’s connection over ADB. First use installs gnirehtet and asks for VPN access on the device.
+android.tether_starting:
+  zh-CN: 正在连接，请在设备上允许 VPN 连接…
+  en: Connecting… Allow the VPN connection on the device.
+android.tether_running:
+  zh-CN: 正在供网。关闭此面板后继续共享，退出 ShellLF 时停止。
+  en: Sharing this computer’s connection until you stop sharing or exit ShellLF.
+android.tether_stopping:
+  zh-CN: 正在停止供网…
+  en: Stopping sharing…
+android.tether_missing:
+  zh-CN: 未找到 gnirehtet。请将官方原生程序和 gnirehtet.apk 放在 ShellLF 旁的 gnirehtet 目录中。
+  en: Place the official gnirehtet executable and gnirehtet.apk in the gnirehtet folder beside ShellLF.
+android.tether_timeout:
+  zh-CN: 等待 VPN 连接超时。请检查 ADB 连接和设备上的 VPN 授权后重试。
+  en: VPN connection timed out. Check ADB and VPN permission on the device, then try again.
+android.tether_lost:
+  zh-CN: 供网连接已断开。请检查 ADB 和设备上的 VPN 状态。
+  en: Sharing disconnected. Check ADB and the device’s VPN status.
+android.tether_relay_failed:
+  zh-CN: 电脑上的 gnirehtet 转发服务未能运行。请检查工具包后重试。
+  en: The gnirehtet relay failed. Check the bundle and try again.
 android.working:
   zh-CN: 正在处理，请稍候…
   en: Working…
@@ -108,11 +165,11 @@ android.installed:
   zh-CN: APK 安装成功。
   en: APK installed successfully.
 android.launched:
-  zh-CN: 应用已启动。
-  en: App launched.
+  zh-CN: 应用已启动，请查看独立窗口。
+  en: App launched in a separate window.
 android.apps_loaded:
-  zh-CN: 应用列表已更新。
-  en: App list updated.
+  zh-CN: "应用列表已更新，共 %{count} 个应用。"
+  en: "App list updated (%{count})."
 android.cancelled:
   zh-CN: 已停止等待本次操作；安装已提交到设备时请刷新确认结果。
   en: Stopped waiting. If installation reached the device, refresh to check the result.

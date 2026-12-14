@@ -15,6 +15,26 @@ use super::editors::describe_files;
 use super::workspace_view::Workspace;
 
 impl Workspace {
+    fn finish_quit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        crate::app::hide_before_quit(window, cx);
+        self.after_window_hidden(cx)
+    }
+
+    fn finish_quit_from_dialog(&mut self, window: AnyWindowHandle, cx: &mut Context<Self>) -> bool {
+        let _ = window.update(cx, |_, window, cx| {
+            crate::app::hide_before_quit(window, cx);
+        });
+        self.after_window_hidden(cx)
+    }
+
+    fn after_window_hidden(&mut self, cx: &mut Context<Self>) -> bool {
+        let held = self.sync_before_quit(cx);
+        if !held {
+            cx.quit();
+        }
+        held
+    }
+
     /// Hold the quit back (true) and ask, while tabs are open or changes
     /// would be lost; then, with something not synced yet, hold it back
     /// for a last round.
@@ -24,6 +44,7 @@ impl Workspace {
             crate::app::bring_forward(window, cx);
             if !window.has_active_dialog(cx) {
                 let this = cx.weak_entity();
+                let quit_window = window.window_handle();
                 let description = if unsaved.is_empty() {
                     t!("rk_flashing.interruption")
                 } else {
@@ -34,10 +55,10 @@ impl Workspace {
                     Some(description),
                     t!("flashing.quit"),
                     Rc::new(move |_, cx| {
-                        let held = this
-                            .update(cx, |this, cx| this.sync_before_quit(cx))
-                            .unwrap_or(false);
-                        if !held {
+                        if this
+                            .update(cx, |this, cx| this.finish_quit_from_dialog(quit_window, cx))
+                            .is_err()
+                        {
                             cx.quit();
                         }
                     }),
@@ -56,15 +77,16 @@ impl Workspace {
             };
             if !window.has_active_dialog(cx) {
                 let this = cx.weak_entity();
+                let quit_window = window.window_handle();
                 confirm_danger(
                     t!("flashing.stop_title"),
                     Some(description),
                     t!("flashing.quit"),
                     Rc::new(move |_, cx| {
-                        let held = this
-                            .update(cx, |this, cx| this.sync_before_quit(cx))
-                            .unwrap_or(false);
-                        if !held {
+                        if this
+                            .update(cx, |this, cx| this.finish_quit_from_dialog(quit_window, cx))
+                            .is_err()
+                        {
                             cx.quit();
                         }
                     }),
@@ -78,7 +100,7 @@ impl Workspace {
             || !self.detached_windows.is_empty();
         let confirm = self.settings().read(cx).settings().window.confirm_quit;
         if unsaved.is_empty() && !(confirm && tabs_open) {
-            return self.sync_before_quit(cx);
+            return self.finish_quit(window, cx);
         }
         // A hidden window (closed on macOS) would ask where nobody sees it.
         crate::app::bring_forward(window, cx);
@@ -94,16 +116,17 @@ impl Workspace {
             )
         };
         let this = cx.weak_entity();
+        let quit_window = window.window_handle();
         confirm_danger(
             t!("workspace.unsaved.quit_title"),
             Some(note),
             verb,
             // As without asking: a last round of sync, then quit.
             Rc::new(move |_, cx| {
-                let held = this
-                    .update(cx, |this, cx| this.sync_before_quit(cx))
-                    .unwrap_or(false);
-                if !held {
+                if this
+                    .update(cx, |this, cx| this.finish_quit_from_dialog(quit_window, cx))
+                    .is_err()
+                {
                     cx.quit();
                 }
             }),

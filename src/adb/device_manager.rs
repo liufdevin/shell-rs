@@ -14,7 +14,7 @@ use gpui_kit::{
         checkbox::Checkbox,
         h_flex,
         input::{Input, InputEvent, InputState},
-        searchable_list::SearchableListItem,
+        searchable_list::{SearchableListItem, SearchableVec},
         select::{Select, SelectEvent, SelectState},
         spinner::Spinner,
         v_flex,
@@ -38,6 +38,8 @@ pub enum DeviceCommand {
     Select(String),
     StartMirror,
     StopMirror,
+    StartTether,
+    StopTether,
     SetMirrorAudio(bool),
     InstallApk,
     InstallApkPath(PathBuf),
@@ -55,6 +57,13 @@ struct DeviceChoice {
     capabilities: AndroidCapabilities,
     problem: Option<String>,
 }
+impl DeviceChoice {
+    fn supports_tethering(&self) -> bool {
+        self.capabilities.sdk() >= 21
+            && self.capabilities.is_launchable()
+            && self.device.server_socket().is_none()
+    }
+}
 impl SearchableListItem for DeviceChoice {
     type Value = String;
     fn title(&self) -> SharedString {
@@ -69,7 +78,10 @@ struct AppChoice(AndroidApp);
 impl SearchableListItem for AppChoice {
     type Value = String;
     fn title(&self) -> SharedString {
-        self.0.package().to_owned().into()
+        match self.0.name() {
+            Some(name) => format!("{name} · {}", self.0.package()).into(),
+            None => self.0.package().to_owned().into(),
+        }
     }
     fn value(&self) -> &String {
         self.0.package_ref()
@@ -92,26 +104,34 @@ impl Drop for Cancellation {
 enum JobKind {
     Installing(SharedString),
     LoadingApps,
-    Launching(SharedString),
+    Launching(u64, SharedString),
 }
 
 struct ActiveJob {
     kind: JobKind,
-    _cancel: Cancellation,
+    _cancel: Option<Cancellation>,
 }
 
-struct MirrorState {
-    id: u64,
-    _cancel: Cancellation,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ProcessKind {
+    Mirror,
+    App,
+    Tether,
+}
+
+struct ProcessState {
+    serial: String,
+    kind: ProcessKind,
+    cancel: Cancellation,
     running: bool,
     audio: bool,
 }
 enum Message {
     Scanned(u64, Result<(Vec<DeviceChoice>, Option<PathBuf>), String>),
     Apps(u64, Result<Vec<AndroidApp>, String>),
-    Finished(u64, bool, Result<(), String>),
-    MirrorStarted(String, u64),
-    MirrorEnded(String, u64, Result<(), String>),
+    Installed(u64, Result<(), String>),
+    Started(u64),
+    Ended(u64, Result<(), String>),
 }
 
 pub struct DeviceManager {
@@ -119,17 +139,18 @@ pub struct DeviceManager {
     tools: Arc<dyn AndroidTools>,
     dispatch: FocusHandle,
     picker: Entity<SelectState<Vec<DeviceChoice>>>,
-    apps: Entity<SelectState<Vec<AppChoice>>>,
+    apps: Entity<SelectState<SearchableVec<AppChoice>>>,
+    app_count: usize,
     package: Entity<InputState>,
     devices: Vec<DeviceChoice>,
     selected: Option<String>,
     manual_selection: bool,
     revision: u64,
-    mirror_id: u64,
+    process_id: u64,
     scan: Option<Cancellation>,
     job: Option<ActiveJob>,
-    mirrors: HashMap<String, MirrorState>,
-    mirror_workers: Vec<std::thread::JoinHandle<()>>,
+    processes: HashMap<u64, ProcessState>,
+    workers: Vec<std::thread::JoinHandle<()>>,
     scrcpy: Option<PathBuf>,
     mirror_audio: bool,
     status: Option<SharedString>,
@@ -150,8 +171,10 @@ impl DeviceManager {
         let picker = cx.new(|cx| {
             SelectState::new(Vec::<DeviceChoice>::new(), None, window, cx).searchable(true)
         });
-        let apps = cx
-            .new(|cx| SelectState::new(Vec::<AppChoice>::new(), None, window, cx).searchable(true));
+        let apps = cx.new(|cx| {
+            SelectState::new(SearchableVec::<AppChoice>::new(vec![]), None, window, cx)
+                .searchable(true)
+        });
         let package = cx.new(|cx| InputState::new(window, cx).placeholder("com.example.app"));
         let subscriptions = vec![
             cx.subscribe_in(&picker, window, {
@@ -225,16 +248,17 @@ impl DeviceManager {
             dispatch,
             picker,
             apps,
+            app_count: 0,
             package,
             devices: Vec::new(),
             selected: None,
             manual_selection: false,
             revision: 0,
-            mirror_id: 0,
+            process_id: 0,
             scan: None,
             job: None,
-            mirrors: HashMap::new(),
-            mirror_workers: Vec::new(),
+            processes: HashMap::new(),
+            workers: Vec::new(),
             scrcpy: None,
             mirror_audio: false,
             status: None,
@@ -274,7 +298,7 @@ impl DeviceManager {
                     return;
                 }
                 self.revision += 1;
-                self.job = None;
+                self.cancel_job();
                 self.selected = Some(serial);
                 self.manual_selection = true;
                 self.error = None;
@@ -284,16 +308,24 @@ impl DeviceManager {
             }
             DeviceCommand::Cancel => {
                 self.revision += 1;
-                self.job = None;
+                self.cancel_job();
                 self.scan = None;
                 self.status = Some(t!("android.cancelled"));
                 cx.notify();
             }
-            DeviceCommand::StartMirror => self.start_mirror(cx),
-            DeviceCommand::StopMirror => {
-                if let Some(id) = &self.selected {
-                    self.mirrors.remove(id);
+            DeviceCommand::StartMirror => self.start_process(ProcessKind::Mirror, cx),
+            DeviceCommand::StartTether => self.start_process(ProcessKind::Tether, cx),
+            DeviceCommand::StopTether => {
+                if let Some(state) = self.process(ProcessKind::Tether) {
+                    state.cancel.0.store(true, Ordering::Release);
                 }
+                cx.notify();
+            }
+            DeviceCommand::StopMirror => {
+                self.processes.retain(|_, state| {
+                    state.kind != ProcessKind::Mirror
+                        || Some(&state.serial) != self.selected.as_ref()
+                });
                 cx.notify();
             }
             DeviceCommand::SetMirrorAudio(audio) => {
@@ -301,7 +333,7 @@ impl DeviceManager {
                     && self.selected().is_some_and(|device| {
                         device.capabilities.is_mirrorable()
                             && device.capabilities.sdk() >= 30
-                            && !self.mirrors.contains_key(&device.id)
+                            && self.process(ProcessKind::Mirror).is_none()
                     })
                 {
                     self.mirror_audio = audio;
@@ -309,34 +341,18 @@ impl DeviceManager {
                 }
             }
             DeviceCommand::RefreshApps => self.load_apps(cx),
-            DeviceCommand::Launch => {
-                if self.job.is_some()
-                    || self.scan.is_some()
-                    || self
-                        .selected()
-                        .is_none_or(|device| !device.capabilities.is_launchable())
-                {
-                    return;
-                }
-                let package = self.package.read(cx).value().trim().to_owned();
-                let kind = JobKind::Launching(package.clone().into());
-                self.start_job(
-                    kind,
-                    false,
-                    move |tools, device, cancel| tools.launch(device, &package, cancel),
-                    cx,
-                );
-            }
+            DeviceCommand::Launch => self.start_process(ProcessKind::App, cx),
             DeviceCommand::InstallApk => self.choose_file(false, window, cx),
             DeviceCommand::InstallApkPath(path) => self.install(path, cx),
             DeviceCommand::ChooseScrcpy => self.choose_file(true, window, cx),
         }
     }
 
-    fn clear_apps(&self, window: &mut Window, cx: &mut Context<Self>) {
+    fn clear_apps(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.app_count = 0;
         self.apps.update(cx, |apps, cx| {
             apps.set_selected_index(None, window, cx);
-            apps.set_items(Vec::new(), window, cx);
+            apps.set_items(SearchableVec::new(vec![]), window, cx);
             cx.notify();
         });
         self.package
@@ -345,7 +361,7 @@ impl DeviceManager {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.revision += 1;
-        self.job = None;
+        self.cancel_job();
         self.scan = None;
         self.error = None;
         self.status = None;
@@ -415,30 +431,14 @@ impl DeviceManager {
             .map(ToOwned::to_owned)
             .unwrap_or_else(|| path.display().to_string())
             .into();
-        self.start_job(
-            JobKind::Installing(file_name),
-            true,
-            move |tools, device, cancel| tools.install(device, &path, cancel),
-            cx,
-        );
-    }
-    fn start_job(
-        &mut self,
-        kind: JobKind,
-        install: bool,
-        run: impl FnOnce(&dyn AndroidTools, &AdbConnection, &AtomicBool) -> Result<()> + Send + 'static,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(device) = self.selected().map(|device| device.device.clone()) else {
-            return;
-        };
+        let device = self.selected().unwrap().device.clone();
         self.error = None;
         self.status = None;
         let token = Cancellation::new();
         let cancel = token.0.clone();
         self.job = Some(ActiveJob {
-            kind,
-            _cancel: token,
+            kind: JobKind::Installing(file_name),
+            _cancel: Some(token),
         });
         let tools = self.tools.clone();
         let sender = self.sender.clone();
@@ -446,10 +446,11 @@ impl DeviceManager {
         if let Err(error) = std::thread::Builder::new()
             .name("shelllf-android-command".into())
             .spawn(move || {
-                let result =
-                    run(tools.as_ref(), &device, &cancel).map_err(|error| error.to_string());
+                let result = tools
+                    .install(&device, &path, &cancel)
+                    .map_err(|error| error.to_string());
                 if !cancel.load(Ordering::Acquire) {
-                    let _ = sender.send(Message::Finished(revision, install, result));
+                    let _ = sender.send(Message::Installed(revision, result));
                 }
             })
         {
@@ -468,6 +469,7 @@ impl DeviceManager {
             return;
         }
         let device = self.selected().unwrap().device.clone();
+        let program = self.scrcpy.clone();
         let tools = self.tools.clone();
         let sender = self.sender.clone();
         let revision = self.revision;
@@ -475,7 +477,7 @@ impl DeviceManager {
         let cancel = token.0.clone();
         self.job = Some(ActiveJob {
             kind: JobKind::LoadingApps,
-            _cancel: token,
+            _cancel: Some(token),
         });
         self.error = None;
         self.status = None;
@@ -483,7 +485,7 @@ impl DeviceManager {
             .name("shelllf-android-apps".into())
             .spawn(move || {
                 let result = tools
-                    .apps(&device, &cancel)
+                    .apps(&device, program.as_deref(), &cancel)
                     .map_err(|error| error.to_string());
                 if !cancel.load(Ordering::Acquire) {
                     let _ = sender.send(Message::Apps(revision, result));
@@ -600,53 +602,84 @@ impl DeviceManager {
         })
         .detach();
     }
-    fn start_mirror(&mut self, cx: &mut Context<Self>) {
-        if self.scan.is_some() {
+    fn cancel_job(&mut self) {
+        if let Some(JobKind::Launching(id, _)) = self.job.take().map(|job| job.kind) {
+            self.processes.remove(&id);
+        }
+    }
+
+    fn process(&self, kind: ProcessKind) -> Option<&ProcessState> {
+        let serial = self.selected.as_ref()?;
+        self.processes
+            .values()
+            .find(|state| state.kind == kind && &state.serial == serial)
+    }
+
+    fn start_process(&mut self, kind: ProcessKind, cx: &mut Context<Self>) {
+        if self.scan.is_some() || (kind != ProcessKind::Mirror && self.job.is_some()) {
             return;
         }
-        let Some(choice) = self
-            .selected()
-            .filter(|device| device.capabilities.is_mirrorable())
-        else {
+        let Some(choice) = self.selected() else {
             return;
         };
         let device = choice.device.clone();
-        let id = choice.id.clone();
-        let audio = self.mirror_audio && choice.capabilities.sdk() >= 30;
-        if self.mirrors.contains_key(&id) {
+        let caps = choice.capabilities;
+        if kind != ProcessKind::App && self.process(kind).is_some() {
             return;
         }
-        let Some(program) = self.scrcpy.clone() else {
+        let supported = match kind {
+            ProcessKind::Mirror => caps.is_mirrorable(),
+            ProcessKind::App => caps.supports_app_windows(),
+            ProcessKind::Tether => choice.supports_tethering(),
+        };
+        if !supported {
+            return;
+        }
+        let program = self.scrcpy.clone();
+        if kind != ProcessKind::Tether && program.is_none() {
             self.error = Some(t!("android.scrcpy_missing"));
             cx.notify();
             return;
-        };
+        }
+        let audio = kind == ProcessKind::Mirror && self.mirror_audio && caps.sdk() >= 30;
+        let package = self.package.read(cx).value().trim().to_owned();
         self.error = None;
-        self.mirror_id += 1;
-        let mirror_id = self.mirror_id;
+        self.status = None;
+        self.process_id += 1;
+        let id = self.process_id;
+        if kind == ProcessKind::App {
+            self.job = Some(ActiveJob {
+                kind: JobKind::Launching(id, package.clone().into()),
+                _cancel: None,
+            });
+        }
         let token = Cancellation::new();
         let cancel = token.0.clone();
-        self.mirrors.insert(
-            id.clone(),
-            MirrorState {
-                id: mirror_id,
-                _cancel: token,
+        self.processes.insert(
+            id,
+            ProcessState {
+                serial: device.serial().to_owned(),
+                kind,
+                cancel: token,
                 running: false,
                 audio,
             },
         );
         let sender = self.sender.clone();
         let tools = self.tools.clone();
-        let failed_id = id.clone();
         let worker = std::thread::Builder::new()
-            .name("shelllf-scrcpy".into())
+            .name("shelllf-android-process".into())
             .spawn(move || {
                 let run = || -> Result<()> {
-                    let mut process = tools.mirror(&device, &program, audio, &cancel)?;
-                    if cancel.load(Ordering::Acquire) {
-                        process.stop();
-                        return Ok(());
-                    }
+                    let mut process = match kind {
+                        ProcessKind::Mirror => {
+                            tools.mirror(&device, program.as_deref().unwrap(), audio, &cancel)?
+                        }
+                        ProcessKind::App => {
+                            tools.launch(&device, program.as_deref().unwrap(), &package, &cancel)?
+                        }
+                        ProcessKind::Tether => tools.tether(&device, &cancel)?,
+                    };
                     let started = std::time::Instant::now();
                     let mut ready = false;
                     loop {
@@ -655,6 +688,9 @@ impl DeviceManager {
                             return Ok(());
                         }
                         if !process.poll()? {
+                            if kind == ProcessKind::Tether {
+                                anyhow::bail!(t!("android.tether_lost"));
+                            }
                             if !ready {
                                 anyhow::bail!(t!("android.mirror_not_ready"));
                             }
@@ -663,9 +699,18 @@ impl DeviceManager {
                         if !ready {
                             if process.is_ready()? {
                                 ready = true;
-                                let _ = sender.send(Message::MirrorStarted(id.clone(), mirror_id));
-                            } else if started.elapsed() >= Duration::from_secs(45) {
+                                let _ = sender.send(Message::Started(id));
+                            } else if started.elapsed()
+                                >= Duration::from_secs(if kind == ProcessKind::Tether {
+                                    90
+                                } else {
+                                    45
+                                })
+                            {
                                 process.stop();
+                                if kind == ProcessKind::Tether {
+                                    anyhow::bail!(t!("android.tether_timeout"));
+                                }
                                 if let Ok(Some(output)) = process.diagnostics() {
                                     tracing::warn!(%output, "Android mirroring startup timed out");
                                 }
@@ -676,18 +721,21 @@ impl DeviceManager {
                     }
                 };
                 let result = run().map_err(|error| {
-                    tracing::warn!(%error, "Android mirroring failed");
+                    tracing::warn!(%error, "Android process failed");
                     error.to_string()
                 });
-                let _ = sender.send(Message::MirrorEnded(id, mirror_id, result));
+                let _ = sender.send(Message::Ended(id, result));
             });
         match worker {
             Ok(worker) => {
-                self.mirror_workers.retain(|worker| !worker.is_finished());
-                self.mirror_workers.push(worker);
+                self.workers.retain(|worker| !worker.is_finished());
+                self.workers.push(worker);
             }
             Err(error) => {
-                self.mirrors.remove(&failed_id);
+                self.processes.remove(&id);
+                if kind == ProcessKind::App {
+                    self.job = None;
+                }
                 self.error = Some(error.to_string().into());
             }
         }
@@ -730,9 +778,11 @@ impl DeviceManager {
                         if self.scrcpy.is_none() {
                             self.scrcpy = scrcpy;
                         }
-                        self.mirrors.retain(|serial, _| {
+                        self.processes.retain(|_, state| {
                             self.devices.iter().any(|device| {
-                                &device.id == serial && device.capabilities.is_mirrorable()
+                                device.id == state.serial
+                                    && (state.kind == ProcessKind::Tether
+                                        || device.capabilities.is_mirrorable())
                             })
                         });
                     }
@@ -745,7 +795,7 @@ impl DeviceManager {
                             picker.set_items(Vec::new(), window, cx);
                             cx.notify();
                         });
-                        self.mirrors.clear();
+                        self.processes.clear();
                         self.error = Some(error.into());
                     }
                 }
@@ -754,47 +804,60 @@ impl DeviceManager {
                 self.job = None;
                 match result {
                     Ok(apps) => {
+                        self.app_count = apps.len();
                         self.apps.update(cx, |picker, cx| {
                             picker.set_selected_index(None, window, cx);
-                            picker.set_items(apps.into_iter().map(AppChoice).collect(), window, cx);
+                            picker.set_items(
+                                SearchableVec::new(
+                                    apps.into_iter().map(AppChoice).collect::<Vec<_>>(),
+                                ),
+                                window,
+                                cx,
+                            );
                             cx.notify();
                         });
-                        self.status = Some(t!("android.apps_loaded"));
-                    }
-                    Err(error) => self.error = Some(error.into()),
-                }
-            }
-            Message::Finished(revision, install, result) if revision == self.revision => {
-                self.job = None;
-                match result {
-                    Ok(()) => {
-                        self.status = Some(if install {
-                            t!("android.installed")
+                        if self.app_count == 0 {
+                            self.error = Some(t!("android.apps_empty"));
                         } else {
-                            t!("android.launched")
-                        });
-                        if install {
-                            self.clear_apps(window, cx);
+                            self.status = Some(t!("android.apps_loaded", count = self.app_count));
                         }
                     }
                     Err(error) => self.error = Some(error.into()),
                 }
             }
-            Message::MirrorStarted(serial, id) => {
-                if let Some(state) = self.mirrors.get_mut(&serial).filter(|state| state.id == id) {
-                    state.running = true;
+            Message::Installed(revision, result) if revision == self.revision => {
+                self.job = None;
+                match result {
+                    Ok(()) => {
+                        self.status = Some(t!("android.installed"));
+                        self.clear_apps(window, cx);
+                    }
+                    Err(error) => self.error = Some(error.into()),
                 }
             }
-            Message::MirrorEnded(serial, id, result) => {
-                if self
-                    .mirrors
-                    .get(&serial)
-                    .is_some_and(|state| state.id == id)
-                {
-                    self.mirrors.remove(&serial);
-                    if let Err(error) = result {
-                        self.error =
-                            Some(t!("android.device_error", device = serial, error = error));
+            Message::Started(id) => {
+                if let Some(state) = self.processes.get_mut(&id) {
+                    state.running = true;
+                    if state.kind == ProcessKind::App {
+                        self.job = None;
+                        self.status = Some(t!("android.launched"));
+                    }
+                }
+            }
+            Message::Ended(id, result) => {
+                if let Some(state) = self.processes.remove(&id) {
+                    if state.kind == ProcessKind::App && !state.running {
+                        self.job = None;
+                    }
+                    if let Err(error) = result
+                        && !state.cancel.0.load(Ordering::Acquire)
+                    {
+                        self.status = None;
+                        self.error = Some(t!(
+                            "android.device_error",
+                            device = state.serial,
+                            error = error
+                        ));
                     }
                 }
             }
@@ -804,13 +867,13 @@ impl DeviceManager {
     }
     pub fn closed(&mut self) {
         self.revision += 1;
-        self.job = None;
+        self.cancel_job();
         self.scan = None;
     }
     fn shutdown(&mut self) -> Vec<std::thread::JoinHandle<()>> {
         self.closed();
-        self.mirrors.clear();
-        std::mem::take(&mut self.mirror_workers)
+        self.processes.clear();
+        std::mem::take(&mut self.workers)
     }
 }
 
@@ -945,15 +1008,15 @@ impl Render for DeviceManager {
         );
         let is_launching = matches!(
             self.job.as_ref().map(|job| &job.kind),
-            Some(JobKind::Launching(_))
+            Some(JobKind::Launching(..))
         );
         let working_label = self.job.as_ref().map(|job| match &job.kind {
             JobKind::Installing(name) => t!("android.installing_apk", name = name),
             JobKind::LoadingApps => t!("android.loading_apps"),
-            JobKind::Launching(package) if !package.is_empty() => {
+            JobKind::Launching(_, package) if !package.is_empty() => {
                 t!("android.launching_app", package = package)
             }
-            JobKind::Launching(_) => t!("android.working"),
+            JobKind::Launching(..) => t!("android.working"),
         });
         let action = |id: &'static str, label: SharedString, command: DeviceCommand| {
             let dispatch = self.dispatch.clone();
@@ -964,7 +1027,8 @@ impl Render for DeviceManager {
                     dispatch.dispatch_action(&AdbDeviceAction(command.clone()), window, cx)
                 })
         };
-        let mirror = self.selected.as_ref().and_then(|id| self.mirrors.get(id));
+        let mirror = self.process(ProcessKind::Mirror);
+        let tether = self.process(ProcessKind::Tether);
         let audio = mirror.map_or(self.mirror_audio && caps.sdk() >= 30, |state| state.audio);
         let audio_dispatch = self.dispatch.clone();
         v_flex()
@@ -1284,8 +1348,13 @@ impl Render for DeviceManager {
                                         Select::new(&self.apps)
                                             .id("android-app-select")
                                             .small()
-                                            .placeholder(t!("android.apps_hint"))
-                                            .disabled(busy),
+                                            .placeholder(if self.app_count == 0 {
+                                                t!("android.apps_before_load")
+                                            } else {
+                                                t!("android.apps_available", count = self.app_count)
+                                            })
+                                            .search_placeholder(t!("android.apps_hint"))
+                                            .disabled(busy || self.app_count == 0),
                                     ),
                                 )
                                 .child(
@@ -1322,17 +1391,76 @@ impl Render for DeviceManager {
                                     .outline()
                                     .icon(CatalogIcon::Play)
                                     .loading(is_launching)
-                                    .disabled(busy),
+                                    .disabled(
+                                        busy || !caps.supports_app_windows()
+                                            || self.scrcpy.is_none(),
+                                    ),
                                 ),
                         )
                         .child(
                             div()
                                 .text_xs()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t!("android.package_note")),
+                                .child(if caps.supports_app_windows() {
+                                    t!("android.package_note")
+                                } else {
+                                    t!("android.no_secondary_display")
+                                }),
                         ),
                 )
             })
+            .when(
+                self.scan.is_none() && choice.is_some_and(DeviceChoice::supports_tethering),
+                |view| {
+                    let stopping =
+                        tether.is_some_and(|state| state.cancel.0.load(Ordering::Acquire));
+                    let note = match tether {
+                        Some(_) if stopping => t!("android.tether_stopping"),
+                        Some(state) if state.running => t!("android.tether_running"),
+                        Some(_) => t!("android.tether_starting"),
+                        None => t!("android.tether_note"),
+                    };
+                    view.child(
+                        section_card(cx)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .justify_between()
+                                    .child(section_header(
+                                        CatalogIcon::Network,
+                                        t!("android.tether"),
+                                        cx,
+                                    ))
+                                    .child(
+                                        action(
+                                            "android-tether",
+                                            if tether.is_some() {
+                                                t!("android.tether_stop")
+                                            } else {
+                                                t!("android.tether_start")
+                                            },
+                                            if tether.is_some() {
+                                                DeviceCommand::StopTether
+                                            } else {
+                                                DeviceCommand::StartTether
+                                            },
+                                        )
+                                        .outline()
+                                        .disabled(stopping || (tether.is_none() && busy)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("android-tether-status")
+                                    .test_support()
+                                    .aria_label(note.clone())
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(note),
+                            ),
+                    )
+                },
+            )
             .when_some(working_label, |view, label| {
                 view.child(
                     h_flex()

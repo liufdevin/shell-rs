@@ -888,65 +888,76 @@ impl SystemRunner {
         if let Some(server) = server {
             command.env("ADB_SERVER_SOCKET", server);
         }
-        command
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt as _;
-            command.creation_flags(0x0800_0000);
+        command.args(args);
+        run_tool(command, timeout, cancel)
+    }
+}
+
+pub(super) fn run_tool(
+    mut command: Command,
+    timeout: Duration,
+    cancel: &mut dyn FnMut() -> bool,
+) -> Result<Vec<u8>> {
+    if cancel() {
+        bail!(t!("adb.interrupted"));
+    }
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        command.creation_flags(0x0800_0000);
+    }
+    let (mut child, group) =
+        super::process::CommandGroup::spawn(&mut command).context(t!("adb.start_failed"))?;
+    let overflow = Arc::new(AtomicBool::new(false));
+    let stdout = read_pipe(child.stdout.take().unwrap(), overflow.clone());
+    let stderr = read_pipe(child.stderr.take().unwrap(), overflow.clone());
+    let start = Instant::now();
+    let mut interrupted = false;
+    let status = loop {
+        if cancel() || start.elapsed() >= timeout || overflow.load(Ordering::Relaxed) {
+            interrupted = true;
+            group.terminate();
+            let _ = child.kill();
+            break child.wait();
         }
-        let (mut child, group) =
-            super::process::CommandGroup::spawn(&mut command).context(t!("adb.start_failed"))?;
-        let overflow = Arc::new(AtomicBool::new(false));
-        let stdout = read_pipe(child.stdout.take().unwrap(), overflow.clone());
-        let stderr = read_pipe(child.stderr.take().unwrap(), overflow.clone());
-        let start = Instant::now();
-        let mut interrupted = false;
-        let status = loop {
-            if cancel() || start.elapsed() >= timeout || overflow.load(Ordering::Relaxed) {
-                interrupted = true;
+        match child.try_wait() {
+            Ok(Some(status)) if stdout.is_finished() && stderr.is_finished() => {
+                break Ok(status);
+            }
+            Ok(Some(_)) | Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+            Err(error) => {
                 group.terminate();
                 let _ = child.kill();
-                break child.wait();
+                let _ = child.wait();
+                break Err(error);
             }
-            match child.try_wait() {
-                Ok(Some(status)) if stdout.is_finished() && stderr.is_finished() => {
-                    break Ok(status);
-                }
-                Ok(Some(_)) | Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-                Err(error) => {
-                    group.terminate();
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break Err(error);
-                }
-            }
-        };
-        let output = stdout
-            .join()
-            .map_err(|_| anyhow!(t!("adb.invalid_response")))??;
-        let error = stderr
-            .join()
-            .map_err(|_| anyhow!(t!("adb.invalid_response")))??;
-        if interrupted || overflow.load(Ordering::Relaxed) {
-            bail!(t!("adb.interrupted"));
         }
-        let status = status?;
-        if !status.success() {
-            let message = String::from_utf8_lossy(&error);
-            if requires_pty(&message) {
-                return Err(PtyRequired.into());
-            }
-            if message.trim().is_empty() {
-                bail!(t!("adb.command_failed", status = status));
-            }
-            bail!("{}", message.trim());
-        }
-        Ok(output)
+    };
+    let output = stdout
+        .join()
+        .map_err(|_| anyhow!(t!("adb.invalid_response")))??;
+    let error = stderr
+        .join()
+        .map_err(|_| anyhow!(t!("adb.invalid_response")))??;
+    if interrupted || overflow.load(Ordering::Relaxed) {
+        bail!(t!("adb.interrupted"));
     }
+    let status = status?;
+    if !status.success() {
+        let message = String::from_utf8_lossy(&error);
+        if requires_pty(&message) {
+            return Err(PtyRequired.into());
+        }
+        if message.trim().is_empty() {
+            bail!(t!("adb.command_failed", status = status));
+        }
+        bail!("{}", message.trim());
+    }
+    Ok(output)
 }
 
 fn read_pipe(

@@ -100,10 +100,24 @@ impl AndroidTools for Tools {
         })
     }
 
-    fn apps(&self, device: &AdbConnection, cancel: &AtomicBool) -> Result<Vec<AndroidApp>> {
+    fn apps(
+        &self,
+        device: &AdbConnection,
+        program: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<AndroidApp>> {
         self.record(format!("apps:{}", device.serial()));
         self.result(cancel)?;
-        Ok(vec![AndroidApp::new("com.example.app")?])
+        if device.serial() == "empty" {
+            return Ok(Vec::new());
+        }
+        if program.is_none() {
+            return Ok(vec![AndroidApp::new("com.example.app")?]);
+        }
+        Ok(vec![
+            AndroidApp::new("com.example.app")?,
+            AndroidApp::new("com.android.settings")?.with_name("设置"),
+        ])
     }
 
     fn install(&self, device: &AdbConnection, apk: &Path, cancel: &AtomicBool) -> Result<()> {
@@ -111,9 +125,27 @@ impl AndroidTools for Tools {
         self.result(cancel)
     }
 
-    fn launch(&self, device: &AdbConnection, package: &str, cancel: &AtomicBool) -> Result<()> {
+    fn launch(
+        &self,
+        device: &AdbConnection,
+        program: &Path,
+        package: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn MirrorProcess>> {
+        assert_eq!(program, Path::new("injected-scrcpy"));
         self.record(format!("launch:{}:{package}", device.serial()));
-        self.result(cancel)
+        self.result(cancel)?;
+        Ok(Box::new(Mirror(self.stops.clone(), self.starting.clone())))
+    }
+
+    fn tether(
+        &self,
+        device: &AdbConnection,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn MirrorProcess>> {
+        self.record(format!("tether:{}", device.serial()));
+        self.result(cancel)?;
+        Ok(Box::new(Mirror(self.stops.clone(), self.starting.clone())))
     }
 
     fn mirror(
@@ -270,7 +302,12 @@ async fn android_actions_follow_the_named_device_and_hide_unsupported_capabiliti
                 .unwrap_or_default()
                 .contains("Android")
         );
-        for id in ["android-mirror", "android-install", "android-launch"] {
+        for id in [
+            "android-mirror",
+            "android-install",
+            "android-launch",
+            "android-tether",
+        ] {
             assert!(window.try_find(id).is_none());
         }
     });
@@ -279,6 +316,8 @@ async fn android_actions_follow_the_named_device_and_hide_unsupported_capabiliti
         assert!(window.try_find("android-mirror").is_none());
         assert!(window.find("android-install").visible());
         assert!(window.find("android-launch").visible());
+        assert!(!enabled(&window.find("android-launch")));
+        assert!(window.try_find("android-tether").is_none());
         window.click("android-apps-refresh", cx);
     });
     message(cx, handle, "android-result", "应用列表已更新").await;
@@ -327,6 +366,141 @@ async fn apk_picker_and_app_selection_run_on_the_selected_android_device(cx: &mu
     });
     message(cx, handle, "android-result", "应用已启动").await;
     assert_eq!(tools.count("launch:android:com.example.app"), 1);
+}
+
+#[gpui_kit::test]
+async fn search_filters_by_label_and_package_and_opens_independent_windows(
+    cx: &mut TestAppContext,
+) {
+    let tools = Arc::new(Tools::default());
+    let (handle, _workspace) = open(cx, vec![("android", "Phone")], tools.clone());
+    detected(cx, handle).await;
+    in_frame(cx, handle, |window, cx| window.click("android-mirror", cx));
+    message(cx, handle, "android-mirror-status", "投屏运行中").await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("android-apps-refresh", cx)
+    });
+    message(cx, handle, "android-result", "共 2 个应用").await;
+    for (query, package) in [
+        ("设置", "com.android.settings"),
+        ("EXAMPLE", "com.example.app"),
+    ] {
+        in_frame(cx, handle, |window, cx| {
+            window.within("android-app-select").click("input", cx);
+        });
+        in_frame(cx, handle, |window, cx| window.input(query, cx));
+        cx.run_until_parked();
+        for key in ["down", "enter"] {
+            in_frame(cx, handle, |window, cx| window.press(key, cx));
+        }
+        in_frame(cx, handle, |window, cx| {
+            assert_eq!(window.find("android-package").value(), Some(package));
+            window.click("android-package", cx);
+            window.press("enter", cx);
+        });
+        message(cx, handle, "android-result", "应用已启动").await;
+        assert_eq!(tools.count(&format!("launch:android:{package}")), 1);
+    }
+    assert_eq!(tools.stops.load(Ordering::Acquire), 0);
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("android-mirror").label(), Some("停止投屏"));
+        window.click("android-mirror", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, _| {
+        tools.stops.load(Ordering::Acquire) == 1
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn empty_app_list_gives_feedback_and_keeps_manual_input(cx: &mut TestAppContext) {
+    let tools = Arc::new(Tools::default());
+    let (handle, _workspace) = open(cx, vec![("empty", "Phone")], tools);
+    detected(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("android-package", cx);
+        window.input("com.example.app", cx);
+        window.click("android-apps-refresh", cx);
+    });
+    message(cx, handle, "android-error", "未读取到应用").await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("android-result").is_none());
+        assert_eq!(
+            window.find("android-package").value(),
+            Some("com.example.app")
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn missing_scrcpy_never_launches_on_the_main_display(cx: &mut TestAppContext) {
+    let tools = Arc::new(Tools {
+        missing_scrcpy: true,
+        ..Default::default()
+    });
+    let (handle, _workspace) = open(cx, vec![("android", "Phone")], tools.clone());
+    detected(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("android-apps-refresh", cx)
+    });
+    message(cx, handle, "android-result", "共 1 个应用").await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("android-package", cx);
+        window.input("com.example.app", cx);
+        window.press("enter", cx);
+    });
+    message(cx, handle, "android-error", "未找到官方 scrcpy").await;
+    assert_eq!(tools.count("launch:"), 0);
+}
+
+#[gpui_kit::test]
+async fn tethering_tracks_vpn_readiness_and_survives_dialog_close(cx: &mut TestAppContext) {
+    let tools = Arc::new(Tools::default());
+    let (handle, _workspace) = open(cx, vec![("android", "Phone")], tools.clone());
+    detected(cx, handle).await;
+    in_frame(cx, handle, |window, cx| window.click("android-mirror", cx));
+    message(cx, handle, "android-mirror-status", "投屏运行中").await;
+    tools.starting.store(true, Ordering::Release);
+    in_frame(cx, handle, |window, cx| window.click("android-tether", cx));
+    message(cx, handle, "android-tether-status", "正在连接").await;
+    tools.starting.store(false, Ordering::Release);
+    message(cx, handle, "android-tether-status", "正在供网").await;
+    in_frame(cx, handle, |window, cx| window.press("escape", cx));
+    wait_for_dialog_to_close(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("open-adb-devices", cx)
+    });
+    detected(cx, handle).await;
+    message(cx, handle, "android-tether-status", "正在供网").await;
+    assert_eq!(tools.count("tether:android"), 1);
+    in_frame(cx, handle, |window, cx| window.click("android-tether", cx));
+    message(cx, handle, "android-tether-status", "首次使用").await;
+    assert_eq!(tools.stops.load(Ordering::Acquire), 1);
+    message(cx, handle, "android-mirror-status", "投屏运行中").await;
+}
+
+#[gpui_kit::test]
+async fn tethering_is_scoped_to_one_device_and_can_stop_before_permission(cx: &mut TestAppContext) {
+    let tools = Arc::new(Tools::default());
+    tools.starting.store(true, Ordering::Release);
+    let (handle, _workspace) = open(
+        cx,
+        vec![("first", "First"), ("second", "Second")],
+        tools.clone(),
+    );
+    detected(cx, handle).await;
+    select(cx, handle, &["down", "enter"]);
+    in_frame(cx, handle, |window, cx| window.click("android-tether", cx));
+    message(cx, handle, "android-tether-status", "正在连接").await;
+    select(cx, handle, &["down", "enter"]);
+    message(cx, handle, "android-tether-status", "首次使用").await;
+    select(cx, handle, &["up", "enter"]);
+    message(cx, handle, "android-tether-status", "正在连接").await;
+    in_frame(cx, handle, |window, cx| window.click("android-tether", cx));
+    message(cx, handle, "android-tether-status", "首次使用").await;
+    assert_eq!(tools.count("tether:first"), 1);
+    assert_eq!(tools.count("tether:second"), 0);
+    assert_eq!(tools.stops.load(Ordering::Acquire), 1);
 }
 
 #[gpui_kit::test]
@@ -447,6 +621,7 @@ async fn missing_scrcpy_can_be_selected_without_blocking_apk_actions(cx: &mut Te
         assert!(!enabled(&window.find("android-mirror")));
         assert!(window.find("android-scrcpy-missing").visible());
         assert!(enabled(&window.find("android-install")));
+        assert!(!enabled(&window.find("android-launch")));
         window.click("android-scrcpy-choose", cx);
     });
     let bundle = tempfile::tempdir().unwrap();
@@ -575,6 +750,7 @@ async fn android10_can_be_controlled_but_cannot_enable_audio(cx: &mut TestAppCon
     in_frame(cx, handle, |window, cx| {
         assert!(enabled(&window.find("android-mirror")));
         assert_eq!(window.find("android-mirror-audio").disabled(), Some(true));
+        assert!(enabled(&window.find("android-launch")));
         window.dispatch_action(
             Box::new(AdbDeviceAction(DeviceCommand::SetMirrorAudio(true))),
             cx,
@@ -593,6 +769,17 @@ async fn android10_can_be_controlled_but_cannot_enable_audio(cx: &mut TestAppCon
             .contains(&"mirror:android10:audio=false".into())
     );
     in_frame(cx, handle, |window, cx| window.click("android-mirror", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.click("android-apps-refresh", cx)
+    });
+    message(cx, handle, "android-result", "应用列表已更新").await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("android-package", cx);
+        window.input("com.example.app", cx);
+        window.press("enter", cx);
+    });
+    message(cx, handle, "android-result", "应用已启动").await;
+    assert_eq!(tools.count("launch:android10:com.example.app"), 1);
 }
 
 #[gpui_kit::test]

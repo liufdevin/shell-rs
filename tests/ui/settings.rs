@@ -566,7 +566,7 @@ fn the_about_category_shows_the_current_version_in_both_languages(cx: &mut TestA
             window.within("settings").click("0-11", cx);
             assert_eq!(
                 window.find("about-version").label(),
-                Some(format!("v{}", env!("CARGO_PKG_VERSION")).as_str())
+                Some(format!("v{}", env!("SHELLLF_DISPLAY_VERSION")).as_str())
             );
             assert!(window.try_find("update-status").is_none());
             assert!(window.try_find("check-for-updates").is_none());

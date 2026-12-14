@@ -1,4 +1,5 @@
 mod android;
+mod app_window;
 mod client;
 mod device_manager;
 mod identity;
@@ -7,6 +8,7 @@ mod mirror;
 use crate::shared::process;
 #[cfg(test)]
 mod test_support;
+mod tether;
 mod transport;
 
 pub use android::{

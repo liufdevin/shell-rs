@@ -58,6 +58,33 @@ pub fn bring_forward(window: &mut Window, cx: &mut App) {
     window.activate_window();
 }
 
+/// The window went away the moment quitting was confirmed: the last sync
+/// round and shutdown run behind a surface the user no longer sees.
+pub fn hide_before_quit(window: &mut Window, cx: &mut App) {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = window;
+        cx.hide();
+    }
+    #[cfg(windows)]
+    {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SW_HIDE, ShowWindow};
+        let _ = cx;
+        if let Ok(handle) = HasWindowHandle::window_handle(window)
+            && let RawWindowHandle::Win32(handle) = handle.as_raw()
+        {
+            // SAFETY: the handle is this open window's.
+            unsafe { ShowWindow(handle.hwnd.get() as *mut core::ffi::c_void, SW_HIDE) };
+        }
+    }
+    #[cfg(all(not(target_os = "macos"), not(windows)))]
+    {
+        let _ = cx;
+        window.minimize_window();
+    }
+}
+
 /// Put ShellRS away, when 显示或隐藏 ShellRS is pressed with it in front:
 /// hidden on macOS, as ⌘H does, minimized elsewhere.
 pub fn send_back(window: &mut Window, cx: &mut App) {

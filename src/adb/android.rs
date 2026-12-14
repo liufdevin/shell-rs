@@ -36,6 +36,9 @@ impl AndroidCapabilities {
     pub fn is_mirrorable(&self) -> bool {
         self.mirror
     }
+    pub fn supports_app_windows(&self) -> bool {
+        self.sdk >= 29 && self.launch && self.mirror
+    }
     pub fn is_supported(&self) -> bool {
         self.install || self.launch || self.mirror
     }
@@ -44,13 +47,25 @@ impl AndroidCapabilities {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AndroidApp {
     package: String,
+    name: Option<String>,
 }
 impl AndroidApp {
     pub fn new(package: &str) -> Result<Self> {
         validate_package(package)?;
         Ok(Self {
             package: package.into(),
+            name: None,
         })
+    }
+    pub fn with_name(mut self, name: &str) -> Self {
+        let name = name.trim();
+        if !name.is_empty() && name != self.package && !name.contains(char::is_control) {
+            self.name = Some(name.chars().take(256).collect());
+        }
+        self
+    }
+    pub fn name(&self) -> Option<&str> {
+        self.name.as_deref()
     }
     pub fn package(&self) -> &str {
         &self.package
@@ -73,9 +88,22 @@ pub trait MirrorProcess: Send {
 
 pub trait AndroidTools: Send + Sync + 'static {
     fn probe(&self, device: &AdbConnection, cancel: &AtomicBool) -> Result<AndroidCapabilities>;
-    fn apps(&self, device: &AdbConnection, cancel: &AtomicBool) -> Result<Vec<AndroidApp>>;
+    fn apps(
+        &self,
+        device: &AdbConnection,
+        program: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<AndroidApp>>;
     fn install(&self, device: &AdbConnection, apk: &Path, cancel: &AtomicBool) -> Result<()>;
-    fn launch(&self, device: &AdbConnection, package: &str, cancel: &AtomicBool) -> Result<()>;
+    fn launch(
+        &self,
+        device: &AdbConnection,
+        program: &Path,
+        package: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn MirrorProcess>>;
+    fn tether(&self, device: &AdbConnection, cancel: &AtomicBool)
+    -> Result<Box<dyn MirrorProcess>>;
     fn mirror(
         &self,
         device: &AdbConnection,
@@ -106,9 +134,24 @@ impl AndroidTools for SystemAndroidTools {
         Ok(parse_capabilities(&String::from_utf8(output)?))
     }
 
-    fn apps(&self, device: &AdbConnection, cancel: &AtomicBool) -> Result<Vec<AndroidApp>> {
+    fn apps(
+        &self,
+        device: &AdbConnection,
+        program: Option<&Path>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<AndroidApp>> {
         verify(device, cancel)?;
-        let output = device.shell("pm list packages --user current", &mut || {
+        if let Some(program) = program {
+            let result = super::mirror::list_apps(device, program, cancel)
+                .and_then(|output| parse_scrcpy_apps(&output));
+            match result {
+                Ok(apps) if !apps.is_empty() => return Ok(apps),
+                Err(error) => tracing::warn!(%error, "Falling back to Android package manager"),
+                _ => {}
+            }
+            verify(device, cancel)?;
+        }
+        let output = device.shell("user=$(am get-current-user 2>/dev/null); case \"$user\" in ''|*[!0-9]*) pm list packages;; *) pm list packages --user \"$user\";; esac", &mut || {
             cancel.load(Ordering::Acquire)
         })?;
         parse_apps(&String::from_utf8(output)?)
@@ -137,26 +180,27 @@ impl AndroidTools for SystemAndroidTools {
         })?;
         check_install(&String::from_utf8(output)?)
     }
-    fn launch(&self, device: &AdbConnection, package: &str, cancel: &AtomicBool) -> Result<()> {
-        validate_package(package)?;
+    fn launch(
+        &self,
+        device: &AdbConnection,
+        program: &Path,
+        package: &str,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn MirrorProcess>> {
+        let component = resolve_launcher(device, package, cancel)?;
+        let mut process =
+            super::mirror::ScrcpyProcess::start(device, program, false, Some(package))?;
+        super::app_window::launch(device, &mut process, &component, cancel)?;
+        Ok(Box::new(process))
+    }
+
+    fn tether(
+        &self,
+        device: &AdbConnection,
+        cancel: &AtomicBool,
+    ) -> Result<Box<dyn MirrorProcess>> {
         verify(device, cancel)?;
-        let quoted = quote(package)?;
-        let output = device.shell(&format!(
-            "component=$(cmd package resolve-activity --brief --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {quoted} 2>/dev/null); case \"$component\" in */*) printf '%s\\n' \"$component\";; *) pm resolve-activity --brief --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {quoted};; esac"),
-            &mut || cancel.load(Ordering::Acquire))?;
-        let output = String::from_utf8(output)?;
-        let component = output
-            .lines()
-            .rev()
-            .find_map(|line| {
-                let line = line.trim();
-                let (app, activity) = line.split_once('/')?;
-                (app == package && valid_activity(activity)).then_some(line)
-            })
-            .ok_or_else(|| anyhow!(t!("android.no_launcher")))?;
-        let output = device.shell(&format!("am start -W --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -n {}", quote(component)?),
-            &mut || cancel.load(Ordering::Acquire))?;
-        check_launch(&String::from_utf8(output)?)
+        Ok(Box::new(super::tether::Tether::start(device, cancel)?))
     }
 
     fn mirror(
@@ -168,9 +212,55 @@ impl AndroidTools for SystemAndroidTools {
     ) -> Result<Box<dyn MirrorProcess>> {
         verify(device, cancel)?;
         Ok(Box::new(super::mirror::ScrcpyProcess::start(
-            device, program, audio,
+            device, program, audio, None,
         )?))
     }
+}
+
+fn resolve_launcher(device: &AdbConnection, package: &str, cancel: &AtomicBool) -> Result<String> {
+    validate_package(package)?;
+    verify(device, cancel)?;
+    let quoted = quote(package)?;
+    let output = device.shell(&format!(
+            "component=$(cmd package resolve-activity --brief --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {quoted} 2>/dev/null); case \"$component\" in */*) printf '%s\\n' \"$component\";; *) pm resolve-activity --brief --user current -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {quoted};; esac"),
+            &mut || cancel.load(Ordering::Acquire))?;
+    let output = String::from_utf8(output)?;
+    output
+        .lines()
+        .rev()
+        .find_map(|line| {
+            let line = line.trim();
+            let (app, activity) = line.split_once('/')?;
+            (app == package && valid_activity(activity)).then_some(line)
+        })
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!(t!("android.no_launcher")))
+}
+
+fn parse_scrcpy_apps(output: &str) -> Result<Vec<AndroidApp>> {
+    let mut apps = Vec::new();
+    let mut lines = output.lines().peekable();
+    while let Some(line) = lines.next() {
+        let row = line.trim_start();
+        let Some(row) = row.strip_prefix("* ").or_else(|| row.strip_prefix("- ")) else {
+            continue;
+        };
+        let (name, package) =
+            if let Some(next) = lines.next_if(|next| next.starts_with("          ")) {
+                (row, next.trim())
+            } else if let Some(pair) = row.trim_end().rsplit_once(char::is_whitespace) {
+                pair
+            } else {
+                continue;
+            };
+        if let Ok(app) = AndroidApp::new(package) {
+            apps.push(app.with_name(name));
+        }
+        if apps.len() > 10000 {
+            bail!(t!("adb.limit"));
+        }
+    }
+    Ok(apps)
 }
 
 fn parse_apps(output: &str) -> Result<Vec<AndroidApp>> {
@@ -239,17 +329,6 @@ fn check_install(output: &str) -> Result<()> {
         .lines()
         .any(|line| line.contains("Failure") || line.starts_with("Error"))
         || !output.lines().any(|line| line.trim() == "Success")
-    {
-        bail!(t!("android.failed", error = clean_output(output)));
-    }
-    Ok(())
-}
-fn check_launch(output: &str) -> Result<()> {
-    if output.lines().any(|line| {
-        line.trim_start().starts_with("Error")
-            || line.contains("Exception")
-            || line.contains("Permission Denial")
-    }) || !output.lines().any(|line| line.trim() == "Status: ok")
     {
         bail!(t!("android.failed", error = clean_output(output)));
     }
@@ -351,9 +430,24 @@ mod tests {
         assert!(check_install("Performing Streamed Install\nSuccess\n").is_ok());
         assert!(check_install("Failure [INSTALL_FAILED_VERSION_DOWNGRADE]").is_err());
         assert!(check_install("").is_err());
-        assert!(check_launch("Starting: Intent\nStatus: ok\nComplete").is_ok());
-        assert!(check_launch("Error type 3\nError: Activity class does not exist").is_err());
-        assert!(check_launch("Status: timeout").is_err());
+    }
+
+    #[test]
+    fn android_10_can_move_tasks_without_declaring_secondary_display_support() {
+        let probe = "sdk=29\npm=1\nam=1\nmirror=1";
+        assert!(parse_capabilities(probe).supports_app_windows());
+        assert!(!parse_capabilities("sdk=28\npm=1\nam=1\nmirror=1").supports_app_windows());
+        assert!(!parse_capabilities("sdk=29\npm=1\nam=1").supports_app_windows());
+        assert!(!parse_capabilities("sdk=29\npm=1\nmirror=1").supports_app_windows());
+    }
+
+    #[test]
+    fn scrcpy_list_handles_labels_spaces_wrapped_rows_and_invalid_packages() {
+        let apps = parse_scrcpy_apps("[server] INFO: List of apps:\r\n * 设置    com.android.settings\r\n - Root Explorer     com.example.files\n - A very long label that wraps here\n                                  com.example.long\n - wrong    bad;reboot\n").unwrap();
+        assert_eq!(apps.len(), 3);
+        assert_eq!(apps[0].name(), Some("设置"));
+        assert_eq!(apps[1].name(), Some("Root Explorer"));
+        assert_eq!(apps[2].package(), "com.example.long");
     }
 
     #[test]
@@ -369,12 +463,16 @@ mod tests {
                 .unwrap()
                 .is_mirrorable()
         );
-        let apps = SystemAndroidTools.apps(&device, &cancel).unwrap();
+        let apps = SystemAndroidTools.apps(&device, None, &cancel).unwrap();
         assert_eq!(
             apps.iter().map(AndroidApp::package).collect::<Vec<_>>(),
             ["com.example.a", "com.example.z"]
         );
-        assert_eq!(runner.requests.lock().unwrap().len(), 4);
+        let requests = runner.requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        let command = requests[3].last().unwrap().to_str().unwrap();
+        assert!(command.contains("am get-current-user"));
+        assert!(!command.contains("--user current"));
     }
 
     #[test]
@@ -410,28 +508,24 @@ mod tests {
     fn launch_resolves_and_checks_the_component_before_starting() {
         let (device, runner) = device(&[
             "priority=0\ncom.example.app/.MainActivity\n",
-            "Starting: Intent\nStatus: ok\n",
             "com.other.app/.MainActivity\n",
         ]);
         let cancel = AtomicBool::new(false);
-        SystemAndroidTools
-            .launch(&device, "com.example.app", &cancel)
-            .unwrap();
-        assert!(
-            SystemAndroidTools
-                .launch(&device, "com.example.app", &cancel)
-                .is_err()
+        assert_eq!(
+            resolve_launcher(&device, "com.example.app", &cancel).unwrap(),
+            "com.example.app/.MainActivity"
         );
-        assert!(
-            SystemAndroidTools
-                .launch(&device, "com.example.app;reboot", &cancel)
-                .is_err()
-        );
+        assert!(resolve_launcher(&device, "com.example.app", &cancel).is_err());
+        assert!(resolve_launcher(&device, "com.example.app;reboot", &cancel).is_err());
         let requests = runner.requests.lock().unwrap();
-        assert_eq!(requests.len(), 5);
-        let command = requests[2].last().unwrap().to_str().unwrap();
-        assert!(command.contains("am start -W"));
-        assert!(command.contains("com.example.app/.MainActivity"));
+        assert_eq!(requests.len(), 4);
+        assert!(
+            requests.iter().all(|args| !args
+                .last()
+                .unwrap()
+                .to_string_lossy()
+                .contains("am start"))
+        );
     }
 
     #[test]
@@ -441,7 +535,7 @@ mod tests {
         assert!(SystemAndroidTools.probe(&device, &cancel).is_err());
         assert!(
             SystemAndroidTools
-                .launch(&device, "com.example.app", &cancel)
+                .launch(&device, Path::new("scrcpy"), "com.example.app", &cancel)
                 .is_err()
         );
         assert!(runner.requests.lock().unwrap().is_empty());
@@ -458,7 +552,7 @@ mod tests {
             let (device, _) = device(&[output]);
             assert!(
                 SystemAndroidTools
-                    .apps(&device, &AtomicBool::new(false))
+                    .apps(&device, None, &AtomicBool::new(false))
                     .is_err()
             );
         }

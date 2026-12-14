@@ -899,6 +899,7 @@ mod tests {
             &executable,
             &connection.program().unwrap(),
             false,
+            None,
         );
         command
             .args([
@@ -995,6 +996,7 @@ mod tests {
             std::path::Path::new("scrcpy.exe"),
             &connection.program().unwrap(),
             false,
+            None,
         );
         assert!(
             command

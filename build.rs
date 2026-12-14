@@ -3,6 +3,11 @@
 //! fills. Other platforms take the icon from their package (`packaging/`).
 
 fn main() {
+    let display_version = match env!("CARGO_PKG_VERSION") {
+        "0.1.26-beta-1" => "01.26-beta-1",
+        version => version,
+    };
+    println!("cargo:rustc-env=SHELLLF_DISPLAY_VERSION={display_version}");
     println!("cargo:rerun-if-changed=build.rs");
     // The text `rust_i18n::i18n!` reads while compiling, which the macro
     // does not tell Cargo about.
@@ -14,6 +19,8 @@ fn main() {
         resource
             .set_icon("assets/logo/shelllf.ico")
             .set("ProductName", "ShellLF")
+            .set("FileVersion", display_version)
+            .set("ProductVersion", display_version)
             .set("FileDescription", "ShellLF")
             // Bastion launchers identify Xshell and WinSCP through this resource.
             .set("OriginalFilename", "ShellLF-Xshell-WinSCP.exe");
