@@ -420,6 +420,7 @@ impl TerminalTransport for FakeTerminalTransport {
                 TerminalTransportCommand::PromptReply { .. }
                 | TerminalTransportCommand::SetSerialBaud { .. }
                 | TerminalTransportCommand::ShareSerialDebug(_) => {}
+                TerminalTransportCommand::ResumeCommandPrompt(_) => unreachable!(),
                 TerminalTransportCommand::Shutdown => break,
             }
         }

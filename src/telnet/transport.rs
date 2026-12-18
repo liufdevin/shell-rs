@@ -249,6 +249,7 @@ impl TelnetTransport {
                         | TerminalTransportCommand::Monitor(_)
                         | TerminalTransportCommand::OpenSftp(_)
                         | TerminalTransportCommand::OpenExec(_)
+                        | TerminalTransportCommand::ResumeCommandPrompt(_)
                         | TerminalTransportCommand::PromptReply { .. },
                     ) => {}
                     Some(TerminalTransportCommand::SerialExchange(request)) => {

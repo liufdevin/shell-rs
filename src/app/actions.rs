@@ -40,6 +40,8 @@ gpui_kit::actions!(
         /// Open 快速连接: search the saved hosts and connect to one or
         /// several.
         QuickConnect,
+        ToggleTitleBarLock,
+        ResetTitleBarOrder,
         /// Open the new-group dialog for a top-level group.
         NewGroup,
         /// Open the import dialog for the hosts `~/.ssh/config` names.
@@ -337,6 +339,7 @@ pub struct SerialBackspaceChoice {
 }
 
 id_actions! {
+    MoveTitleBarItem((crate::settings::TitleBarItem, crate::settings::TitleBarDrop));
     SerialMaintenanceAction(crate::serial::maintenance::SerialMaintenanceCommand);
     RemoteAction(crate::remote::Command);
     LanAction(crate::lan::LanCommand);
@@ -490,6 +493,7 @@ id_actions! {
     /// 允许旧算法 for a remote terminal's host, whose server has nothing
     /// newer (issue #4), and connect the terminal again.
     AllowLegacyAlgorithms(RemoteTerminalId);
+    AllowLegacyAlgorithmsForCommand((RemoteTerminalId, crate::host::HostDraft));
     /// 允许旧算法 for an SFTP tab's host, whose server has nothing newer
     /// (issue #4), and open the tab again in its place.
     AllowLegacyAlgorithmsInExplorer(ExplorerId);

@@ -1102,6 +1102,13 @@ impl TerminalEngine {
         cx.notify();
     }
 
+    pub(super) fn resume_command_prompt(&self, message: String) {
+        let _ = self
+            .runtime
+            .commands
+            .send(TerminalTransportCommand::ResumeCommandPrompt(message));
+    }
+
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         if self.lifecycle.accepts_input() && !self.serial_isp_active() {
             self.runtime.write(bytes.into());

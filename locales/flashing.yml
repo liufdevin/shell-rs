@@ -6,8 +6,146 @@ flashing.settings.enabled:
   zh-CN: 启用AW固件烧录
   en: Enable AW firmware flashing
 flashing.settings.description:
-  zh-CN: 在标题栏显示AW固件烧录入口，用于全志开发板。默认关闭，开启后可选择烧录工具目录和 IMG 固件。
-  en: Show AW firmware flashing for Allwinner boards in the title bar. Off by default; enable it to choose a tool folder and IMG firmware.
+  zh-CN: 在标题栏显示 AW 固件烧录入口。选择 IMG 后可离线检查、对比和解包，检测到 FEL/FES 设备时自动烧录。
+  en: Show AW firmware flashing in the title bar. Inspect, compare and extract IMG files offline, or flash automatically when a FEL/FES device is detected.
+flashing.settings.recent_limit:
+  zh-CN: 最近固件保留条数
+  en: Recent firmware limit
+flashing.settings.recent_limit_description:
+  zh-CN: 调小后只保留最新记录。设为 0 会清空并停止记录，仍会记住当前固件。
+  en: Lowering the limit keeps only the newest entries. Setting it to 0 clears and disables history while keeping the current firmware selected.
+flashing.settings.phoenix:
+  zh-CN: 使用 PhoenixConsole 官方烧录引擎
+  en: Use the official PhoenixConsole engine
+flashing.settings.phoenix_description:
+  zh-CN: 默认关闭。开启后显示官方工具目录。固件就绪并检测到 FEL/FES 设备后自动烧录，切换引擎后请关闭并重新打开烧录页。
+  en: Off by default. Shows the official tool folder. Firmware is flashed automatically once ready and a FEL/FES device is detected. Close and reopen the flashing tab after switching engines.
+flashing.native.title:
+  zh-CN: 固件工具
+  en: Firmware tools
+flashing.native.inspect:
+  zh-CN: 检查固件
+  en: Inspect firmware
+flashing.native.extract:
+  zh-CN: 解包固件
+  en: Extract firmware
+flashing.native.stop:
+  zh-CN: 停止任务
+  en: Stop task
+flashing.native.running:
+  zh-CN: 处理中，详情见日志…
+  en: Working… See the log for details.
+flashing.native.ready:
+  zh-CN: 选择 IMG 只会读取固件；固件就绪并检测到 FEL/FES 设备后自动烧录。
+  en: Choosing an IMG only reads it. Once the firmware is ready, a connected FEL/FES device is flashed automatically.
+flashing.native.selection:
+  zh-CN: 请至少勾选一个分区，检测到设备后会自动烧录。
+  en: Select at least one partition. Flashing starts automatically when a device is detected.
+flashing.native.hint:
+  zh-CN: 等待 FEL/FES 设备
+  en: Waiting for a FEL/FES device
+flashing.native.review:
+  zh-CN: 检测到 FEL/FES 设备，即将自动烧录。
+  en: FEL/FES device detected. Flashing will start automatically.
+flashing.native.devices:
+  zh-CN: 已检测到 %{count} 台 FEL/FES 设备
+  en: "%{count} FEL/FES device(s) detected"
+flashing.native.adb:
+  zh-CN: ADB 进烧录
+  en: ADB to FEL
+flashing.native.adb_tooltip:
+  zh-CN: 通过 ADB 让已连接的开发板重启进入 FEL 烧录模式
+  en: Reboot a connected ADB board into FEL flashing mode
+flashing.native.compare:
+  zh-CN: 对比固件…
+  en: Compare firmware…
+flashing.native.compared:
+  zh-CN: 与 %{path} 相比，%{count} 个分区有差异（偏移、容量、SHA-256）。
+  en: "Compared with %{path}: %{count} partitions differ (offset, capacity, SHA-256)."
+flashing.native.log.compare_added:
+  zh-CN: "新增 %{name}：偏移 %{offset}，容量 %{size}，SHA-256 %{hash}"
+  en: "Added %{name}: offset %{offset}, size %{size}, SHA-256 %{hash}"
+flashing.native.log.compare_removed:
+  zh-CN: "移除 %{name}：原偏移 %{offset}，原容量 %{size}，SHA-256 %{hash}"
+  en: "Removed %{name}: previous offset %{offset}, size %{size}, SHA-256 %{hash}"
+flashing.native.log.compare_changed:
+  zh-CN: "变更 %{name}：%{before} → %{after}"
+  en: "Changed %{name}: %{before} → %{after}"
+flashing.native.log.extract_start:
+  zh-CN: 正在解包固件到 %{path}…
+  en: Extracting firmware to %{path}…
+flashing.native.log.cancelled:
+  zh-CN: 任务已停止。
+  en: Task stopped.
+flashing.native.changed:
+  zh-CN: 固件、分区或设备已变化，已取消本次烧录。
+  en: Firmware, partitions or devices changed. This flash was cancelled.
+flashing.native.too_many:
+  zh-CN: 一次最多烧录 8 台设备，请拔下多余设备后重试。
+  en: Up to eight boards can be flashed at once. Disconnect extra devices and retry.
+flashing.native.detect:
+  zh-CN: 正在识别设备
+  en: Identifying device
+flashing.native.dram:
+  zh-CN: 正在初始化 DRAM
+  en: Initializing DRAM
+flashing.native.uboot:
+  zh-CN: 正在加载 U-Boot
+  en: Loading U-Boot
+flashing.native.fes:
+  zh-CN: 正在等待原端口进入 FES
+  en: Waiting for FES on the original port
+flashing.native.query:
+  zh-CN: 正在读取存储信息
+  en: Reading storage information
+flashing.native.erase:
+  zh-CN: 正在设置擦除方式
+  en: Setting erase mode
+flashing.native.mbr:
+  zh-CN: 正在写入分区表
+  en: Writing partition table
+flashing.native.partitions:
+  zh-CN: 正在写入分区
+  en: Writing partitions
+flashing.native.boot:
+  zh-CN: 正在写入启动文件
+  en: Writing boot images
+flashing.native.verify:
+  zh-CN: 正在校验写入数据
+  en: Verifying written data
+flashing.native.reboot:
+  zh-CN: 正在重启设备
+  en: Rebooting device
+flashing.native.log.inspect_start:
+  zh-CN: 正在检查固件…
+  en: Inspecting firmware…
+flashing.native.log.inspect_ok:
+  zh-CN: 固件检查通过：格式 0x%{version}，%{entries} 个条目，%{partitions} 个分区。
+  en: "Firmware check passed: format 0x%{version}, %{entries} entries, %{partitions} partitions."
+flashing.native.log.partition:
+  zh-CN: "分区 %{name}：偏移 %{offset}，容量 %{size}"
+  en: "Partition %{name}: offset %{offset}, capacity %{size}"
+flashing.native.log.extract_ok:
+  zh-CN: 已解包到 %{path}
+  en: Extracted to %{path}
+flashing.native.log.burn_start:
+  zh-CN: 正在烧录 %{devices} 台设备…
+  en: Flashing %{devices} device(s)…
+flashing.native.log.burn_ok:
+  zh-CN: 烧录完成。
+  en: Flashing complete.
+flashing.native.log.burn_failed:
+  zh-CN: 烧录失败：%{error}
+  en: "Flashing failed: %{error}"
+flashing.native.log.failed:
+  zh-CN: 任务失败：%{error}
+  en: "Task failed: %{error}"
+flashing.native.log.device:
+  zh-CN: "[%{port}] %{text}"
+  en: "[%{port}] %{text}"
+flashing.native.log.no_device:
+  zh-CN: 未检测到处于 FEL 或 FES 模式的全志设备。
+  en: No Allwinner device in FEL or FES mode was found.
 flashing.driver.title:
   zh-CN: 全志烧录驱动
   en: Allwinner flashing driver

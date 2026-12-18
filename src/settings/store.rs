@@ -209,6 +209,39 @@ mod tests {
     use crate::settings::{AppSettings, Appearance, InterfaceLanguage};
 
     #[test]
+    fn phoenix_requires_explicit_opt_in_even_with_a_saved_tool_folder() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        fs::write(
+            &path,
+            serde_json::json!({
+                "flashing_tool_directory": directory.path(),
+                "flashing_native_engine": false,
+                "flashing_enabled": true
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (mut store, problem) = SettingsStore::load(path.clone());
+        assert!(problem.is_none());
+        assert!(store.settings().flashing_enabled);
+        assert!(!store.settings().flashing_phoenix_console);
+        for enabled in [true, false] {
+            store
+                .update_unnotified(|settings| settings.flashing_phoenix_console = enabled)
+                .unwrap()
+                .unwrap();
+            let (reopened, problem) = SettingsStore::load(path.clone());
+            assert!(problem.is_none());
+            assert_eq!(reopened.settings().flashing_phoenix_console, enabled);
+            assert_eq!(
+                reopened.settings().flashing_tool_directory.as_deref(),
+                Some(directory.path())
+            );
+        }
+    }
+
+    #[test]
     fn rk_flashing_preferences_are_independent_and_persist_across_reloads() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
@@ -297,6 +330,44 @@ mod tests {
             assert!(problem.is_none());
             assert_eq!(reloaded.settings().flashing_erase_mode, mode);
         }
+    }
+
+    #[test]
+    fn flashing_recent_limit_survives_reload_and_trims_oldest_entries_immediately() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("settings.json");
+        let images: Vec<_> = (0..12)
+            .map(|index| folder.path().join(format!("{index}.img")))
+            .collect();
+        let legacy = serde_json::json!({ "flashing_recent_firmwares": images });
+        fs::write(&path, legacy.to_string()).unwrap();
+        let (mut store, problem) = SettingsStore::load(path.clone());
+        assert!(problem.is_none());
+        assert_eq!(store.settings().flashing_recent_limit(), 8);
+        assert_eq!(store.settings().flashing_recent_firmwares, images[..8]);
+
+        store
+            .update_unnotified(|settings| {
+                settings.flashing_recent_limit = Some(11);
+                settings.flashing_recent_firmwares = images.clone();
+            })
+            .unwrap()
+            .unwrap();
+        let (mut store, problem) = SettingsStore::load(path);
+        assert!(problem.is_none());
+        assert_eq!(store.settings().flashing_recent_limit(), 11);
+        assert_eq!(store.settings().flashing_recent_firmwares, images[..11]);
+        store
+            .update_unnotified(|settings| settings.flashing_recent_limit = Some(3))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.settings().flashing_recent_firmwares, images[..3]);
+        store
+            .update_unnotified(|settings| settings.flashing_recent_limit = Some(999))
+            .unwrap()
+            .unwrap();
+        assert_eq!(store.settings().flashing_recent_limit(), 50);
+        assert_eq!(store.settings().flashing_recent_firmwares, images[..3]);
     }
 
     #[test]

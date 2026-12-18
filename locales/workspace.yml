@@ -78,6 +78,12 @@ workspace.compose.refused:
   en: "Not sent to %{names}: %{error}"
 
 # The title bar.
+workspace.title_bar.lock:
+  zh-CN: 锁定工具栏布局
+  en: Lock toolbar layout
+workspace.title_bar.reset:
+  zh-CN: 恢复左右工具栏默认顺序
+  en: Restore default order on both toolbars
 workspace.title_bar.hosts:
   zh-CN: 主机
   en: Hosts

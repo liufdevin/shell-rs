@@ -239,6 +239,7 @@ impl SshTerminalTransport {
                         side_queue.push_back(Box::pin(answer_open_exec(&handle, request)));
                     }
                     Some(TerminalTransportCommand::PromptReply { .. })
+                    | Some(TerminalTransportCommand::ResumeCommandPrompt(_))
                     | Some(TerminalTransportCommand::SetSerialBaud { .. })
                     | Some(TerminalTransportCommand::SerialWriteChecked { .. })
                     | Some(TerminalTransportCommand::SerialIsp(_))

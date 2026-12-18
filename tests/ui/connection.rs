@@ -1551,6 +1551,53 @@ fn allow_legacy_algorithms(
 }
 
 #[gpui_kit::test]
+async fn command_terminal_can_retry_an_old_server_from_the_prompt(cx: &mut TestAppContext) {
+    let server = Arc::new(OldServer::default());
+    let (handle, workspace) = open_workspace_with_credentials(
+        cx,
+        HostStore::empty(),
+        server.clone(),
+        Arc::new(FakeConnectionTester::default()),
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::NewCommandTerminal), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window
+            .try_find("status-connection")
+            .is_some_and(|status| status.label() == Some("ShellLF 命令终端"))
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.input("ssh ops@192.0.2.10", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.try_find("allow-legacy-algorithms").is_some()
+            && window.try_find(("local-terminal", 1_u64)).is_some()
+            && workspace
+                .read(cx)
+                .store()
+                .read(cx)
+                .temporary_hosts()
+                .is_empty()
+    })
+    .await;
+    assert_eq!(server.offered(), [false]);
+    in_frame(cx, handle, |window, cx| {
+        window.click("allow-legacy-algorithms", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(2))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
+    })
+    .await;
+    assert_eq!(server.offered(), [false, true]);
+}
+
+#[gpui_kit::test]
 async fn a_server_of_old_algorithms_is_reached_once_its_host_allows_them(cx: &mut TestAppContext) {
     let server = Arc::new(OldServer::default());
     let (store, host) = one_host_store(AuthKind::Password);

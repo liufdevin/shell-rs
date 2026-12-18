@@ -1,7 +1,11 @@
 use std::{
     collections::{BTreeSet, VecDeque},
     path::PathBuf,
-    sync::mpsc::{Receiver, TryRecvError},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{Receiver, TryRecvError},
+    },
     time::{Duration, Instant},
 };
 
@@ -70,6 +74,31 @@ pub enum FlashingCommand {
     ClearPartitions,
     KillConflictingTools,
     ResetLayout,
+    InspectFirmwareOffline,
+    ExtractFirmware,
+    CompareFirmware,
+}
+
+enum NativeWorkEvent {
+    Log(String, Tone),
+    Progress(ParsedLine),
+    Done(Result<(), String>),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NativePlan {
+    path: PathBuf,
+    revision: source::FileStamp,
+    mode: shellrs_aw::Mode,
+    ports: Vec<shellrs_aw::Port>,
+}
+
+#[derive(Clone)]
+enum NativeWork {
+    Inspect,
+    Extract,
+    Compare(PathBuf),
+    Burn(NativePlan),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,6 +106,7 @@ enum Tone {
     Normal,
     Muted,
     Success,
+    Warning,
     Danger,
 }
 
@@ -98,6 +128,7 @@ pub struct FlashingPanel {
     dispatch: FocusHandle,
     settings: Entity<SettingsStore>,
     focus_handle: FocusHandle,
+    phoenix: bool,
     tool_dir: Option<PathBuf>,
     firmware: Option<PathBuf>,
     mode: EraseMode,
@@ -145,6 +176,14 @@ pub struct FlashingPanel {
     closed: bool,
     adb_run: Option<Run>,
     adb_trigger: Option<Receiver<Result<AdbReboot, String>>>,
+    native_task: Option<Receiver<NativeWorkEvent>>,
+    native_cancel: Option<Arc<AtomicBool>>,
+    native_work: Option<NativeWork>,
+    native_scanner: super::NativeScanner,
+    native_scan: Option<Receiver<Result<Vec<shellrs_aw::Port>, String>>>,
+    native_scan_plan: Option<NativePlan>,
+    native_attempted: BTreeSet<String>,
+    watch_devices: bool,
     last_result: Option<bool>,
     tab_active: bool,
     unread_output: bool,
@@ -162,12 +201,27 @@ impl FlashingPanel {
         settings: Entity<SettingsStore>,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::new_with_scanner(dispatch, settings, super::system_scanner(), true, cx)
+    }
+
+    pub(crate) fn new_with_scanner(
+        dispatch: FocusHandle,
+        settings: Entity<SettingsStore>,
+        native_scanner: super::NativeScanner,
+        watch_devices: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let focus_handle = cx.focus_handle();
         let saved = settings.read(cx).settings();
         let mode = saved.flashing_erase_mode;
         let firmware = saved.flashing_firmware_path.clone();
-        let tool_dir = tool_dir(saved.flashing_tool_directory.as_deref());
-        let phase = if firmware.is_some() && tool_dir.is_some() {
+        let phoenix = saved.flashing_phoenix_console;
+        let tool_dir = if phoenix {
+            tool_dir(saved.flashing_tool_directory.as_deref())
+        } else {
+            None
+        };
+        let phase = if firmware.is_some() && (!phoenix || tool_dir.is_some()) {
             Phase::ReadingFirmware
         } else {
             Phase::NoFirmware
@@ -189,6 +243,7 @@ impl FlashingPanel {
             dispatch,
             settings,
             focus_handle,
+            phoenix,
             tool_dir,
             firmware,
             mode,
@@ -236,6 +291,14 @@ impl FlashingPanel {
             closed: false,
             adb_run: None,
             adb_trigger: None,
+            native_task: None,
+            native_cancel: None,
+            native_work: None,
+            native_scanner,
+            native_scan: None,
+            native_scan_plan: None,
+            native_attempted: BTreeSet::new(),
+            watch_devices,
             last_result: None,
             tab_active: false,
             unread_output: false,
@@ -246,8 +309,16 @@ impl FlashingPanel {
             _input_subscriptions: Vec::new(),
             _ticks: Task::ready(()),
         };
-        panel.append(t!("flashing.log.ready"), Tone::Muted, Instant::now());
-        if panel.tool_dir.is_none() {
+        panel.append(
+            if phoenix {
+                t!("flashing.log.ready")
+            } else {
+                t!("flashing.native.ready")
+            },
+            Tone::Muted,
+            Instant::now(),
+        );
+        if phoenix && panel.tool_dir.is_none() {
             panel.append(
                 t!("flashing.log.tool_missing"),
                 Tone::Danger,
@@ -294,6 +365,8 @@ impl FlashingPanel {
     fn running(&self) -> bool {
         self.phase.is_waiting()
             || self.is_burning()
+            || self.native_task.is_some()
+            || self.native_scan.is_some()
             || self.source_retry_at.is_some()
             || matches!(
                 self.phase,
@@ -303,6 +376,8 @@ impl FlashingPanel {
 
     fn can_configure(&self) -> bool {
         !self.is_burning()
+            && self.native_task.is_none()
+            && self.native_scan.is_none()
             && self.inspection.is_none()
             && self.phase != Phase::ReadingFirmware
             && !self.is_rebooting()
@@ -310,10 +385,17 @@ impl FlashingPanel {
     }
 
     fn can_choose_tool(&self) -> bool {
-        self.can_configure() && !self.running() && self.run.is_none() && self.retiring.is_none()
+        self.phoenix
+            && self.can_configure()
+            && !self.running()
+            && self.run.is_none()
+            && self.retiring.is_none()
     }
 
     fn supports_mode(&self, mode: EraseMode) -> bool {
+        if !self.phoenix {
+            return true;
+        }
         self.capabilities
             .as_ref()
             .is_none_or(|capabilities| match mode {
@@ -332,7 +414,11 @@ impl FlashingPanel {
     }
 
     fn can_reboot(&self) -> bool {
-        self.listening && self.phase.is_waiting() && !self.is_rebooting()
+        if self.phoenix {
+            self.listening && self.phase.is_waiting() && !self.is_rebooting()
+        } else {
+            !self.running() && !self.is_rebooting()
+        }
     }
 
     pub(crate) fn conflicting_tools_summary(&self) -> String {
@@ -347,11 +433,18 @@ impl FlashingPanel {
             cx.notify();
         }
         match command {
+            FlashingCommand::ChooseToolDirectory
+            | FlashingCommand::OpenToolDirectory
+            | FlashingCommand::KillConflictingTools
+                if !self.phoenix =>
+            {
+                return;
+            }
             FlashingCommand::ChooseToolDirectory => self.choose_tool_directory(cx),
             FlashingCommand::OpenToolDirectory => self.open_tool_directory(),
             FlashingCommand::ChooseFirmware => self.choose_firmware(cx),
             FlashingCommand::SelectFirmwarePath(path)
-                if self.tool_dir.is_some() && self.can_configure() =>
+                if (!self.phoenix || self.tool_dir.is_some()) && self.can_configure() =>
             {
                 self.select_firmware(path, cx);
             }
@@ -383,6 +476,7 @@ impl FlashingPanel {
                 }
                 self.mode = mode;
                 self.partition_mode = false;
+                self.reset_native_auto();
                 self.settings.update(cx, |store, cx| {
                     store.update(
                         |settings| {
@@ -396,6 +490,7 @@ impl FlashingPanel {
             }
             FlashingCommand::SelectPartitionMode if self.can_configure() => {
                 self.partition_mode = true;
+                self.reset_native_auto();
                 self.settings.update(cx, |store, cx| {
                     store.update(|settings| settings.flashing_partition_mode = true, cx)
                 });
@@ -407,6 +502,7 @@ impl FlashingPanel {
                 {
                     self.selected_partitions.insert(index);
                 }
+                self.reset_native_auto();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
@@ -417,6 +513,7 @@ impl FlashingPanel {
                     self.selected_partitions =
                         self.partitions.iter().map(|part| part.index).collect();
                 }
+                self.reset_native_auto();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
@@ -428,11 +525,13 @@ impl FlashingPanel {
                     .filter(|index| !self.selected_partitions.contains(index))
                     .collect();
                 self.selected_partitions = next;
+                self.reset_native_auto();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
             FlashingCommand::ClearPartitions if self.can_configure() => {
                 self.selected_partitions.clear();
+                self.reset_native_auto();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
@@ -445,6 +544,11 @@ impl FlashingPanel {
                 self.split = split;
                 self._split_subscription = subscription;
             }
+            FlashingCommand::InspectFirmwareOffline => {
+                self.start_native_work(NativeWork::Inspect, cx)
+            }
+            FlashingCommand::ExtractFirmware => self.start_native_work(NativeWork::Extract, cx),
+            FlashingCommand::CompareFirmware => self.choose_comparison(cx),
             FlashingCommand::SelectFirmwarePath(_)
             | FlashingCommand::SelectPartitionMode
             | FlashingCommand::TogglePartition(_)
@@ -453,6 +557,574 @@ impl FlashingPanel {
             | FlashingCommand::ClearPartitions => {}
         }
         cx.notify();
+    }
+
+    fn choose_comparison(&mut self, cx: &mut Context<Self>) {
+        if self.phoenix || !self.can_configure() || self.firmware.is_none() {
+            return;
+        }
+        self.picking = true;
+        let picked = super::picker::choose_firmware(self.firmware.clone(), cx);
+        cx.spawn(async move |panel, cx| {
+            let result = picked.await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.picking = false;
+                match result {
+                    Ok(Some(path)) => panel.start_native_work(NativeWork::Compare(path), cx),
+                    Err(error) => panel.append(
+                        t!("flashing.log.pick_failed", error = error),
+                        Tone::Danger,
+                        Instant::now(),
+                    ),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn native_plan(&self) -> Option<NativePlan> {
+        if self.phoenix
+            || !self.can_wait()
+            || self.phase != Phase::Ready
+            || self.capabilities.is_none()
+            || self.run.is_some()
+            || self.retiring.is_some()
+            || !self.supports_mode(self.mode)
+        {
+            return None;
+        }
+        let mode = if self.partition_mode {
+            let names: Vec<String> = self
+                .partitions
+                .iter()
+                .filter(|part| self.selected_partitions.contains(&part.index))
+                .map(|part| part.name.clone())
+                .collect();
+            if names.is_empty() || names.len() != self.selected_partitions.len() {
+                return None;
+            }
+            shellrs_aw::Mode::Selected(names)
+        } else {
+            match self.mode {
+                EraseMode::KeepData => shellrs_aw::Mode::KeepData,
+                EraseMode::EraseLogical => shellrs_aw::Mode::EraseLogical,
+                EraseMode::EraseAll => shellrs_aw::Mode::EraseAll,
+            }
+        };
+        Some(NativePlan {
+            path: self.firmware.clone()?,
+            revision: self.source.revision()?.clone(),
+            mode,
+            ports: Vec::new(),
+        })
+    }
+
+    fn reset_native_auto(&mut self) {
+        self.native_attempted.clear();
+        self.native_scan = None;
+        self.native_scan_plan = None;
+    }
+
+    fn native_auto_ready(&self) -> bool {
+        !self.phoenix
+            && self.native_plan().is_some()
+            && self
+                .fel_devices
+                .iter()
+                .any(|instance| !self.native_attempted.contains(instance))
+    }
+
+    fn begin_auto_native_burn(&mut self, cx: &App) -> bool {
+        if self.closed
+            || self.phoenix
+            || self.picking
+            || self.native_task.is_some()
+            || self.native_scan.is_some()
+            || crate::app_lock::is_locked(cx)
+            || !self.native_auto_ready()
+        {
+            return false;
+        }
+        let Some(plan) = self.native_plan() else {
+            return false;
+        };
+        let scanner = self.native_scanner.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(scanner());
+        });
+        self.native_attempted
+            .extend(self.fel_devices.iter().cloned());
+        self.native_scan = Some(receiver);
+        self.native_scan_plan = Some(plan);
+        true
+    }
+
+    fn poll_native_scan(&mut self, cx: &mut Context<Self>) -> bool {
+        let result = {
+            let Some(receiver) = &self.native_scan else {
+                return false;
+            };
+            match receiver.try_recv() {
+                Ok(result) => result,
+                Err(TryRecvError::Empty) => return false,
+                Err(TryRecvError::Disconnected) => {
+                    Err(t!("flashing.partitions.interrupted").to_string())
+                }
+            }
+        };
+        self.native_scan = None;
+        let Some(mut plan) = self.native_scan_plan.take() else {
+            return true;
+        };
+        if self.closed {
+            return true;
+        }
+        let current = self.native_plan().map(|current| NativePlan {
+            ports: plan.ports.clone(),
+            ..current
+        });
+        if current.as_ref() != Some(&plan) || self.fel_devices.is_empty() {
+            return true;
+        }
+        match result {
+            Ok(ports) if ports.is_empty() => self.append(
+                t!("flashing.native.log.no_device"),
+                Tone::Danger,
+                Instant::now(),
+            ),
+            Ok(ports) if ports.len() > super::model::MAX_DEVICES as usize => {
+                self.append(t!("flashing.native.too_many"), Tone::Danger, Instant::now())
+            }
+            Ok(ports) => {
+                plan.ports = ports;
+                self.start_native_work(NativeWork::Burn(plan), cx);
+            }
+            Err(error) => self.append(
+                t!("flashing.native.log.failed", error = error),
+                Tone::Danger,
+                Instant::now(),
+            ),
+        }
+        true
+    }
+
+    fn start_native_work(&mut self, work: NativeWork, cx: &mut Context<Self>) {
+        if self.closed
+            || self.phoenix
+            || !self.can_configure()
+            || !self.source.ready()
+            || self.source_reload_pending
+        {
+            return;
+        }
+        let Some(path) = self.firmware.clone() else {
+            return;
+        };
+        if matches!(work, NativeWork::Burn(_)) {
+            self.begin_attempt(Instant::now());
+            self.phase = Phase::Burning;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let tx = sender.clone();
+        self.native_work = Some(work.clone());
+        std::thread::spawn(move || {
+            let emit = |text: String, tone: Tone| {
+                let _ = tx.send(NativeWorkEvent::Log(text, tone));
+            };
+            let result = match work {
+                NativeWork::Inspect => (|| -> Result<(), String> {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    emit(
+                        t!("flashing.native.log.inspect_start").to_string(),
+                        Tone::Muted,
+                    );
+                    let firmware = shellrs_aw::Firmware::open(&path)?;
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    let parts = firmware.partitions()?;
+                    let issues = firmware.verify();
+                    if !issues.is_empty() {
+                        return Err(issues.join("; "));
+                    }
+                    emit(
+                        t!(
+                            "flashing.native.log.inspect_ok",
+                            version = format!("{:x}", firmware.version),
+                            entries = firmware.entries().len(),
+                            partitions = parts.len()
+                        )
+                        .to_string(),
+                        Tone::Success,
+                    );
+                    for part in &parts {
+                        if cancel_worker.load(Ordering::Acquire) {
+                            return Err("cancelled".into());
+                        }
+                        emit(
+                            t!(
+                                "flashing.native.log.partition",
+                                name = part.name,
+                                offset = format_bytes(part.offset),
+                                size = format_bytes(part.size)
+                            )
+                            .to_string(),
+                            Tone::Muted,
+                        );
+                    }
+                    Ok(())
+                })(),
+                NativeWork::Compare(other) => (|| -> Result<(), String> {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    let firmware = shellrs_aw::Firmware::open(&path)?;
+                    let other_firmware = shellrs_aw::Firmware::open(&other)?;
+                    let differences =
+                        firmware.compare_cancellable(&other_firmware, &cancel_worker)?;
+                    emit(
+                        t!(
+                            "flashing.native.compared",
+                            count = differences.len(),
+                            path = other.display()
+                        )
+                        .to_string(),
+                        Tone::Normal,
+                    );
+                    for change in differences {
+                        emit(format_partition_change(&change), Tone::Muted);
+                    }
+                    Ok(())
+                })(),
+                NativeWork::Extract => (|| -> Result<(), String> {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    let firmware = shellrs_aw::Firmware::open(&path)?;
+                    let directory = create_extract_directory(&path)?;
+                    emit(
+                        t!(
+                            "flashing.native.log.extract_start",
+                            path = directory.display()
+                        )
+                        .to_string(),
+                        Tone::Muted,
+                    );
+                    firmware.extract_all_cancellable(&directory.join("entries"), &cancel_worker)?;
+                    let parts = firmware.partitions()?;
+                    for part in &parts {
+                        if cancel_worker.load(Ordering::Acquire) {
+                            return Err("cancelled".into());
+                        }
+                        if part.entry.is_some() {
+                            let safe: String = part
+                                .name
+                                .chars()
+                                .map(|ch| {
+                                    if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
+                                        ch
+                                    } else {
+                                        '_'
+                                    }
+                                })
+                                .collect();
+                            firmware.extract_partition_cancellable(
+                                &part.name,
+                                &directory.join("partitions").join(format!("{safe}.img")),
+                                &cancel_worker,
+                            )?;
+                        }
+                    }
+                    emit(
+                        t!("flashing.native.log.extract_ok", path = directory.display())
+                            .to_string(),
+                        Tone::Success,
+                    );
+                    Ok(())
+                })(),
+                NativeWork::Burn(plan) => (|| -> Result<(), String> {
+                    let _lease = super::process::ConsoleLease::acquire()?;
+                    super::tool_conflict::check()?;
+                    let firmware = shellrs_aw::Firmware::open_for_flash(&path)?;
+                    let ports = plan.ports;
+                    if shellrs_aw::scan()? != ports
+                        || source::check_revision(&path, &plan.revision).is_err()
+                    {
+                        return Err(t!("flashing.native.changed").to_string());
+                    }
+                    emit(
+                        t!("flashing.native.log.burn_start", devices = ports.len()).to_string(),
+                        Tone::Normal,
+                    );
+                    let options = shellrs_aw::Options {
+                        mode: plan.mode,
+                        verify: true,
+                        post_action: shellrs_aw::PostAction::Reboot,
+                    };
+                    let mut percentages = vec![None; ports.len()];
+                    let results = shellrs_aw::run_many(
+                        ports.clone(),
+                        &firmware,
+                        &options,
+                        &cancel_worker,
+                        &mut |port, event| {
+                            let Some(index) = ports.iter().position(|target| *target == port)
+                            else {
+                                return;
+                            };
+                            let device = index as u32 + 1;
+                            let label = port_label(&port);
+                            let (text, tone) = match event {
+                                shellrs_aw::Event::Stage(stage) => {
+                                    let text = native_stage(stage).to_string();
+                                    let _ = tx.send(NativeWorkEvent::Progress(
+                                        ParsedLine::DeviceStage {
+                                            device,
+                                            stage: text.clone(),
+                                        },
+                                    ));
+                                    (text, Tone::Muted)
+                                }
+                                shellrs_aw::Event::Partition(name) => {
+                                    let _ = tx.send(NativeWorkEvent::Progress(
+                                        ParsedLine::DeviceStage {
+                                            device,
+                                            stage: name.clone(),
+                                        },
+                                    ));
+                                    (name, Tone::Normal)
+                                }
+                                shellrs_aw::Event::Progress { written, total } => {
+                                    let percent =
+                                        (written.saturating_mul(100) / total.max(1)).min(99) as u8;
+                                    if percentages[index] != Some(percent) {
+                                        percentages[index] = Some(percent);
+                                        let _ = tx.send(NativeWorkEvent::Progress(
+                                            ParsedLine::Progress { device, percent },
+                                        ));
+                                    }
+                                    return;
+                                }
+                                shellrs_aw::Event::Finished(success) => {
+                                    if success {
+                                        let _ = tx.send(NativeWorkEvent::Progress(
+                                            ParsedLine::Progress {
+                                                device,
+                                                percent: 100,
+                                            },
+                                        ));
+                                    }
+                                    let _ = tx.send(NativeWorkEvent::Progress(
+                                        ParsedLine::DeviceFinished { device, success },
+                                    ));
+                                    return;
+                                }
+                                shellrs_aw::Event::Info(text) => (text, Tone::Muted),
+                                shellrs_aw::Event::Warning(text) => (text, Tone::Warning),
+                                shellrs_aw::Event::Error(text) => (text, Tone::Danger),
+                            };
+                            emit(
+                                t!("flashing.native.log.device", port = label, text = text)
+                                    .to_string(),
+                                tone,
+                            );
+                        },
+                    );
+                    let failures: Vec<String> = results
+                        .into_iter()
+                        .filter_map(|(port, result)| {
+                            result
+                                .err()
+                                .map(|error| format!("{}: {error}", port_label(&port)))
+                        })
+                        .collect();
+                    if failures.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(failures.join("; "))
+                    }
+                })(),
+            };
+            let _ = sender.send(NativeWorkEvent::Done(result));
+        });
+        self.native_task = Some(receiver);
+        self.native_cancel = Some(cancel);
+        cx.notify();
+    }
+
+    fn poll_native_work(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(receiver) = &self.native_task {
+            let event = match receiver.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    NativeWorkEvent::Done(Err(t!("flashing.partitions.interrupted").to_string()))
+                }
+            };
+            changed = true;
+            match event {
+                NativeWorkEvent::Progress(parsed) => self.progress.apply_at(parsed, Instant::now()),
+                NativeWorkEvent::Log(text, tone) => {
+                    self.append(text, tone, Instant::now());
+                }
+                NativeWorkEvent::Done(result) => {
+                    self.native_task = None;
+                    self.native_cancel = None;
+                    let burning = matches!(self.native_work.take(), Some(NativeWork::Burn(_)));
+                    if burning {
+                        self.last_duration = self.burn_started.take().map(|start| start.elapsed());
+                        self.last_result = Some(result.is_ok());
+                        self.progress.interrupt_active(Instant::now());
+                        self.phase = Phase::Ready;
+                        self.mark_background_activity();
+                    }
+                    match result {
+                        Ok(()) if burning => self.append(
+                            t!("flashing.native.log.burn_ok").to_string(),
+                            Tone::Success,
+                            Instant::now(),
+                        ),
+                        Ok(()) => {}
+                        Err(error) if error == "cancelled" => self.append(
+                            t!("flashing.native.log.cancelled").to_string(),
+                            Tone::Muted,
+                            Instant::now(),
+                        ),
+                        Err(error) => self.append(
+                            if burning {
+                                t!("flashing.native.log.burn_failed", error = error).to_string()
+                            } else {
+                                t!("flashing.native.log.failed", error = error).to_string()
+                            },
+                            Tone::Danger,
+                            Instant::now(),
+                        ),
+                    }
+                }
+            }
+        }
+        changed
+    }
+
+    fn native_toolbar(&self, cx: &App) -> impl IntoElement {
+        let busy = self.native_task.is_some() || self.native_scan.is_some();
+        let unavailable =
+            !self.can_configure() || !self.source.ready() || self.source_reload_pending;
+        let adb_ready = self.can_reboot();
+        let device_count = self.fel_devices.len();
+        let status = if busy {
+            t!("flashing.native.running")
+        } else if device_count > 0 {
+            t!("flashing.native.devices", count = device_count)
+        } else {
+            t!("flashing.native.hint")
+        };
+        h_flex()
+            .flex_shrink_0()
+            .items_center()
+            .flex_wrap()
+            .gap_3()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(t!("flashing.native.title")),
+            )
+            .child(
+                div()
+                    .id("flashing-native-status")
+                    .test_support()
+                    .aria_label(status.clone())
+                    .text_xs()
+                    .text_color(if !busy && device_count > 0 {
+                        cx.theme().success
+                    } else {
+                        cx.theme().muted_foreground
+                    })
+                    .child(status),
+            )
+            .when(busy, |row| {
+                row.child(
+                    self.command_button(
+                        "flashing-native-stop",
+                        t!("flashing.native.stop"),
+                        FlashingCommand::Stop,
+                        false,
+                    )
+                    .small()
+                    .danger(),
+                )
+            })
+            .child(
+                h_flex()
+                    .ml_auto()
+                    .min_w_0()
+                    .gap_1p5()
+                    .flex_wrap()
+                    .child(
+                        self.command_button(
+                            "flashing-native-inspect",
+                            t!("flashing.native.inspect"),
+                            FlashingCommand::InspectFirmwareOffline,
+                            unavailable,
+                        )
+                        .xsmall()
+                        .outline(),
+                    )
+                    .child(
+                        self.command_button(
+                            "flashing-native-extract",
+                            t!("flashing.native.extract"),
+                            FlashingCommand::ExtractFirmware,
+                            unavailable,
+                        )
+                        .xsmall()
+                        .outline(),
+                    )
+                    .child(
+                        self.command_button(
+                            "flashing-native-compare",
+                            t!("flashing.native.compare"),
+                            FlashingCommand::CompareFirmware,
+                            unavailable,
+                        )
+                        .xsmall()
+                        .outline(),
+                    )
+                    .child(
+                        self.command_button(
+                            "flashing-native-adb",
+                            t!("flashing.native.adb"),
+                            FlashingCommand::StartViaAdb,
+                            !adb_ready,
+                        )
+                        .xsmall()
+                        .outline()
+                        .icon(CatalogIcon::Zap)
+                        .tooltip(t!("flashing.native.adb_tooltip")),
+                    )
+                    .child(self.reset_layout_button()),
+            )
+    }
+
+    fn reset_layout_button(&self) -> Button {
+        self.command_button(
+            "flashing-reset-layout",
+            t!("flashing.layout.reset"),
+            FlashingCommand::ResetLayout,
+            false,
+        )
+        .xsmall()
+        .ghost()
+        .icon(CatalogIcon::RotateCcw)
     }
 
     fn create_split(cx: &mut Context<Self>) -> (Entity<ResizableState>, Subscription) {
@@ -688,7 +1360,7 @@ impl FlashingPanel {
     }
 
     fn choose_firmware(&mut self, cx: &mut Context<Self>) {
-        if self.tool_dir.is_none() || !self.can_configure() {
+        if (self.phoenix && self.tool_dir.is_none()) || !self.can_configure() {
             return;
         }
         let was_waiting = self.phase.is_waiting();
@@ -743,16 +1415,13 @@ impl FlashingPanel {
         self.source_reload_pending = false;
         self.source_retry_at = None;
         self.source_partition_names = None;
+        self.reset_native_auto();
         self.firmware = Some(path.clone());
         self.settings.update(cx, |store, cx| {
             store.update(
                 |settings| {
                     settings.flashing_firmware_path = Some(path.clone());
-                    settings
-                        .flashing_recent_firmwares
-                        .retain(|existing| existing != &path);
                     settings.flashing_recent_firmwares.insert(0, path.clone());
-                    settings.flashing_recent_firmwares.truncate(8);
                 },
                 cx,
             );
@@ -800,7 +1469,7 @@ impl FlashingPanel {
         self.last_duration = None;
         if self.firmware.is_none() {
             self.phase = Phase::NoFirmware;
-        } else if self.can_wait() {
+        } else if self.phoenix && self.can_wait() {
             self.phase = Phase::Waiting;
             self.restart_at = Some(Instant::now());
         } else {
@@ -809,7 +1478,7 @@ impl FlashingPanel {
     }
 
     fn start_wait(&mut self, cx: &mut Context<Self>) {
-        if !self.can_wait() || self.retiring.is_some() {
+        if !self.phoenix || !self.can_wait() || self.retiring.is_some() {
             return;
         }
         let Some(revision) = self.source.revision().cloned() else {
@@ -858,6 +1527,7 @@ impl FlashingPanel {
     }
 
     fn firmware_ready(&mut self, info: FirmwareInfo, cx: &mut Context<Self>) {
+        self.reset_native_auto();
         self.partitions = info.partitions;
         self.partition_error = None;
         self.conflicting_tools.clear();
@@ -934,6 +1604,13 @@ impl FlashingPanel {
         self.receiver = None;
         self.inspection_receiver = None;
         self.adb_trigger = None;
+        if let Some(cancel) = self.native_cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+        self.native_task = None;
+        self.native_work = None;
+        self.native_scan = None;
+        self.native_scan_plan = None;
         self.source_probe = None;
         self.source_reload_pending = false;
         self.source_retry_at = None;
@@ -945,6 +1622,25 @@ impl FlashingPanel {
     }
 
     fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.native_cancel {
+            cancel.store(true, Ordering::Release);
+            self.append(t!("flashing.native.stop"), Tone::Muted, Instant::now());
+            cx.notify();
+            return;
+        }
+        if self.native_scan.take().is_some() {
+            self.native_scan_plan = None;
+            self.native_attempted
+                .extend(self.fel_devices.iter().cloned());
+            self.phase = Phase::Stopped;
+            self.append(
+                t!("flashing.native.log.cancelled"),
+                Tone::Muted,
+                Instant::now(),
+            );
+            cx.notify();
+            return;
+        }
         if !self.running() || self.is_rebooting() {
             return;
         }
@@ -1039,6 +1735,7 @@ impl FlashingPanel {
             && let Some(path) = &self.firmware
         {
             let may_acknowledge = self.run.is_none()
+                && self.native_task.is_none()
                 && self.inspection.is_none()
                 && self.retiring.is_none()
                 && !self.is_rebooting();
@@ -1050,6 +1747,7 @@ impl FlashingPanel {
 
     fn apply_source_reload(&mut self) -> bool {
         if !self.source_reload_pending
+            || self.native_task.is_some()
             || self.progress.has_active()
             || self.is_rebooting()
             || self.phase == Phase::Stopped
@@ -1057,7 +1755,7 @@ impl FlashingPanel {
             return false;
         }
         let phase = if self.source.ready() {
-            if self.tool_dir.is_some() {
+            if !self.phoenix || self.tool_dir.is_some() {
                 Phase::ReadingFirmware
             } else {
                 Phase::NoFirmware
@@ -1121,10 +1819,15 @@ impl FlashingPanel {
             return;
         }
         let mut changed = self.drain_run_events();
+        changed |= self.poll_native_work();
+        changed |= self.poll_native_scan(cx);
         changed |= self.poll_source();
         changed |= self.apply_source_reload();
         #[cfg(windows)]
-        if self.phase != Phase::Stopped && self.firmware.is_some() && self.tool_dir.is_some() {
+        if self.watch_devices
+            && self.phase != Phase::Stopped
+            && (!self.phoenix || (self.firmware.is_some() && self.tool_dir.is_some()))
+        {
             let watch = self
                 .device_watch
                 .get_or_insert_with(super::device_monitor::DeviceWatch::start);
@@ -1185,9 +1888,11 @@ impl FlashingPanel {
             && self.retiring.is_none()
             && self.source.ready()
             && self.source_probe.is_none()
-            && let (Some(tool_dir), Some(firmware)) = (&self.tool_dir, &self.firmware)
+            && self.native_task.is_none()
+            && (!self.phoenix || self.tool_dir.is_some())
+            && let Some(firmware) = &self.firmware
         {
-            let (inspection, receiver) = inspect_firmware(tool_dir, firmware);
+            let (inspection, receiver) = inspect_firmware(self.tool_dir.as_deref(), firmware);
             self.inspection = Some(inspection);
             self.inspection_receiver = Some(receiver);
         }
@@ -1201,12 +1906,21 @@ impl FlashingPanel {
                         Err(error) => {
                             let repeated = self.partition_error.as_ref() == Some(&error);
                             self.partition_error = Some(error.clone());
-                            self.refresh_conflicts();
+                            if self.phoenix {
+                                self.refresh_conflicts();
+                            }
                             self.phase = Phase::Failed;
-                            self.source_retry_at = Some(Instant::now() + Duration::from_secs(5));
+                            if self.phoenix {
+                                self.source_retry_at =
+                                    Some(Instant::now() + Duration::from_secs(5));
+                            }
                             if !repeated {
                                 self.append(
-                                    t!("flashing.partitions.failed", error = error),
+                                    if self.phoenix {
+                                        t!("flashing.partitions.failed", error = error)
+                                    } else {
+                                        t!("flashing.native.log.failed", error = error)
+                                    },
                                     Tone::Danger,
                                     Instant::now(),
                                 );
@@ -1265,7 +1979,8 @@ impl FlashingPanel {
                 self.adb_run = None;
             }
         }
-        if let Some(at) = self.restart_at
+        if self.phoenix
+            && let Some(at) = self.restart_at
             && Instant::now() >= at
             && self.retiring.is_none()
             && !self.picking
@@ -1284,6 +1999,7 @@ impl FlashingPanel {
                 changed = true;
             }
         }
+        changed |= self.begin_auto_native_burn(cx);
         if changed {
             cx.notify();
         }
@@ -1297,6 +2013,8 @@ impl FlashingPanel {
                     .iter()
                     .any(|instance| !self.fel_devices.contains(instance));
                 self.fel_devices = devices;
+                self.native_attempted
+                    .retain(|instance| self.fel_devices.contains(instance));
                 if arrived {
                     self.fel_arrived(at);
                 } else if self.fel_devices.is_empty()
@@ -1315,11 +2033,15 @@ impl FlashingPanel {
                     if self.fel_devices.insert(instance) {
                         self.fel_arrived(at);
                     }
-                } else if self.fel_devices.remove(&instance)
-                    && self.fel_devices.is_empty()
-                    && matches!(self.phase, Phase::Preparing | Phase::Unclaimed)
-                {
-                    self.device_lost_at = Some(at);
+                } else {
+                    let removed = self.fel_devices.remove(&instance);
+                    self.native_attempted.remove(&instance);
+                    if removed
+                        && self.fel_devices.is_empty()
+                        && matches!(self.phase, Phase::Preparing | Phase::Unclaimed)
+                    {
+                        self.device_lost_at = Some(at);
+                    }
                 }
             }
             #[cfg(windows)]
@@ -1540,7 +2262,9 @@ impl FlashingPanel {
     }
 
     fn matches_log_filter(&self, line: &LogLine) -> bool {
-        if self.log_errors_only && !matches!(line.tone, Tone::Danger | Tone::Success) {
+        if self.log_errors_only
+            && !matches!(line.tone, Tone::Danger | Tone::Warning | Tone::Success)
+        {
             return false;
         }
         if !self.log_filter.is_empty() && !line.text.to_lowercase().contains(&self.log_filter) {
@@ -1632,6 +2356,17 @@ impl FlashingPanel {
     }
 
     fn phase_hint(&self) -> SharedString {
+        if self.native_auto_ready() {
+            return t!("flashing.native.review");
+        }
+        if !self.phoenix
+            && matches!(
+                self.phase,
+                Phase::Ready | Phase::NoFirmware | Phase::Stopped | Phase::Failed
+            )
+        {
+            return t!("flashing.native.ready");
+        }
         if self.fel_waiting_for_firmware()
             && !matches!(
                 self.source.observation(),
@@ -1666,7 +2401,8 @@ impl FlashingPanel {
     }
 
     fn fel_waiting_for_firmware(&self) -> bool {
-        !self.fel_devices.is_empty()
+        self.phoenix
+            && !self.fel_devices.is_empty()
             && (matches!(
                 self.phase,
                 Phase::ReadingFirmware | Phase::FirmwareMissing | Phase::FirmwareUpdating
@@ -1710,7 +2446,7 @@ impl FlashingPanel {
         let adb_ready = self.can_reboot();
         let busy = self.running();
         let configurable = self.can_configure();
-        let can_pick_firmware = self.tool_dir.is_some() && configurable;
+        let can_pick_firmware = (!self.phoenix || self.tool_dir.is_some()) && configurable;
         let current_firmware = self.firmware.clone();
         let recent_dispatch = self.dispatch.clone();
         h_flex()
@@ -1744,6 +2480,7 @@ impl FlashingPanel {
                                 .label(t!("flashing.recent"))
                                 .disabled(!can_pick_firmware)
                                 .dropdown_menu(move |mut menu, _, _| {
+                                    menu = menu.scrollable(true);
                                     for path in &items {
                                         let label = path
                                             .file_name()
@@ -1802,44 +2539,46 @@ impl FlashingPanel {
                         )
                     }),
             )
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .child(
-                        self.command_button(
-                            "flashing-start",
-                            t!("flashing.start"),
-                            FlashingCommand::StartViaAdb,
-                            !adb_ready,
-                        )
-                        .icon(CatalogIcon::Zap)
-                        .map(|button| {
-                            if adb_ready {
-                                button.primary()
-                            } else {
-                                button.outline()
-                            }
-                        })
-                        .tooltip(if adb_ready {
-                            t!("flashing.start_tooltip")
-                        } else {
-                            t!("flashing.start_unavailable")
-                        }),
-                    )
-                    .when(busy, |row| {
-                        row.child(
+            .when(self.phoenix, |row| {
+                row.child(
+                    h_flex()
+                        .gap_2()
+                        .items_center()
+                        .child(
                             self.command_button(
-                                "flashing-stop",
-                                t!("flashing.stop"),
-                                FlashingCommand::Stop,
-                                self.is_rebooting(),
+                                "flashing-start",
+                                t!("flashing.start"),
+                                FlashingCommand::StartViaAdb,
+                                !adb_ready,
                             )
-                            .danger()
-                            .icon(CatalogIcon::Square),
+                            .icon(CatalogIcon::Zap)
+                            .map(|button| {
+                                if adb_ready {
+                                    button.primary()
+                                } else {
+                                    button.outline()
+                                }
+                            })
+                            .tooltip(if adb_ready {
+                                t!("flashing.start_tooltip")
+                            } else {
+                                t!("flashing.start_unavailable")
+                            }),
                         )
-                    }),
-            )
+                        .when(busy, |row| {
+                            row.child(
+                                self.command_button(
+                                    "flashing-stop",
+                                    t!("flashing.stop"),
+                                    FlashingCommand::Stop,
+                                    self.is_rebooting(),
+                                )
+                                .danger()
+                                .icon(CatalogIcon::Square),
+                            )
+                        }),
+                )
+            })
     }
 
     fn mode_card(&self, cx: &App) -> impl IntoElement {
@@ -2380,7 +3119,11 @@ impl FlashingPanel {
                     div()
                         .text_xs()
                         .text_color(cx.theme().warning)
-                        .child(t!("flashing.partitions.hint")),
+                        .child(if self.phoenix {
+                            t!("flashing.partitions.hint")
+                        } else {
+                            t!("flashing.native.selection")
+                        }),
                 )
             })
     }
@@ -2989,7 +3732,7 @@ impl Render for FlashingPanel {
             )
         };
         let log_width = saved_log_width.unwrap_or(DEFAULT_LOG_WIDTH);
-        let can_pick_firmware = tool_ready && self.can_configure();
+        let can_pick_firmware = (!self.phoenix || tool_ready) && self.can_configure();
         let drop_dispatch = self.dispatch.clone();
         let conflicts_summary = self.conflicting_tools_summary();
         let has_conflicts = !self.conflicting_tools.is_empty();
@@ -3055,7 +3798,8 @@ impl Render for FlashingPanel {
                     );
                 }
             })
-            .child(
+            .when(!self.phoenix, |panel| panel.child(self.native_toolbar(cx)))
+            .when(self.phoenix, |panel| panel.child(
                 h_flex()
                     .gap_2()
                     .items_center()
@@ -3138,20 +3882,10 @@ impl Render for FlashingPanel {
                                 .outline()
                                 .icon(CatalogIcon::FolderRoot),
                             )
-                            .child(
-                                self.command_button(
-                                    "flashing-reset-layout",
-                                    t!("flashing.layout.reset"),
-                                    FlashingCommand::ResetLayout,
-                                    false,
-                                )
-                                .xsmall()
-                                .ghost()
-                                .icon(CatalogIcon::RotateCcw),
-                            ),
+                            .child(self.reset_layout_button()),
                     ),
-            )
-            .when(has_conflicts, |panel| {
+            ))
+            .when(self.phoenix && has_conflicts, |panel| {
                 panel.child(
                     h_flex()
                         .gap_3()
@@ -3397,6 +4131,114 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn create_extract_directory(firmware: &std::path::Path) -> Result<PathBuf, String> {
+    let stem = firmware
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .filter(|stem| !stem.is_empty())
+        .unwrap_or("firmware");
+    let primary_parent = firmware
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    match try_create_unique_extract_dir(primary_parent, stem) {
+        Ok(dir) => Ok(dir),
+        Err(primary_error) => {
+            if let Some(fallback_parent) = dirs::download_dir().or_else(dirs::desktop_dir)
+                && fallback_parent != primary_parent
+                && let Ok(dir) = try_create_unique_extract_dir(&fallback_parent, stem)
+            {
+                return Ok(dir);
+            }
+            Err(primary_error)
+        }
+    }
+}
+
+fn try_create_unique_extract_dir(parent: &std::path::Path, stem: &str) -> Result<PathBuf, String> {
+    for suffix in 1usize..=999 {
+        let name = if suffix == 1 {
+            format!("{stem}_unpacked")
+        } else {
+            format!("{stem}_unpacked_{suffix}")
+        };
+        let candidate = parent.join(name);
+        match std::fs::create_dir(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(format!("{}: {error}", candidate.display())),
+        }
+    }
+    Err(format!(
+        "{}: too many existing extract folders",
+        parent.display()
+    ))
+}
+
+fn short_hash(hash: &str) -> &str {
+    if hash.len() > 12 { &hash[..12] } else { hash }
+}
+
+fn format_partition_summary((offset, size, hash): &(u64, u64, String)) -> String {
+    format!(
+        "{} / {} / {}",
+        format_bytes(*offset),
+        format_bytes(*size),
+        short_hash(hash)
+    )
+}
+
+fn format_partition_change(change: &shellrs_aw::PartitionChange) -> String {
+    match (&change.before, &change.after) {
+        (None, Some((offset, size, hash))) => t!(
+            "flashing.native.log.compare_added",
+            name = change.name,
+            offset = format_bytes(*offset),
+            size = format_bytes(*size),
+            hash = short_hash(hash)
+        )
+        .to_string(),
+        (Some((offset, size, hash)), None) => t!(
+            "flashing.native.log.compare_removed",
+            name = change.name,
+            offset = format_bytes(*offset),
+            size = format_bytes(*size),
+            hash = short_hash(hash)
+        )
+        .to_string(),
+        (Some(before), Some(after)) => t!(
+            "flashing.native.log.compare_changed",
+            name = change.name,
+            before = format_partition_summary(before),
+            after = format_partition_summary(after)
+        )
+        .to_string(),
+        (None, None) => change.name.clone(),
+    }
+}
+
+fn port_label(port: &shellrs_aw::Port) -> String {
+    String::from_utf8_lossy(&port.path).into_owned()
+}
+
+fn native_stage(stage: shellrs_aw::Stage) -> SharedString {
+    use shellrs_aw::Stage;
+    match stage {
+        Stage::Detect => t!("flashing.native.detect"),
+        Stage::DramInit => t!("flashing.native.dram"),
+        Stage::LoadUboot => t!("flashing.native.uboot"),
+        Stage::WaitFes => t!("flashing.native.fes"),
+        Stage::Query => t!("flashing.native.query"),
+        Stage::Erase => t!("flashing.native.erase"),
+        Stage::WriteMbr => t!("flashing.native.mbr"),
+        Stage::WritePartitions => t!("flashing.native.partitions"),
+        Stage::WriteBoot => t!("flashing.native.boot"),
+        Stage::Verify => t!("flashing.native.verify"),
+        Stage::Reboot => t!("flashing.native.reboot"),
+        Stage::Done => t!("flashing.native.log.burn_ok"),
+    }
+}
+
 fn tab_menu(
     menu: PopupMenu,
     group: Option<WeakEntity<TabGroup>>,
@@ -3447,6 +4289,17 @@ mod tests {
     use super::{FlashingPanel, Phase, RunEvent};
 
     struct FlashingTitle(Entity<FlashingPanel>);
+
+    fn phoenix_settings(cx: &mut TestAppContext) -> Entity<crate::settings::SettingsStore> {
+        cx.new(|_| {
+            let mut store = crate::settings::SettingsStore::in_memory();
+            store
+                .update_unnotified(|settings| settings.flashing_phoenix_console = true)
+                .unwrap()
+                .unwrap();
+            store
+        })
+    }
 
     impl Render for FlashingTitle {
         fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -3680,7 +4533,7 @@ mod tests {
                 })
         };
         let first_timestamp = timestamp(1_700_000_000);
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let settings = phoenix_settings(cx);
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
         let (run, stopped) = super::Run::test_run();
         let at = Instant::now();
@@ -3837,7 +4690,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let firmware = folder.path().join("board.img");
         std::fs::write(&firmware, b"new image").unwrap();
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let settings = phoenix_settings(cx);
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
         let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
             Root::new(panel.clone(), window, cx)
@@ -4547,7 +5400,7 @@ mod tests {
     fn partitions_remain_editable_while_waiting_and_lock_only_during_writes(
         cx: &mut TestAppContext,
     ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let settings = phoenix_settings(cx);
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
         panel.update(cx, |panel, cx| {
             panel.partition_mode = true;
@@ -4603,7 +5456,7 @@ mod tests {
 
     #[gpui_kit::test]
     fn waiting_allows_mode_changes_but_unsupported_erase_is_rejected(cx: &mut TestAppContext) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let settings = phoenix_settings(cx);
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
         panel.update(cx, |panel, cx| {
             panel.firmware = Some(std::path::PathBuf::from("firmware.img"));
@@ -4651,7 +5504,7 @@ mod tests {
     fn changing_configuration_discards_old_events_and_drains_write_events_first(
         cx: &mut TestAppContext,
     ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let settings = phoenix_settings(cx);
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
         panel.update(cx, |panel, cx| {
             panel.phase = Phase::Waiting;
@@ -4690,7 +5543,7 @@ mod tests {
     fn replacing_firmware_clears_partitions_and_saves_a_compatible_erase_mode(
         cx: &mut TestAppContext,
     ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let settings = phoenix_settings(cx);
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("replacement.img");
@@ -4738,7 +5591,7 @@ mod tests {
         std::fs::create_dir(&tools).unwrap();
         std::fs::write(tools.join("PhoenixConsole.exe"), []).unwrap();
         std::fs::write(tools.join("adb.exe"), []).unwrap();
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let settings = phoenix_settings(cx);
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
         panel.update(cx, |panel, cx| {
             panel.select_firmware(firmware.clone(), cx);
@@ -4760,6 +5613,37 @@ mod tests {
             assert!(panel.inspection.is_none());
             assert!(panel.run.is_none());
             assert!(panel.burn_started.is_none());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn recent_firmwares_follow_the_configured_limit_without_losing_the_current_image(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
+        settings.update(cx, |store, cx| {
+            store.update(|settings| settings.flashing_recent_limit = Some(10), cx);
+        });
+        panel.update(cx, |panel, cx| {
+            for index in 0..11 {
+                panel.select_firmware(folder.path().join(format!("{index}.img")), cx);
+            }
+            let recent = settings.read(cx).settings().flashing_recent_firmwares;
+            assert_eq!(recent.len(), 10);
+            assert_eq!(recent[0], folder.path().join("10.img"));
+            assert_eq!(recent[9], folder.path().join("1.img"));
+        });
+        settings.update(cx, |store, cx| {
+            store.update(|settings| settings.flashing_recent_limit = Some(0), cx);
+        });
+        panel.update(cx, |panel, cx| {
+            let current = folder.path().join("current.img");
+            panel.select_firmware(current.clone(), cx);
+            let saved = settings.read(cx).settings();
+            assert!(saved.flashing_recent_firmwares.is_empty());
+            assert_eq!(saved.flashing_firmware_path, Some(current));
         });
     }
 
@@ -4970,5 +5854,143 @@ mod tests {
         let resolved = super::recent_firmware_tooltip(rel);
         assert!(std::path::Path::new(resolved.as_ref()).is_absolute());
         assert!(resolved.ends_with("demo.img"));
+    }
+
+    #[gpui_kit::test]
+    fn native_mode_allows_full_erase_without_usbtool_and_keeps_fel_passive(
+        cx: &mut TestAppContext,
+    ) {
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.firmware = Some(std::path::PathBuf::from("board.img"));
+            panel.phase = Phase::Ready;
+            panel.capabilities = Some(super::FirmwareCapabilities {
+                plugin_product_version: None,
+            });
+            assert!(panel.supports_mode(super::EraseMode::EraseAll));
+            panel.command(
+                super::FlashingCommand::SetMode(super::EraseMode::EraseAll),
+                cx,
+            );
+            assert_eq!(panel.mode, super::EraseMode::EraseAll);
+            // FEL arrival updates device count without switching native mode to Phoenix Preparing.
+            panel.handle_event(usb_event(Instant::now(), true));
+            assert_eq!(panel.fel_devices.len(), 1);
+            assert_eq!(panel.phase, Phase::Ready);
+            // Warnings stay visible under errors-only log filtering.
+            panel.append(
+                "unverified write warning",
+                super::Tone::Warning,
+                Instant::now(),
+            );
+            panel.command(super::FlashingCommand::ToggleLogErrorsOnly, cx);
+            assert!(panel.log_text().contains("unverified write warning"));
+        });
+    }
+
+    #[gpui_kit::test]
+    fn native_mode_flashes_automatically_once_per_connection(cx: &mut TestAppContext) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("automatic.img");
+        std::fs::write(&path, b"not a full image").unwrap();
+        let scans = Arc::new(AtomicUsize::new(0));
+        let counted = scans.clone();
+        let scanner: crate::flashing::NativeScanner = Arc::new(move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+            Ok(vec![shellrs_aw::Port {
+                bus: 0,
+                path: b"test-port".to_vec(),
+            }])
+        });
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(cx.focus_handle(), settings, scanner, false, cx)
+        });
+        let at = Instant::now();
+        panel.update(cx, |panel, cx| {
+            panel.firmware = Some(path);
+            panel.phase = Phase::Ready;
+            panel.capabilities = Some(super::FirmwareCapabilities {
+                plugin_product_version: None,
+            });
+            panel.update_source(super::source::observe(panel.firmware.as_ref().unwrap()), at);
+            panel.handle_event(usb_event(at, true));
+            assert!(panel.native_auto_ready());
+            assert_eq!(panel.phase_hint(), "检测到 FEL/FES 设备，即将自动烧录。");
+            for _ in 0..200 {
+                panel.tick(cx);
+                if panel.native_task.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(scans.load(Ordering::SeqCst), 1);
+            assert_eq!(panel.phase, Phase::Burning);
+            assert!(panel.native_task.is_some());
+            assert!(panel.burn_started.is_some());
+            assert!(!panel.begin_auto_native_burn(cx));
+            for _ in 0..200 {
+                panel.tick(cx);
+                if panel.native_task.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(panel.phase, Phase::Ready);
+            assert_eq!(panel.last_result, Some(false));
+            assert!(!panel.begin_auto_native_burn(cx));
+            panel.tick(cx);
+            assert_eq!(scans.load(Ordering::SeqCst), 1);
+
+            panel.handle_event(usb_event(Instant::now(), false));
+            panel.handle_event(usb_event(Instant::now(), true));
+            for _ in 0..200 {
+                panel.tick(cx);
+                if panel.native_task.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(scans.load(Ordering::SeqCst), 2);
+            assert_eq!(panel.phase, Phase::Burning);
+            panel.stop(cx);
+            assert!(!panel.begin_auto_native_burn(cx));
+            assert_eq!(scans.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[test]
+    fn extract_directory_auto_numbers_and_compare_formats_human_readable_diffs() {
+        let folder = tempfile::tempdir().unwrap();
+        let img = folder.path().join("a133.img");
+        let first = super::create_extract_directory(&img).unwrap();
+        let second = super::create_extract_directory(&img).unwrap();
+        assert_eq!(first, folder.path().join("a133_unpacked"));
+        assert_eq!(second, folder.path().join("a133_unpacked_2"));
+
+        let added = super::format_partition_change(&shellrs_aw::PartitionChange {
+            name: "boot".into(),
+            before: None,
+            after: Some((0, 1024, "abcdef0123456789".into())),
+        });
+        assert!(added.contains("boot"));
+        assert!(added.contains("abcdef012345"));
+        assert!(!added.contains("Some("));
+
+        let changed = super::format_partition_change(&shellrs_aw::PartitionChange {
+            name: "rootfs".into(),
+            before: Some((1024, 4096, "111111111111aaaa".into())),
+            after: Some((1024, 8192, "222222222222bbbb".into())),
+        });
+        assert!(changed.contains("rootfs"));
+        assert!(changed.contains("111111111111"));
+        assert!(changed.contains("222222222222"));
+        assert!(!changed.contains("Some("));
     }
 }

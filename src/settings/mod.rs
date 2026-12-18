@@ -15,6 +15,7 @@ mod store;
 mod sync_page;
 mod terminal_tab_appearance;
 mod terminal_themes;
+mod title_bar;
 mod translation_page;
 
 pub use apply::apply;
@@ -29,3 +30,4 @@ pub use model::{
 pub use model::{BackgroundImageSettings, DEFAULT_BACKGROUND_OPACITY, TerminalBackgroundSettings};
 pub use settings_panel::{SettingsPanel, SettingsPanelEvent};
 pub use store::{SettingsProblem, SettingsStore, SettingsStoreEvent};
+pub use title_bar::{TitleBarDrop, TitleBarItem, TitleBarSettings};

@@ -9039,7 +9039,7 @@ dependencies = [
 
 [[package]]
 name = "shellrs"
-version = "0.1.26-beta-1"
+version = "0.1.26-beta-2"
 dependencies = [
  "alacritty_terminal",
  "anyhow",
@@ -9083,6 +9083,7 @@ dependencies = [
  "serial2",
  "sha2 0.10.9",
  "shellrs-assistant",
+ "shellrs-aw",
  "shellrs-cli",
  "shellrs-hosts",
  "shellrs-lan",
@@ -9133,8 +9134,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "shellrs-aw"
+version = "0.1.0"
+dependencies = [
+ "crc32fast",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "shellrs-cli"
-version = "0.1.26-beta-1"
+version = "0.1.26-beta-2"
 dependencies = [
  "anyhow",
  "clap",

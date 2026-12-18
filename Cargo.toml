@@ -1,6 +1,6 @@
 [package]
 name = "shellrs"
-version = "0.1.26-beta-1"
+version = "0.1.26-beta-2"
 edition = "2024"
 publish = false
 description = "SSH client and host manager: terminal, SFTP, port forwarding"
@@ -27,6 +27,7 @@ path = "src/bin/shelllf-cli.rs"
 # The mobile apps' bindings build only when asked for (`-p shellrs-mobile`):
 # their generator and its dependencies are no use to the desktop app.
 members = [
+    "crates/shellrs-aw",
     "crates/shellrs-sync",
     "crates/shellrs-ssh",
     "crates/shellrs-hosts",
@@ -36,10 +37,11 @@ members = [
     "crates/shellrs-cli",
     "crates/shellrs-translate",
 ]
-default-members = [".", "crates/shellrs-sync", "crates/shellrs-ssh", "crates/shellrs-hosts", "crates/shellrs-lan", "crates/shellrs-assistant", "crates/shellrs-translate"]
+default-members = [".", "crates/shellrs-aw", "crates/shellrs-sync", "crates/shellrs-ssh", "crates/shellrs-hosts", "crates/shellrs-lan", "crates/shellrs-assistant", "crates/shellrs-translate"]
 resolver = "3"
 
 [dependencies]
+shellrs-aw = { path = "crates/shellrs-aw" }
 shellrs-translate = { path = "crates/shellrs-translate" }
 tempfile = "3"
 gpui-kit = { version = "0.11.0", features = [

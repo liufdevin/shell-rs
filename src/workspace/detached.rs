@@ -308,7 +308,7 @@ impl Workspace {
         cx.notify();
     }
 
-    fn transfer_out<PanelType: Panel>(
+    pub(super) fn transfer_out<PanelType: Panel>(
         &self,
         panel: Entity<PanelType>,
         area: &Entity<gpui_kit::component::dock::DockArea>,

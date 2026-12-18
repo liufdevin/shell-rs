@@ -570,6 +570,13 @@ impl TerminalTransport for CommandTerminal {
         while let Ok(command) = commands.recv() {
             match command {
                 TerminalTransportCommand::Shutdown => break,
+                TerminalTransportCommand::ResumeCommandPrompt(message) if connecting => {
+                    connecting = false;
+                    previous_cr = false;
+                    let mut output = format!("\x1b[2m[{message}]\x1b[0m\r\n").into_bytes();
+                    output.extend_from_slice(PROMPT);
+                    send_event(&events, TerminalTransportEvent::Output(output));
+                }
                 TerminalTransportCommand::Write(bytes) if !connecting => {
                     for byte in bytes {
                         if !escape.is_empty() {

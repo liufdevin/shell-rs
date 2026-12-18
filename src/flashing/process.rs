@@ -160,7 +160,7 @@ fn clear_partition_config(tool_dir: &Path) -> Result<(), String> {
 }
 
 pub(super) fn inspect_firmware(
-    tool_dir: &Path,
+    tool_dir: Option<&Path>,
     firmware: &Path,
 ) -> (Run, Receiver<Result<FirmwareInfo, String>>) {
     let stop = Arc::new(AtomicBool::new(false));
@@ -169,18 +169,39 @@ pub(super) fn inspect_firmware(
         stop: stop.clone(),
         finished: finished.clone(),
     };
-    let tool_dir = tool_dir.to_path_buf();
+    let tool_dir = tool_dir.map(Path::to_path_buf);
     let firmware = firmware.to_path_buf();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
         let _completion = RunCompletion(finished);
-        let result = read_partitions(&tool_dir, &firmware, &stop).map(|partitions| FirmwareInfo {
+        let result = match tool_dir {
+            Some(directory) => read_partitions(&directory, &firmware, &stop),
+            None => native_partitions(&firmware),
+        }
+        .map(|partitions| FirmwareInfo {
             partitions,
             capabilities: read_capabilities(&firmware),
         });
         let _ = sender.send(result);
     });
     (run, receiver)
+}
+
+fn native_partitions(path: &Path) -> Result<Vec<FirmwarePartition>, String> {
+    let image = shellrs_aw::Firmware::open(path)?;
+    let issues = image.verify();
+    if !issues.is_empty() {
+        return Err(issues.join("; "));
+    }
+    Ok(image
+        .partitions()?
+        .into_iter()
+        .filter(|part| part.entry.is_some())
+        .map(|part| FirmwarePartition {
+            index: part.index,
+            name: part.name,
+        })
+        .collect())
 }
 
 pub(super) struct FirmwareInfo {

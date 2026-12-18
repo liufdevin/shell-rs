@@ -9,7 +9,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::*;
 
-use crate::app::{AllowLegacyAlgorithms, AllowLegacyAlgorithmsInExplorer};
+use crate::app::{
+    AllowLegacyAlgorithms, AllowLegacyAlgorithmsForCommand, AllowLegacyAlgorithmsInExplorer,
+};
 use crate::explorer::ExplorerId;
 use crate::host::HostId;
 use crate::i18n::t;
@@ -48,13 +50,25 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let name = match tab {
+        let (name, action): (_, Box<dyn Action>) = match tab {
             LegacyTab::Terminal(id) => match self.terminals.get(&id) {
-                Some(panel) => panel.read(cx).host().name.clone(),
+                Some(panel) => {
+                    let host = panel.read(cx).host();
+                    let action: Box<dyn Action> =
+                        if self.pending_command_terminals.contains_key(&id) {
+                            Box::new(AllowLegacyAlgorithmsForCommand((id, host.draft())))
+                        } else {
+                            Box::new(AllowLegacyAlgorithms(id))
+                        };
+                    (host.name.clone(), action)
+                }
                 None => return,
             },
             LegacyTab::Explorer(id) => match self.explorers.get(&id) {
-                Some(panel) => panel.read(cx).host().name.clone(),
+                Some(panel) => (
+                    panel.read(cx).host().name.clone(),
+                    Box::new(AllowLegacyAlgorithmsInExplorer(id)),
+                ),
                 None => return,
             },
         };
@@ -65,19 +79,13 @@ impl Workspace {
                 .title(t!("workspace.legacy_algorithms.title"))
                 .action(move |_, _, _| {
                     let dispatch = dispatch.clone();
+                    let action = action.boxed_clone();
                     Button::new("allow-legacy-algorithms")
                         .outline()
                         .small()
                         .label(t!("workspace.legacy_algorithms.allow"))
-                        .on_click(move |_, window, cx| match tab {
-                            LegacyTab::Terminal(id) => {
-                                dispatch.dispatch_action(&AllowLegacyAlgorithms(id), window, cx)
-                            }
-                            LegacyTab::Explorer(id) => dispatch.dispatch_action(
-                                &AllowLegacyAlgorithmsInExplorer(id),
-                                window,
-                                cx,
-                            ),
+                        .on_click(move |_, window, cx| {
+                            dispatch.dispatch_action(action.as_ref(), window, cx)
                         })
                 }),
             cx,
@@ -115,6 +123,24 @@ impl Workspace {
         panel.update(cx, |panel, cx| {
             panel.reconnect_allowing_legacy_algorithms(window, cx)
         });
+    }
+
+    pub(super) fn on_allow_legacy_algorithms_for_command(
+        &mut self,
+        action: &AllowLegacyAlgorithmsForCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (terminal, draft) = &action.0;
+        if self.terminals.contains_key(terminal) {
+            self.on_allow_legacy_algorithms(&AllowLegacyAlgorithms(*terminal), window, cx);
+            return;
+        }
+        let host = self.store.update(cx, |store, cx| {
+            store.insert_temporary(draft.clone(), None, cx)
+        });
+        self.allow_legacy_algorithms(LegacyTab::Terminal(*terminal), host, window, cx);
+        self.connect_host(host, window, cx);
     }
 
     /// An SFTP tab's login is its engine's for good: a new tab takes its

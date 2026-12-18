@@ -1297,6 +1297,7 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     }
     if cfg!(windows) {
         let store = panel.store.clone();
+        let phoenix_store = panel.store.clone();
         let driver = panel.flashing_driver_check.read(cx);
         let checking = driver.is_checking();
         groups.push(
@@ -1321,6 +1322,12 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                 .description(t!("flashing.settings.description"))
                 .keywords(keywords(t!("flashing.title"))),
                 SettingItem::new(
+                    t!("flashing.settings.recent_limit"),
+                    flashing_recent_limit_field(&panel.store),
+                )
+                .description(t!("flashing.settings.recent_limit_description"))
+                .keywords(keywords(t!("flashing.title"))),
+                SettingItem::new(
                     t!("flashing.driver.title"),
                     SettingField::render(move |options, _, _| {
                         Button::new("flashing-driver-check")
@@ -1340,6 +1347,27 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                 )
                 .description(driver.message())
                 .keywords(keywords(t!("flashing.driver.title"))),
+                SettingItem::new(
+                    t!("flashing.settings.phoenix"),
+                    SettingField::render(move |options, _, cx| {
+                        let enabled = phoenix_store.read(cx).settings().flashing_phoenix_console;
+                        let writer = phoenix_store.clone();
+                        Switch::new("flashing-phoenix-console")
+                            .with_size(options.size())
+                            .accessibility_label(t!("flashing.settings.phoenix"))
+                            .checked(enabled)
+                            .on_change(move |enabled, _, cx| {
+                                writer.update(cx, |store, cx| {
+                                    store.update(
+                                        |settings| settings.flashing_phoenix_console = *enabled,
+                                        cx,
+                                    )
+                                });
+                            })
+                    }),
+                )
+                .description(t!("flashing.settings.phoenix_description"))
+                .keywords(keywords(t!("flashing.settings.phoenix"))),
             ]),
         );
     }
@@ -1986,22 +2014,51 @@ fn font_size_field(
     .default_value(default.to_string())
 }
 
-/// 最大同时传输数量, a dropdown of whole numbers as the font size's is.
-fn parallel_transfers_field(store: &Entity<SettingsStore>) -> SettingField<SharedString> {
-    let options = PARALLEL_TRANSFERS_RANGE
+fn count_options(
+    range: std::ops::RangeInclusive<usize>,
+    default: usize,
+) -> Vec<(SharedString, SharedString)> {
+    range
         .map(|count| {
             let key = SharedString::from(count.to_string());
-            let label = if count == DEFAULT_PARALLEL_TRANSFERS {
+            let label = if count == default {
                 t!("settings.default_option", value = count)
             } else {
                 key.clone()
             };
             (key, label)
         })
-        .collect();
+        .collect()
+}
+
+fn flashing_recent_limit_field(store: &Entity<SettingsStore>) -> SettingField<SharedString> {
+    let default = AppSettings::DEFAULT_FLASHING_RECENT_LIMIT;
+    let (reader, writer) = (store.clone(), store.clone());
+    SettingField::scrollable_dropdown(
+        count_options(0..=AppSettings::MAX_FLASHING_RECENT_LIMIT, default),
+        move |cx| {
+            reader
+                .read(cx)
+                .settings()
+                .flashing_recent_limit()
+                .to_string()
+                .into()
+        },
+        move |count: SharedString, cx| {
+            if let Ok(count) = count.parse::<usize>() {
+                writer.update(cx, |store, cx| {
+                    store.update(|settings| settings.flashing_recent_limit = Some(count), cx)
+                });
+            }
+        },
+    )
+    .default_value(default.to_string())
+}
+
+fn parallel_transfers_field(store: &Entity<SettingsStore>) -> SettingField<SharedString> {
     let (reader, writer) = (store.clone(), store.clone());
     SettingField::dropdown(
-        options,
+        count_options(PARALLEL_TRANSFERS_RANGE, DEFAULT_PARALLEL_TRANSFERS),
         move |cx| {
             reader
                 .read(cx)

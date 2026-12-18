@@ -961,6 +961,10 @@ impl TerminalView {
         self.cancel_action = Some(Box::new(cancel));
     }
 
+    pub(crate) fn resume_command_prompt(&self, message: String, cx: &App) {
+        self.engine.read(cx).resume_command_prompt(message);
+    }
+
     pub fn restart(&mut self, cx: &mut Context<Self>) {
         self.reset_interaction();
         self.engine.update(cx, |engine, cx| engine.restart(cx));

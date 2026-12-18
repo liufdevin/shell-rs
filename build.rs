@@ -4,7 +4,7 @@
 
 fn main() {
     let display_version = match env!("CARGO_PKG_VERSION") {
-        "0.1.26-beta-1" => "01.26-beta-1",
+        "0.1.26-beta-2" => "01.26-beta-2",
         version => version,
     };
     println!("cargo:rustc-env=SHELLLF_DISPLAY_VERSION={display_version}");

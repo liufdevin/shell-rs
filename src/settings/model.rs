@@ -50,9 +50,11 @@ pub struct AppSettings {
     pub device_logs: DeviceLogAppearance,
     pub flashing_erase_mode: crate::flashing::EraseMode,
     pub flashing_enabled: bool,
+    pub flashing_phoenix_console: bool,
     pub flashing_partition_mode: bool,
     pub flashing_tool_directory: Option<PathBuf>,
     pub flashing_firmware_path: Option<PathBuf>,
+    pub flashing_recent_limit: Option<usize>,
     pub flashing_recent_firmwares: Vec<PathBuf>,
     pub flashing_selected_partitions: Vec<String>,
     pub flashing_log_width: Option<f32>,
@@ -64,6 +66,7 @@ pub struct AppSettings {
     /// The left sidebar's visibility, restored on the next launch.
     pub sidebar_collapsed: bool,
     pub sidebar_width: Option<f32>,
+    pub title_bar: super::TitleBarSettings,
     /// The title bar's host dropdown order.
     pub host_menu_sort: HostMenuSort,
     pub sidebar_download_directory: Option<std::path::PathBuf>,
@@ -869,6 +872,14 @@ impl Choice for SftpPaneLayout {
 }
 
 impl AppSettings {
+    pub(super) const DEFAULT_FLASHING_RECENT_LIMIT: usize = 8;
+    pub(super) const MAX_FLASHING_RECENT_LIMIT: usize = 50;
+
+    pub fn flashing_recent_limit(&self) -> usize {
+        self.flashing_recent_limit
+            .unwrap_or(Self::DEFAULT_FLASHING_RECENT_LIMIT)
+    }
+
     /// The global CLI switch always applies, including behind the password gate.
     pub fn is_external_cli_allowed(&self, locked: bool) -> bool {
         self.external_cli.enabled && (!locked || self.app_lock_allow_cli)
@@ -912,7 +923,11 @@ impl AppSettings {
                     .is_some_and(|extension| extension.eq_ignore_ascii_case("img"))
                 && seen_firmwares.insert(path.clone())
         });
-        self.flashing_recent_firmwares.truncate(8);
+        self.flashing_recent_limit = self
+            .flashing_recent_limit
+            .map(|limit| limit.min(Self::MAX_FLASHING_RECENT_LIMIT));
+        self.flashing_recent_firmwares
+            .truncate(self.flashing_recent_limit());
         let mut seen_partitions = std::collections::HashSet::new();
         self.flashing_selected_partitions.retain(|name| {
             let trimmed = name.trim();

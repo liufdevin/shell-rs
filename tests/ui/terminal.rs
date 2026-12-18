@@ -918,6 +918,164 @@ async fn command_terminal_ssh_opens_a_temporary_host_with_remote_tools(cx: &mut 
     });
 }
 
+async fn start_command_ssh(
+    cx: &mut TestAppContext,
+    factory: Arc<FakeTerminalFactory>,
+) -> (WindowHandle<Root>, Entity<Workspace>) {
+    let (handle, workspace) = open_workspace_with_remote_factory(cx, HostStore::empty(), factory);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::NewCommandTerminal), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window
+            .try_find("status-connection")
+            .is_some_and(|status| status.label() == Some("ShellLF 命令终端"))
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.input("ssh root@192.0.2.10", cx);
+        window.press("enter", cx);
+    });
+    (handle, workspace)
+}
+
+#[gpui_kit::test]
+async fn command_terminal_recovers_after_failed_ssh_and_accepts_another_address(
+    cx: &mut TestAppContext,
+) {
+    let factory = Arc::new(FakeTerminalFactory::fail_first());
+    let (handle, workspace) = start_command_ssh(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window
+            .try_find(("local-terminal", 1_u64))
+            .is_some_and(|terminal| terminal.focused() == Some(true))
+            && local_screen(&workspace, cx).contains("测试启动失败")
+            && local_screen(&workspace, cx)
+                .trim_end()
+                .ends_with("ShellLF>")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(!local_screen(&workspace, cx).contains("按 Enter 重新连接"));
+        assert!(
+            workspace
+                .read(cx)
+                .store()
+                .read(cx)
+                .temporary_hosts()
+                .is_empty()
+        );
+        assert!(
+            workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(1))
+                .is_none()
+        );
+        window.press("up", cx);
+        window.press("backspace", cx);
+        window.input("1", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(2))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
+    })
+    .await;
+    cx.update(|cx| {
+        let workspace = workspace.read(cx);
+        assert!(workspace.local_terminal(LocalTerminalId(1)).is_none());
+        let store = workspace.store().read(cx);
+        assert_eq!(store.temporary_hosts().len(), 1);
+        assert_eq!(store.temporary_hosts()[0].address.as_ref(), "192.0.2.11");
+        assert_eq!(factory.starts(), 2);
+    });
+}
+
+#[gpui_kit::test]
+async fn command_terminal_accepts_new_input_after_cancelling_ssh(cx: &mut TestAppContext) {
+    let factory = Arc::new(FakeTerminalFactory {
+        behavior: FakeBehavior::ConnectingForever,
+        ..FakeTerminalFactory::default()
+    });
+    let (handle, workspace) = start_command_ssh(cx, factory).await;
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window
+            .try_find(("terminal", 1_u64))
+            .is_some_and(|terminal| terminal.focused() == Some(true))
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| window.press("ctrl-c", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.try_find(("local-terminal", 1_u64)).is_some()
+            && local_screen(&workspace, cx).contains("连接已取消")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.input("ssh admin@192.0.2.42", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find(("terminal", 2_u64)).is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(shellrs::app::CloseTerminal(RemoteTerminalId(2))),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .store()
+            .read(cx)
+            .temporary_hosts()
+            .is_empty()
+    })
+    .await;
+    cx.update(|cx| {
+        assert!(
+            workspace
+                .read(cx)
+                .local_terminal(LocalTerminalId(1))
+                .is_none()
+        )
+    });
+}
+
+#[gpui_kit::test]
+async fn command_terminal_keeps_remote_reconnect_after_a_shell_has_started(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) =
+        start_command_ssh(cx, Arc::new(FakeTerminalFactory::exit_first())).await;
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .is_some_and(|panel| {
+                matches!(
+                    panel.read(cx).lifecycle(cx),
+                    TerminalLifecycle::Exited { .. }
+                )
+            })
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find(("local-terminal", 1_u64)).is_none());
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
+    })
+    .await;
+}
+
 #[gpui_kit::test]
 async fn command_terminal_edits_at_the_cursor_with_arrows_home_end_and_delete(
     cx: &mut TestAppContext,

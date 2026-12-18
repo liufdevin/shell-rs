@@ -97,7 +97,8 @@ use crate::terminal::{
     RemoteTerminalId, SavedName, SearchDirection, SharedCommandHistory,
     SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
     SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
-    SharedTerminalTransportFactory, TerminalCopy, TerminalPanel, TerminalPanelEvent, TerminalView,
+    SharedTerminalTransportFactory, TerminalCopy, TerminalLifecycle, TerminalPanel,
+    TerminalPanelEvent, TerminalView,
 };
 use crate::update::{UpdateServices, Updater, UpdaterEvent};
 
@@ -169,6 +170,7 @@ pub struct Workspace {
     pub(super) primary_window: AnyWindowHandle,
     pub(super) detached_windows: Vec<super::detached::DetachedWindow>,
     pub(super) dragged_tab: Option<(WindowId, CenterTab)>,
+    title_bar_drag: super::title_bar::TitleBarDrag,
     pub(super) detaching_tabs: Vec<CenterTab>,
     pub(super) broadcast: super::terminal_groups::TerminalBroadcast,
     /// 撰写窗格, in the bottom dock while it shows.
@@ -219,6 +221,9 @@ pub struct Workspace {
     settings_tab: Option<Entity<SettingsPanel>>,
     /// The firmware flashing tab, while it is open. There is only ever one.
     flashing_tab: Option<Entity<FlashingPanel>>,
+    /// Native USB port discovery. Production uses the real driver; tests
+    /// stay offline unless they inject a scanner.
+    flashing_scanner: Option<crate::flashing::NativeScanner>,
     pub(super) rk_flashing_tab: Option<Entity<crate::rk_flashing::RkFlashingPanel>>,
     serial_assistant_tab: Option<Entity<SerialAssistantPanel>>,
     serial_command_editor: Option<Entity<SerialCommandEditorPanel>>,
@@ -246,6 +251,8 @@ pub struct Workspace {
     pub(super) analytics: Option<super::analytics::Reporting>,
     local_terminal_provider: SharedLocalTerminalTransportProvider,
     command_terminal_history: SharedCommandHistory,
+    pub(super) pending_command_terminals:
+        HashMap<RemoteTerminalId, (LocalTerminalId, Entity<LocalTerminalPanel>)>,
     administrator_launcher:
         Option<Arc<dyn super::local_terminal_window::AdministratorTerminalLauncher>>,
     administrator_launch_pending: bool,
@@ -358,6 +365,7 @@ impl Workspace {
         this.command_terminal_history =
             CommandHistory::shared(crate::app::data_dir().join("command-history.json"));
         this.sync_command_candidates(cx);
+        this.flashing_scanner = Some(crate::flashing::system_scanner());
         this.ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
         this.administrator_launcher = Some(Arc::new(
             super::local_terminal_window::SystemAdministratorTerminalLauncher,
@@ -950,6 +958,7 @@ impl Workspace {
             },
         ));
         let this = Self {
+            title_bar_drag: Default::default(),
             primary_window: window.window_handle(),
             detached_windows: Vec::new(),
             dragged_tab: None,
@@ -983,6 +992,7 @@ impl Workspace {
             front_saved_terminal,
             settings_tab: None,
             flashing_tab: None,
+            flashing_scanner: None,
             rk_flashing_tab: None,
             serial_assistant_tab: None,
             serial_command_editor: None,
@@ -996,6 +1006,7 @@ impl Workspace {
             analytics: None,
             local_terminal_provider,
             command_terminal_history: CommandHistory::memory(),
+            pending_command_terminals: HashMap::new(),
             administrator_launcher: None,
             administrator_launch_pending: false,
             host_terminals,
@@ -1843,7 +1854,7 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.open_remote_terminal(host_id, None, false, window, cx);
+        self.open_remote_terminal(host_id, None, None, window, cx);
     }
 
     fn on_duplicate_terminal(
@@ -1857,7 +1868,7 @@ impl Workspace {
         };
         let source = source.read(cx);
         let (host_id, copy) = (source.host_id(), source.copy_for_new_tab(cx));
-        self.open_remote_terminal(host_id, Some(copy), false, window, cx);
+        self.open_remote_terminal(host_id, Some(copy), None, window, cx);
     }
 
     fn on_duplicate_active_terminal(
@@ -1875,7 +1886,7 @@ impl Workspace {
         &mut self,
         host_id: HostId,
         copy: Option<TerminalCopy>,
-        command_terminal: bool,
+        command_terminal: Option<LocalTerminalId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -1893,7 +1904,7 @@ impl Workspace {
             .get(&host_id)
             .cloned()
             .unwrap_or_else(|| self.host_terminals.clone());
-        let transports = if command_terminal {
+        let transports = if command_terminal.is_some() {
             transports.for_command_terminal()
         } else {
             transports
@@ -1919,6 +1930,56 @@ impl Workspace {
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(panel_handle(panel), DockPlacement::Center, None, window, cx);
         });
+        if let Some(id) = command_terminal
+            && let Some(prompt) = self.local_terminals.remove(&id)
+        {
+            self.transfer_out(prompt.clone(), &self.dock_area, window, cx);
+            self.finish_detached_tab(CenterTab::LocalTerminal(id), cx);
+            self.pending_command_terminals
+                .insert(terminal_id, (id, prompt));
+        }
+    }
+
+    fn resume_command_terminal(
+        &mut self,
+        terminal_id: RemoteTerminalId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(remote) = self.terminals.get(&terminal_id) else {
+            return;
+        };
+        let message = match remote.read(cx).lifecycle(cx) {
+            TerminalLifecycle::Failed(error) => t!("terminal.notice.error", error = error),
+            TerminalLifecycle::Exited { .. } => t!("terminal.notice.cancelled"),
+            _ => return,
+        };
+        let Some((id, prompt)) = self.pending_command_terminals.remove(&terminal_id) else {
+            return;
+        };
+        let previous = self
+            .active_tab
+            .filter(|tab| *tab != CenterTab::Terminal(terminal_id))
+            .and_then(|tab| self.center_tab_location(tab, cx));
+        prompt
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .resume_command_prompt(message.to_string(), cx);
+        self.local_terminals.insert(id, prompt.clone());
+        self.dock_area.update(cx, |area, cx| {
+            area.add_panel_view(
+                panel_handle(prompt),
+                DockPlacement::Center,
+                None,
+                window,
+                cx,
+            );
+            if let Some((_, panel)) = previous {
+                area.select_panel(panel, window, cx);
+            }
+        });
+        self.remove_terminal(terminal_id, window, cx);
     }
 
     fn on_open_explorer(
@@ -2491,8 +2552,20 @@ impl Workspace {
             panel.update(cx, |panel, cx| panel.show(window, cx));
             return;
         }
-        let panel =
-            cx.new(|cx| FlashingPanel::new(self.focus_handle.clone(), self.settings.clone(), cx));
+        let watch_devices = self.flashing_scanner.is_some();
+        let scanner = self
+            .flashing_scanner
+            .clone()
+            .unwrap_or_else(crate::flashing::disabled_scanner);
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(
+                self.focus_handle.clone(),
+                self.settings.clone(),
+                scanner,
+                watch_devices,
+                cx,
+            )
+        });
         let subscription = cx.subscribe_in(
             &panel,
             window,
@@ -4296,6 +4369,43 @@ impl Workspace {
         });
     }
 
+    fn on_move_title_bar_item(
+        &mut self,
+        action: &crate::app::MoveTitleBarItem,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (source, destination) = action.0;
+        self.settings.update(cx, |store, cx| {
+            store.update(
+                |settings| settings.title_bar.move_item(source, destination),
+                cx,
+            )
+        });
+    }
+
+    fn on_toggle_title_bar_lock(
+        &mut self,
+        _: &crate::app::ToggleTitleBarLock,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |store, cx| {
+            store.update(|settings| settings.title_bar.toggle_lock(), cx)
+        });
+    }
+
+    fn on_reset_title_bar_order(
+        &mut self,
+        _: &crate::app::ResetTitleBarOrder,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |store, cx| {
+            store.update(|settings| settings.title_bar.reset_order(), cx)
+        });
+    }
+
     fn on_set_host_menu_sort(
         &mut self,
         action: &SetHostMenuSort,
@@ -4442,6 +4552,7 @@ fn new_terminal_panel(
                 this.set_active_tab(Some(CenterTab::Terminal(*terminal_id)), window, cx)
             }
             TerminalPanelEvent::Closed(terminal_id, host_id) => {
+                this.pending_command_terminals.remove(terminal_id);
                 this.finish_detached_tab(CenterTab::Terminal(*terminal_id), cx);
                 this.cancel_prompts_for_terminal(*terminal_id, window, cx);
                 this.terminals.remove(terminal_id);
@@ -4456,12 +4567,16 @@ fn new_terminal_panel(
                 }
                 this.forget_unused_temporary_host(*host_id, window, cx);
             }
-            TerminalPanelEvent::StatusChanged(..) => {
+            TerminalPanelEvent::StatusChanged(terminal_id, _) => {
+                if this.pending_command_terminals.contains_key(terminal_id) {
+                    this.resume_command_terminal(*terminal_id, window, cx);
+                }
                 this.sync_broadcast(cx);
                 this.sync_compose(window, cx);
                 cx.notify();
             }
             TerminalPanelEvent::Connected(terminal_id, host_id) => {
+                this.pending_command_terminals.remove(terminal_id);
                 this.count_connection(*host_id, false, cx);
                 this.store
                     .update(cx, |store, cx| store.record_connection(*host_id, cx));
@@ -4741,17 +4856,13 @@ fn new_local_terminal_panel(
         window,
         |this, panel, event: &LocalTerminalPanelEvent, window, cx| match event {
             LocalTerminalPanelEvent::ConnectSsh(id, command) => {
-                if !panel.read(cx).is_command_terminal() {
+                if !panel.read(cx).is_command_terminal() || !this.local_terminals.contains_key(id) {
                     return;
                 }
                 let host = this.store.update(cx, |store, cx| {
                     store.insert_temporary(command.draft(), None, cx)
                 });
-                this.open_remote_terminal(host, None, true, window, cx);
-                let id = *id;
-                cx.defer_in(window, move |this, window, cx| {
-                    this.on_close_local_terminal(&CloseLocalTerminal(id), window, cx);
-                });
+                this.open_remote_terminal(host, None, Some(*id), window, cx);
             }
             LocalTerminalPanelEvent::Input(id, input) => {
                 this.broadcast_input(CenterTab::LocalTerminal(*id), input, cx);
@@ -5088,7 +5199,7 @@ impl Workspace {
             let mut transports = self.host_terminals.clone();
             transports.serial = factory;
             self.lan_serial_transports.insert(host, transports);
-            self.open_remote_terminal(host, None, false, window, cx);
+            self.open_remote_terminal(host, None, None, window, cx);
             let key = format!("lan-device:{peer}:{device}");
             let panels: Vec<_> = self
                 .terminals
@@ -5231,6 +5342,15 @@ impl Workspace {
             .id("workspace")
             .key_context("Workspace")
             .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.title_bar_drag.cancel(window, cx) {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                }
+            }))
+            .on_action(cx.listener(Self::on_move_title_bar_item))
+            .on_action(cx.listener(Self::on_toggle_title_bar_lock))
+            .on_action(cx.listener(Self::on_reset_title_bar_order))
             .on_drag_move(cx.listener(Self::on_tab_drag))
             .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_tab_drag_outside))
             .on_action(cx.listener(Self::on_detach_tab))
@@ -5406,6 +5526,7 @@ impl Workspace {
             .on_action(cx.listener(Self::on_toggle_directory_follow))
             .on_action(cx.listener(Self::on_install_directory_follow))
             .on_action(cx.listener(Self::on_allow_legacy_algorithms))
+            .on_action(cx.listener(Self::on_allow_legacy_algorithms_for_command))
             .on_action(cx.listener(Self::on_allow_legacy_algorithms_in_explorer))
             .on_action(cx.listener(Self::on_toggle_monitor_detail))
             .on_action(cx.listener(Self::on_toggle_monitor_channel))
@@ -5540,6 +5661,7 @@ impl Workspace {
                         self.updater.read(cx).snapshot().badge(),
                         self.cmder.read(cx).directory().is_some(),
                         &self.settings.read(cx).settings(),
+                        &self.title_bar_drag,
                         self.store.clone(),
                         self.serial_presence.clone(),
                         connected_hosts,

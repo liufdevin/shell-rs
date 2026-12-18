@@ -1,0 +1,1718 @@
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use crate::image::{Entry, Firmware, MbrPartition, Partition, parse_mbr};
+use crate::sparse;
+
+pub const CRC_VALID_FLAG: u32 = 0x6a61_7603;
+const FES_QUERY_STORAGE: u32 = 0x0209;
+const FES_QUERY_SECURE: u32 = 0x0230;
+const FES_FLASH_SIZE: u32 = 0x020e;
+const FES_FLASH_SET_ON: u32 = 0x020a;
+const FES_FLASH_SET_OFF: u32 = 0x020b;
+const TAG_MBR: u32 = 0x7f01;
+const TAG_BOOT1: u32 = 0x7f02;
+const TAG_BOOT0: u32 = 0x7f03;
+const TAG_ERASE: u32 = 0x7f04;
+const TAG_PREBOOT: u32 = 0x7f08;
+const TAG_FLASH: u32 = 0x8000;
+
+const STORAGE_NAND: u32 = 0;
+const STORAGE_SDCARD: u32 = 1;
+const STORAGE_EMMC: u32 = 2;
+const STORAGE_SPINOR: u32 = 3;
+const STORAGE_EMMC3: u32 = 4;
+const STORAGE_SPINAND: u32 = 5;
+const STORAGE_SD1: u32 = 6;
+const STORAGE_EMMC0: u32 = 7;
+const STORAGE_UFS: u32 = 8;
+
+const BOOT_MODE_NORMAL: u32 = 0;
+const BOOT_MODE_TOC: u32 = 1;
+const BOOT_MODE_PKG: u32 = 4;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Port {
+    pub bus: u8,
+    pub path: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Mode {
+    KeepData,
+    EraseLogical,
+    EraseAll,
+    Selected(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostAction {
+    Reboot,
+    PowerOff,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Options {
+    pub mode: Mode,
+    pub verify: bool,
+    pub post_action: PostAction,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Self {
+            mode: Mode::KeepData,
+            verify: true,
+            post_action: PostAction::Reboot,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stage {
+    Detect,
+    DramInit,
+    LoadUboot,
+    WaitFes,
+    Query,
+    Erase,
+    WriteMbr,
+    WritePartitions,
+    WriteBoot,
+    Verify,
+    Reboot,
+    Done,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Stage(Stage),
+    Partition(String),
+    Progress { written: u64, total: u64 },
+    Finished(bool),
+    Info(String),
+    Warning(String),
+    Error(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VerifyResp {
+    pub flag: u32,
+    pub fes_crc: u32,
+    pub media_crc: u32,
+}
+
+pub(crate) trait Wire {
+    fn port(&self) -> &Port;
+    fn mode(&mut self) -> Result<u32, String>;
+    fn fel_write(&mut self, addr: u32, data: &[u8]) -> Result<(), String>;
+    fn fel_exec(&mut self, addr: u32) -> Result<(), String>;
+    fn fel_read(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String>;
+    fn reconnect_fes(
+        &mut self,
+        port: &Port,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), String>;
+    fn fes_query(&mut self, cmd: u32, arg: &[u8], len: usize) -> Result<Vec<u8>, String>;
+    fn fes_chunk(&mut self, data: &[u8], addr: u32, tag: u32, finish: bool) -> Result<(), String>;
+    fn fes_verify(&mut self, addr: u32, len: u64) -> Result<VerifyResp, String>;
+    fn fes_verify_status(&mut self, tag: u32) -> Result<VerifyResp, String>;
+    fn fes_tool_mode(&mut self, tool: u32, next: u32) -> Result<(), String>;
+}
+
+pub fn scan() -> Result<Vec<Port>, String> {
+    #[cfg(windows)]
+    {
+        crate::usb::scan()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("native AW flashing is available on Windows only".into())
+    }
+}
+
+pub fn run(
+    port: Port,
+    firmware: &Firmware,
+    options: &Options,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let mut wire = crate::usb::UsbWire::open(port, cancel.clone())?;
+        run_with_wire(&mut wire, firmware, options, cancel, emit)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (port, firmware, options, cancel, emit);
+        Err("native AW flashing is available on Windows only".into())
+    }
+}
+
+pub fn run_many(
+    ports: Vec<Port>,
+    firmware: &Firmware,
+    options: &Options,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(Port, Event),
+) -> Vec<(Port, Result<(), String>)> {
+    #[cfg(windows)]
+    {
+        let cancel_open = cancel.clone();
+        run_many_with(
+            ports,
+            firmware,
+            options,
+            cancel,
+            move |port| {
+                Ok(Box::new(crate::usb::UsbWire::open(
+                    port,
+                    cancel_open.clone(),
+                )?))
+            },
+            emit,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (firmware, options, cancel, emit);
+        ports
+            .into_iter()
+            .map(|port| {
+                (
+                    port,
+                    Err("native AW flashing is available on Windows only".into()),
+                )
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn run_many_with<F>(
+    ports: Vec<Port>,
+    firmware: &Firmware,
+    options: &Options,
+    cancel: &AtomicBool,
+    open: F,
+    emit: &mut dyn FnMut(Port, Event),
+) -> Vec<(Port, Result<(), String>)>
+where
+    F: Fn(Port) -> Result<Box<dyn Wire>, String> + Sync,
+{
+    if ports.len() > 8
+        || ports.is_empty()
+        || ports.iter().any(|port| port.path.is_empty())
+        || ports.iter().collect::<std::collections::HashSet<_>>().len() != ports.len()
+    {
+        return ports
+            .into_iter()
+            .map(|port| (port, Err("Invalid or duplicate USB target".into())))
+            .collect();
+    }
+    let (sender, receiver) = mpsc::sync_channel::<(Port, Event)>(128);
+    let mut results = Vec::new();
+    thread::scope(|scope| {
+        let handles: Vec<_> = ports
+            .into_iter()
+            .map(|port| {
+                let sender = sender.clone();
+                let open = &open;
+                (
+                    port.clone(),
+                    scope.spawn(move || {
+                        let result = check_cancel(cancel)
+                            .and_then(|_| open(port.clone()))
+                            .and_then(|mut wire| {
+                                if wire.port() != &port {
+                                    return Err("USB target changed".into());
+                                }
+                                run_with_wire(
+                                    wire.as_mut(),
+                                    firmware,
+                                    options,
+                                    cancel,
+                                    &mut |event| {
+                                        let _ = sender.send((port.clone(), event));
+                                    },
+                                )
+                            });
+                        if let Err(error) = &result {
+                            let _ = sender.send((port.clone(), Event::Error(error.clone())));
+                        }
+                        let _ = sender.send((port, Event::Finished(result.is_ok())));
+                        result
+                    }),
+                )
+            })
+            .collect();
+        drop(sender);
+        while let Ok((port, event)) = receiver.recv() {
+            emit(port, event);
+        }
+        for (port, handle) in handles {
+            results.push((
+                port,
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("device worker panicked".into())),
+            ));
+        }
+    });
+    results
+}
+
+pub(crate) fn run_with_wire(
+    wire: &mut dyn Wire,
+    firmware: &Firmware,
+    options: &Options,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let port = wire.port().clone();
+    emit(Event::Stage(Stage::Detect));
+    if firmware.is_encrypted() {
+        return Err("encrypted firmware is not supported".into());
+    }
+    let issues = firmware.verify();
+    if !issues.is_empty() {
+        return Err(format!("firmware check failed: {}", issues.join("; ")));
+    }
+    let parts = firmware.partitions()?;
+    let selected = select_partitions(&parts, options)?;
+    let is_selected = matches!(options.mode, Mode::Selected(_));
+    let is_keep_data = matches!(options.mode, Mode::KeepData);
+    let preserve_layout = is_selected || is_keep_data;
+    if selected.is_empty() {
+        return Err("no partition selected".into());
+    }
+    let mbr = firmware.mbr()?;
+    if !mbr.len().is_multiple_of(16384) || mbr.len() > 65536 {
+        return Err("unsupported MBR size".into());
+    }
+    for copy in mbr.as_chunks::<16384>().0 {
+        if crc32fast::hash(&copy[4..]) != u32::from_le_bytes(copy[..4].try_into().unwrap())
+            || copy[8..16] != *b"softw411"
+            || copy[24..15392] != mbr[24..15392]
+        {
+            return Err("invalid or inconsistent MBR copies".into());
+        }
+    }
+    let mut reader = firmware.file()?;
+    let mut total = 0u64;
+    for part in &selected {
+        check_cancel(cancel)?;
+        let entry = part.entry.as_ref().ok_or("missing partition payload")?;
+        if part.start_sector > u64::from(u32::MAX)
+            || part
+                .start_sector
+                .checked_add(part.sectors)
+                .is_none_or(|end| end > u64::from(u32::MAX))
+            || entry.encrypted
+        {
+            return Err(format!(
+                "{}: unsupported partition address or encoding",
+                part.name
+            ));
+        }
+        let transfer_bytes = if entry.sparse {
+            let info = sparse::inspect(&mut reader, entry.offset, entry.original)?
+                .ok_or_else(|| format!("{}: invalid sparse header", part.name))?;
+            info.written_bytes
+        } else {
+            entry.original
+        };
+        total = total.saturating_add(transfer_bytes);
+    }
+    check_cancel(cancel)?;
+    let mode = wire.mode()?;
+    if mode == 1 {
+        emit(Event::Stage(Stage::DramInit));
+        init_dram(wire, firmware, cancel)?;
+        emit(Event::Stage(Stage::LoadUboot));
+        load_uboot(wire, firmware, cancel)?;
+        emit(Event::Stage(Stage::WaitFes));
+        wire.reconnect_fes(&port, Duration::from_secs(45), cancel)?;
+    } else if mode != 2 {
+        return Err(format!("unsupported device mode {mode}"));
+    }
+    check_cancel(cancel)?;
+    if wire.port() != &port || wire.mode()? != 2 {
+        return Err("device did not enter FES mode".into());
+    }
+    emit(Event::Stage(Stage::Query));
+    let storage = query_u32(wire, FES_QUERY_STORAGE, 4)?;
+    let secure = query_u32(wire, FES_QUERY_SECURE, 4)?;
+    let sectors = query_u32(wire, FES_FLASH_SIZE, 4)?;
+    let capacity = u64::from(sectors).saturating_mul(512);
+    emit(Event::Info(format!(
+        "storage={} ({storage}) secure={} ({secure}) capacity={capacity} bytes",
+        storage_name(storage),
+        boot_mode_name(secure)
+    )));
+    if !matches!(
+        storage,
+        STORAGE_NAND
+            | STORAGE_SDCARD
+            | STORAGE_EMMC
+            | STORAGE_SPINOR
+            | STORAGE_EMMC3
+            | STORAGE_SPINAND
+            | STORAGE_SD1
+            | STORAGE_EMMC0
+            | STORAGE_UFS
+    ) || !matches!(secure, BOOT_MODE_NORMAL | BOOT_MODE_TOC | BOOT_MODE_PKG)
+    {
+        return Err(format!(
+            "unsupported storage or boot mode: {storage}/{secure}"
+        ));
+    }
+    let max_end = parts
+        .iter()
+        .map(|part| {
+            let payload_len = part
+                .expanded_size
+                .unwrap_or_else(|| part.entry.as_ref().map_or(0, |e| e.original));
+            let needed = if part.size > 0 {
+                part.size
+            } else {
+                payload_len
+            };
+            part.offset.saturating_add(needed)
+        })
+        .max()
+        .unwrap_or_default();
+    if capacity == 0 || max_end > capacity {
+        return Err(format!(
+            "firmware requires {max_end} bytes but device reports {capacity} bytes"
+        ));
+    }
+    let write_boot = !is_selected;
+    let boot_images = if write_boot {
+        load_boot_images(firmware, storage, secure)?
+    } else {
+        Vec::new()
+    };
+    if !preserve_layout {
+        emit(Event::Stage(Stage::Erase));
+        let erase = match options.mode {
+            Mode::EraseLogical => 1u32,
+            Mode::EraseAll => 0x12,
+            _ => return Err("invalid erase mode".into()),
+        };
+        let mut flag = [0u8; 16];
+        flag[..4].copy_from_slice(&erase.to_le_bytes());
+        write_tag(wire, &flag, TAG_ERASE, cancel)?;
+        confirm_status(wire, TAG_ERASE, "erase flag", 100, cancel)?;
+        emit(Event::Stage(Stage::WriteMbr));
+        write_tag(wire, &mbr, TAG_MBR, cancel)?;
+        confirm_status(wire, TAG_MBR, "MBR", 30, cancel)?;
+    }
+    check_cancel(cancel)?;
+    emit(Event::Stage(Stage::WritePartitions));
+    let mut written = 0u64;
+    if !selected.is_empty() {
+        wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
+    }
+    let result = (|| -> Result<(), String> {
+        if preserve_layout {
+            if !supports_logical_fes_up(storage) {
+                return Err(format!(
+                    "live partition layout verification is not supported on {} storage",
+                    storage_name(storage)
+                ));
+            }
+            let mut args = [0u8; 12];
+            args[4..8].copy_from_slice(&16384u32.to_le_bytes());
+            args[8..].copy_from_slice(&(TAG_FLASH | 0x10000).to_le_bytes());
+            let live = wire.fes_query(0x0207, &args, 16384)?;
+            validate_live_mbr(&live, &parts, &selected, is_keep_data)?;
+        }
+        for part in &selected {
+            check_cancel(cancel)?;
+            emit(Event::Partition(part.name.clone()));
+            let entry = part
+                .entry
+                .as_ref()
+                .ok_or_else(|| format!("{} has no image", part.name))?;
+            let max_bytes = if part.size > 0 {
+                part.size
+            } else {
+                capacity.saturating_sub(part.offset)
+            };
+            stream_partition(
+                wire,
+                firmware,
+                part,
+                entry,
+                max_bytes,
+                options.verify,
+                &mut written,
+                total,
+                cancel,
+                emit,
+            )?;
+        }
+        Ok(())
+    })();
+    let close = wire.fes_query(FES_FLASH_SET_OFF, &[0u8; 4], 0);
+    result?;
+    close?;
+    if write_boot {
+        emit(Event::Stage(Stage::WriteBoot));
+        for (tag, data) in boot_images {
+            write_tag(wire, &data, tag, cancel)?;
+            confirm_status(wire, tag, "boot image", 30, cancel)?;
+        }
+    }
+    check_cancel(cancel)?;
+    emit(Event::Stage(Stage::Reboot));
+    let next = match options.post_action {
+        PostAction::Reboot => 2u32,
+        PostAction::PowerOff => 3u32,
+    };
+    wire.fes_tool_mode(1, next)?;
+    emit(Event::Stage(Stage::Done));
+    Ok(())
+}
+
+fn supports_logical_fes_up(storage: u32) -> bool {
+    matches!(
+        storage,
+        STORAGE_SDCARD | STORAGE_EMMC | STORAGE_EMMC3 | STORAGE_SD1 | STORAGE_EMMC0 | STORAGE_UFS
+    )
+}
+
+fn storage_name(storage: u32) -> &'static str {
+    match storage {
+        STORAGE_NAND => "NAND",
+        STORAGE_SDCARD => "SD",
+        STORAGE_EMMC => "eMMC",
+        STORAGE_SPINOR => "SPI NOR",
+        STORAGE_EMMC3 => "eMMC3",
+        STORAGE_SPINAND => "SPI NAND",
+        STORAGE_SD1 => "SD1",
+        STORAGE_EMMC0 => "eMMC0",
+        STORAGE_UFS => "UFS",
+        _ => "Unknown",
+    }
+}
+
+fn boot_mode_name(secure: u32) -> &'static str {
+    match secure {
+        BOOT_MODE_NORMAL => "Normal",
+        BOOT_MODE_TOC => "TOC",
+        BOOT_MODE_PKG => "BootPackage",
+        _ => "Unknown",
+    }
+}
+
+fn validate_live_mbr(
+    live: &[u8],
+    firmware_parts: &[Partition],
+    selected: &[&Partition],
+    is_keep_data: bool,
+) -> Result<(), String> {
+    if live.len() != 16384
+        || crc32fast::hash(&live[4..]) != u32::from_le_bytes(live[..4].try_into().unwrap())
+    {
+        return Err("device partition layout is unreadable or has an invalid MBR checksum".into());
+    }
+    let live_parts: Vec<MbrPartition> = parse_mbr(live)
+        .map_err(|_| "device partition layout is unreadable or differs from the firmware")?;
+    for part in selected {
+        if is_keep_data && part.keep_data {
+            return Err(format!(
+                "refusing to overwrite protected partition {} in KeepData mode",
+                part.name
+            ));
+        }
+        let Some(live_part) = live_parts
+            .iter()
+            .find(|candidate| candidate.name.eq_ignore_ascii_case(&part.name))
+        else {
+            return Err(format!(
+                "device partition layout is missing partition {}",
+                part.name
+            ));
+        };
+        if live_part.start_sector != part.start_sector {
+            return Err(format!(
+                "device partition {} starts at sector {}, expected {}",
+                part.name, live_part.start_sector, part.start_sector
+            ));
+        }
+        let required_bytes = part
+            .expanded_size
+            .unwrap_or_else(|| part.entry.as_ref().map_or(0, |entry| entry.original));
+        let write_sectors = required_bytes.div_ceil(512);
+        if part.sectors > 0 && live_part.sectors != part.sectors {
+            return Err(format!(
+                "device partition {} has {} sectors, expected {}",
+                part.name, live_part.sectors, part.sectors
+            ));
+        }
+        let live_bytes = live_part.sectors.saturating_mul(512);
+        if live_part.sectors == 0 || live_bytes < required_bytes {
+            return Err(format!(
+                "device partition {} capacity ({live_bytes} bytes) is smaller than image ({required_bytes} bytes)",
+                part.name
+            ));
+        }
+        let write_end = part
+            .start_sector
+            .checked_add(write_sectors)
+            .ok_or("partition sector range overflow")?;
+        for other in &live_parts {
+            if other.name.eq_ignore_ascii_case(&part.name) || other.sectors == 0 {
+                continue;
+            }
+            let other_end = other.start_sector.saturating_add(other.sectors);
+            if part.start_sector < other_end && other.start_sector < write_end {
+                return Err(format!(
+                    "write range for {} overlaps live partition {}",
+                    part.name, other.name
+                ));
+            }
+        }
+    }
+    if is_keep_data {
+        for protected in firmware_parts.iter().filter(|part| part.keep_data) {
+            if selected
+                .iter()
+                .any(|part| part.name.eq_ignore_ascii_case(&protected.name))
+            {
+                return Err(format!(
+                    "protected partition {} cannot be written in KeepData mode",
+                    protected.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Acquire) {
+        Err("cancelled".into())
+    } else {
+        Ok(())
+    }
+}
+
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> Result<(), String> {
+    let deadline = Instant::now() + duration;
+    loop {
+        check_cancel(cancel)?;
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(());
+        };
+        thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+}
+
+fn select_partitions<'a>(
+    parts: &'a [Partition],
+    options: &Options,
+) -> Result<Vec<&'a Partition>, String> {
+    match &options.mode {
+        Mode::Selected(names) => {
+            let mut out = Vec::new();
+            for name in names {
+                let part = parts
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| format!("unknown partition {name}"))?;
+                if part.entry.is_none() {
+                    return Err(format!("{name} has no image in firmware"));
+                }
+                if !out
+                    .iter()
+                    .any(|p: &&Partition| p.name.eq_ignore_ascii_case(name))
+                {
+                    out.push(part);
+                }
+            }
+            Ok(out)
+        }
+        Mode::KeepData => Ok(parts
+            .iter()
+            .filter(|p| p.entry.is_some() && !p.keep_data)
+            .collect()),
+        Mode::EraseLogical | Mode::EraseAll => {
+            Ok(parts.iter().filter(|p| p.entry.is_some()).collect())
+        }
+    }
+}
+
+fn query_u32(wire: &mut dyn Wire, cmd: u32, len: usize) -> Result<u32, String> {
+    let data = wire.fes_query(cmd, &[], len)?;
+    let bytes: [u8; 4] = data
+        .get(..4)
+        .ok_or_else(|| format!("short response to FES command 0x{cmd:04x}"))?
+        .try_into()
+        .unwrap();
+    Ok(u32::from_le_bytes(bytes))
+}
+
+fn init_dram(wire: &mut dyn Wire, firmware: &Firmware, cancel: &AtomicBool) -> Result<(), String> {
+    let fes_entry = firmware
+        .entry("fes1.fex")
+        .or_else(|| firmware.entry("fes.fex"))
+        .or_else(|| firmware.entries().iter().find(|e| e.main_type == "FES"))
+        .ok_or("firmware has no FES image for DRAM initialization")?;
+    let fes = firmware.read_entry(fes_entry)?;
+    if fes.len() < 36 || &fes[4..12] != b"eGON.BT0" {
+        return Err("invalid FES boot0 header".into());
+    }
+    let ret_addr = u32::from_le_bytes(fes[28..32].try_into().unwrap());
+    let run_addr = u32::from_le_bytes(fes[32..36].try_into().unwrap());
+    wire.fel_write(ret_addr, &[0u8; 136])?;
+    wire.fel_write(run_addr, &fes)?;
+    wire.fel_exec(run_addr)?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut last_error = None;
+    loop {
+        check_cancel(cancel)?;
+        match wire.fel_read(ret_addr, 136) {
+            Ok(data) if data.len() >= 4 => {
+                let flag = u32::from_le_bytes(data[..4].try_into().unwrap());
+                if flag == 1 {
+                    return Err("DRAM initialization failed".into());
+                }
+                if flag > 1 {
+                    return Ok(());
+                }
+            }
+            Ok(_) => {
+                last_error = Some("short DRAM status read".to_string());
+            }
+            Err(error) => {
+                if error == "cancelled" {
+                    return Err(error);
+                }
+                last_error = Some(error);
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err(match last_error {
+                Some(error) => format!("DRAM initialization timed out ({error})"),
+                None => "DRAM initialization timed out".into(),
+            });
+        }
+        sleep_cancellable(Duration::from_millis(500), cancel)?;
+    }
+}
+
+fn load_uboot(wire: &mut dyn Wire, firmware: &Firmware, cancel: &AtomicBool) -> Result<(), String> {
+    let entry = firmware
+        .entry("u-boot.fex")
+        .or_else(|| firmware.entry("uboot.fex"))
+        .or_else(|| firmware.find_subtype("UBOOT_0000000000"))
+        .ok_or("firmware has no U-Boot for FEL loading")?;
+    let mut uboot = firmware.read_entry(entry)?;
+    if uboot.len() < 228 || &uboot[4..12] != b"uboot\0\0\0" {
+        return Err("invalid U-Boot header".into());
+    }
+    let run = u32::from_le_bytes(uboot[44..48].try_into().unwrap());
+    uboot[224..228].copy_from_slice(&0x10u32.to_le_bytes());
+    let dtb = firmware
+        .entry("dtb.fex")
+        .or_else(|| firmware.find_subtype("DTB_CONFIG000000"))
+        .map(|e| firmware.read_entry(e))
+        .transpose()?;
+    let sys_entry = firmware
+        .entry("sys_config_bin.fex")
+        .or_else(|| firmware.entry("sys_config.bin"))
+        .or_else(|| firmware.find_subtype("SYS_CONFIG_BIN00"))
+        .ok_or("firmware has no sys_config_bin for FEL boot")?;
+    let sys = firmware.read_entry(sys_entry)?;
+    if sys.len() > 512 * 1024 || dtb.as_ref().is_some_and(|d| d.len() > 1024 * 1024) {
+        return Err("U-Boot configuration exceeds memory slot".into());
+    }
+    if let Some(dtb) = dtb {
+        wire.fel_write(
+            run.checked_add(2 * 1024 * 1024).ok_or("address overflow")?,
+            &dtb,
+        )?;
+    }
+    wire.fel_write(
+        run.checked_add(3 * 1024 * 1024).ok_or("address overflow")?,
+        &sys,
+    )?;
+    let board = firmware
+        .entry("board_config.fex")
+        .or_else(|| firmware.find_subtype("BOARD_CONFIG_BIN"))
+        .map(|e| firmware.read_entry(e))
+        .transpose()?;
+    if let Some(board) = board {
+        if board.len() > 512 * 1024 {
+            return Err("board config exceeds memory slot".into());
+        }
+        wire.fel_write(
+            run.checked_add(3 * 1024 * 1024 + 512 * 1024)
+                .ok_or("address overflow")?,
+            &board,
+        )?;
+    }
+    check_cancel(cancel)?;
+    wire.fel_write(run, &uboot)?;
+    wire.fel_exec(run)
+}
+
+fn write_tag(
+    wire: &mut dyn Wire,
+    data: &[u8],
+    tag: u32,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let mut offset = 0u64;
+    loop {
+        check_cancel(cancel)?;
+        let take = (data.len() as u64 - offset).min(64 * 1024) as usize;
+        let finish = offset + take as u64 >= data.len() as u64;
+        wire.fes_chunk(
+            &data[offset as usize..offset as usize + take],
+            offset as u32,
+            tag,
+            finish,
+        )?;
+        offset += take as u64;
+        if finish {
+            break;
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_partition(
+    wire: &mut dyn Wire,
+    firmware: &Firmware,
+    part: &Partition,
+    entry: &Entry,
+    max_bytes: u64,
+    verify: bool,
+    written: &mut u64,
+    total: u64,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let base_sector =
+        u32::try_from(part.start_sector).map_err(|_| "partition address exceeds FES limit")?;
+    let mut reader = firmware.file()?;
+    let mut pending: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut chunk_start = 0u64;
+    let mut stream_offset = 0u64;
+    let mut run_start: Option<u64> = None;
+    let mut run_bytes = 0u64;
+    let mut run_checksum = Checksum::default();
+    let mut verified_stage_emitted = false;
+
+    let flush_pending = |wire: &mut dyn Wire,
+                         pending: &mut Vec<u8>,
+                         chunk_start: u64,
+                         finish: bool,
+                         run_bytes: &mut u64,
+                         run_checksum: &mut Checksum,
+                         written: &mut u64,
+                         emit: &mut dyn FnMut(Event)|
+     -> Result<(), String> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        check_cancel(cancel)?;
+        if chunk_start.saturating_add(pending.len() as u64) > max_bytes {
+            return Err("write exceeds partition".into());
+        }
+        let addr = base_sector
+            .checked_add(u32::try_from(chunk_start / 512).map_err(|_| "sector overflow")?)
+            .ok_or("partition sector address overflow")?;
+        wire.fes_chunk(pending, addr, TAG_FLASH, finish)?;
+        run_checksum.update(pending);
+        *run_bytes += pending.len() as u64;
+        *written += pending.len() as u64;
+        emit(Event::Progress {
+            written: *written,
+            total,
+        });
+        pending.clear();
+        Ok(())
+    };
+
+    let mut finish_run = |wire: &mut dyn Wire,
+                          pending: &mut Vec<u8>,
+                          chunk_start: u64,
+                          run_start: &mut Option<u64>,
+                          run_bytes: &mut u64,
+                          run_checksum: &mut Checksum,
+                          written: &mut u64,
+                          emit: &mut dyn FnMut(Event)|
+     -> Result<(), String> {
+        flush_pending(
+            wire,
+            pending,
+            chunk_start,
+            true,
+            run_bytes,
+            run_checksum,
+            written,
+            emit,
+        )?;
+        let expected = std::mem::take(run_checksum).finalize();
+        let bytes = std::mem::take(run_bytes);
+        if let Some(start) = run_start.take()
+            && bytes > 0
+            && verify
+        {
+            check_cancel(cancel)?;
+            if !verified_stage_emitted {
+                emit(Event::Stage(Stage::Verify));
+                verified_stage_emitted = true;
+            }
+            let verify_sector = base_sector
+                .checked_add(u32::try_from(start / 512).map_err(|_| "sector overflow")?)
+                .ok_or("partition sector address overflow")?;
+            let resp = wire.fes_verify(verify_sector, bytes)?;
+            verify_response(resp, expected, &part.name)?;
+        }
+        Ok(())
+    };
+
+    let logical_len = sparse::stream_segments(
+        &mut reader,
+        entry.offset,
+        entry.original,
+        |segment| match segment {
+            sparse::Segment::Data {
+                offset: at,
+                mut data,
+            } => {
+                check_cancel(cancel)?;
+                if run_start.is_none() {
+                    run_start = Some(at);
+                }
+                if pending.is_empty() {
+                    chunk_start = at;
+                    stream_offset = at;
+                }
+                while !data.is_empty() {
+                    if pending.len() == 64 * 1024 {
+                        flush_pending(
+                            wire,
+                            &mut pending,
+                            chunk_start,
+                            false,
+                            &mut run_bytes,
+                            &mut run_checksum,
+                            written,
+                            emit,
+                        )?;
+                        chunk_start = stream_offset;
+                    }
+                    let take = data.len().min(64 * 1024 - pending.len());
+                    pending.extend_from_slice(&data[..take]);
+                    stream_offset += take as u64;
+                    data = &data[take..];
+                }
+                Ok(())
+            }
+            sparse::Segment::Skip { .. } => {
+                check_cancel(cancel)?;
+                finish_run(
+                    wire,
+                    &mut pending,
+                    chunk_start,
+                    &mut run_start,
+                    &mut run_bytes,
+                    &mut run_checksum,
+                    written,
+                    emit,
+                )
+            }
+        },
+    )?;
+
+    if logical_len == 0 {
+        return Err(format!("{} is empty", part.name));
+    }
+    finish_run(
+        wire,
+        &mut pending,
+        chunk_start,
+        &mut run_start,
+        &mut run_bytes,
+        &mut run_checksum,
+        written,
+        emit,
+    )?;
+    if !verify {
+        emit(Event::Warning(format!(
+            "{} written without verification",
+            part.name
+        )));
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct Checksum {
+    sum: u32,
+    tail: Vec<u8>,
+}
+
+impl Checksum {
+    fn update(&mut self, mut data: &[u8]) {
+        if !self.tail.is_empty() {
+            let need = 4 - self.tail.len();
+            let take = data.len().min(need);
+            self.tail.extend_from_slice(&data[..take]);
+            data = &data[take..];
+            if self.tail.len() == 4 {
+                self.sum = self
+                    .sum
+                    .wrapping_add(u32::from_le_bytes(self.tail[..4].try_into().unwrap()));
+                self.tail.clear();
+            }
+        }
+        let aligned = data.len() & !3;
+        for word in data[..aligned].as_chunks::<4>().0 {
+            self.sum = self.sum.wrapping_add(u32::from_le_bytes(*word));
+        }
+        self.tail.extend_from_slice(&data[aligned..]);
+    }
+    fn finalize(mut self) -> u32 {
+        if !self.tail.is_empty() {
+            let mut tail = [0u8; 4];
+            tail[..self.tail.len()].copy_from_slice(&self.tail);
+            self.sum = self.sum.wrapping_add(u32::from_le_bytes(tail));
+        }
+        self.sum
+    }
+}
+
+fn verify_response(resp: VerifyResp, expected: u32, name: &str) -> Result<(), String> {
+    if resp.flag != CRC_VALID_FLAG {
+        return Err(format!(
+            "{name}: device did not report a valid checksum (flag=0x{:08x})",
+            resp.flag
+        ));
+    }
+    if resp.media_crc != expected {
+        return Err(format!(
+            "{name}: checksum mismatch (local=0x{expected:08x}, device=0x{:08x})",
+            resp.media_crc
+        ));
+    }
+    Ok(())
+}
+
+fn confirm_status(
+    wire: &mut dyn Wire,
+    tag: u32,
+    name: &str,
+    attempts: usize,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
+    let delay = if cfg!(test) {
+        Duration::ZERO
+    } else {
+        Duration::from_millis(100)
+    };
+    for _ in 0..attempts {
+        check_cancel(cancel)?;
+        let resp = wire.fes_verify_status(tag)?;
+        if resp.flag == CRC_VALID_FLAG {
+            if resp.media_crc == 0 {
+                return Ok(());
+            }
+            return Err(format!(
+                "{name}: device reported write error (status=0x{:08x})",
+                resp.media_crc
+            ));
+        }
+        if !delay.is_zero() {
+            sleep_cancellable(delay, cancel)?;
+        }
+    }
+    Err(format!("{name}: write verification not confirmed"))
+}
+
+fn load_boot_images(
+    firmware: &Firmware,
+    storage: u32,
+    secure: u32,
+) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    let preboot_subtype = match secure {
+        BOOT_MODE_NORMAL | BOOT_MODE_PKG => Some("1234567890PREB_0"),
+        BOOT_MODE_TOC => Some("TOC0_PREBOOT0000"),
+        _ => None,
+    };
+    let boot1 = match secure {
+        BOOT_MODE_NORMAL => ("12345678", "UBOOT_0000000000"),
+        BOOT_MODE_TOC => ("12345678", "TOC1_00000000000"),
+        BOOT_MODE_PKG if storage == STORAGE_SPINOR => ("12345678", "BOOTPKG-NOR00000"),
+        BOOT_MODE_PKG => ("12345678", "BOOTPKG-00000000"),
+        _ => return Err(format!("unsupported boot mode {secure}")),
+    };
+    let (boot0_primary, boot0_fallback) = if secure == BOOT_MODE_TOC {
+        let primary = match storage {
+            STORAGE_SDCARD | STORAGE_SD1 => ("12345678", "TOC0_SDCARD00000"),
+            STORAGE_NAND | STORAGE_SPINAND => ("12345678", "TOC0_NAND0000000"),
+            STORAGE_SPINOR => ("12345678", "TOC0_SPINOR00000"),
+            STORAGE_UFS => ("12345678", "TOC0_UFS00000000"),
+            _ => ("12345678", "TOC0_00000000000"),
+        };
+        (primary, ("12345678", "TOC0_00000000000"))
+    } else {
+        let primary = match storage {
+            STORAGE_NAND | STORAGE_SPINAND => ("BOOT", "BOOT0_0000000000"),
+            STORAGE_SPINOR => ("12345678", "1234567890BNOR_0"),
+            STORAGE_UFS => ("12345678", "1234567890BUFS_0"),
+            _ => ("12345678", "1234567890BOOT_0"),
+        };
+        (primary, ("12345678", "1234567890BOOT_0"))
+    };
+
+    let mut images = Vec::new();
+    if let Some(subtype) = preboot_subtype
+        && let Some(entry) = firmware.find_subtype(subtype)
+    {
+        let data = firmware.read_entry(entry)?;
+        if data.is_empty() || entry.encrypted {
+            return Err(format!("invalid boot component: {subtype}"));
+        }
+        images.push((TAG_PREBOOT, data));
+    }
+
+    let boot1_entry = firmware
+        .entry_by_subtype(boot1.0, boot1.1)
+        .or_else(|| firmware.find_subtype(boot1.1))
+        .ok_or_else(|| format!("missing boot component: {}/{}", boot1.0, boot1.1))?;
+    let boot1_data = firmware.read_entry(boot1_entry)?;
+    if boot1_data.is_empty() || boot1_entry.encrypted {
+        return Err(format!("invalid boot component: {}", boot1.1));
+    }
+    images.push((TAG_BOOT1, boot1_data));
+
+    let boot0_entry = firmware
+        .entry_by_subtype(boot0_primary.0, boot0_primary.1)
+        .or_else(|| firmware.find_subtype(boot0_primary.1))
+        .or_else(|| firmware.entry_by_subtype(boot0_fallback.0, boot0_fallback.1))
+        .or_else(|| firmware.find_subtype(boot0_fallback.1))
+        .ok_or_else(|| {
+            format!(
+                "missing boot component: {}/{}",
+                boot0_primary.0, boot0_primary.1
+            )
+        })?;
+    let boot0_data = firmware.read_entry(boot0_entry)?;
+    if boot0_data.is_empty() || boot0_entry.encrypted {
+        return Err(format!("invalid boot component: {}", boot0_primary.1));
+    }
+    images.push((TAG_BOOT0, boot0_data));
+
+    Ok(images)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::image::Firmware;
+    use std::{
+        collections::{BTreeMap, VecDeque},
+        io::Write,
+        sync::{Arc, Mutex},
+    };
+    use tempfile::NamedTempFile;
+
+    type WrittenChunks = Arc<Mutex<Vec<(u32, u32, Vec<u8>)>>>;
+
+    fn test_mbr_entries(entries: &[(&str, u32, u32, u32, u32)]) -> Vec<u8> {
+        let mut mbr = vec![0u8; 16 * 1024];
+        mbr[8..16].copy_from_slice(b"softw411");
+        mbr[24..28].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (ix, (name, start, sectors, keydata, ro)) in entries.iter().enumerate() {
+            let base = 32 + ix * 128;
+            mbr[base + 4..base + 8].copy_from_slice(&start.to_le_bytes());
+            mbr[base + 12..base + 16].copy_from_slice(&sectors.to_le_bytes());
+            mbr[base + 32..base + 32 + name.len()].copy_from_slice(name.as_bytes());
+            mbr[base + 52..base + 56].copy_from_slice(&keydata.to_le_bytes());
+            mbr[base + 56..base + 60].copy_from_slice(&ro.to_le_bytes());
+        }
+        let crc = crc32fast::hash(&mbr[4..]);
+        mbr[..4].copy_from_slice(&crc.to_le_bytes());
+        mbr
+    }
+
+    fn test_mbr(start: u32) -> Vec<u8> {
+        test_mbr_entries(&[("boot", start, 16, 0, 0)])
+    }
+
+    fn build_firmware_image(entries: &[(&str, &str, &str, Vec<u8>)]) -> (NamedTempFile, Firmware) {
+        let stride = 1024usize;
+        let mut bytes = vec![0u8; stride * (entries.len() + 1)];
+        bytes[..8].copy_from_slice(b"IMAGEWTY");
+        bytes[8..12].copy_from_slice(&0x300u32.to_le_bytes());
+        bytes[32..36].copy_from_slice(&(stride as u32).to_le_bytes());
+        bytes[60..64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+        for (ix, (name, main_type, subtype, data)) in entries.iter().enumerate() {
+            let pos = bytes.len() as u64;
+            bytes.extend_from_slice(data);
+            while !bytes.len().is_multiple_of(1024) {
+                bytes.push(0);
+            }
+            let entry = &mut bytes[(ix + 1) * stride..(ix + 2) * stride];
+            entry[..4].copy_from_slice(&256u32.to_le_bytes());
+            entry[8..8 + main_type.len()].copy_from_slice(main_type.as_bytes());
+            entry[16..16 + subtype.len()].copy_from_slice(subtype.as_bytes());
+            entry[36..36 + name.len()].copy_from_slice(name.as_bytes());
+            entry[292..300].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            entry[300..308].copy_from_slice(&(data.len() as u64).to_le_bytes());
+            entry[308..316].copy_from_slice(&pos.to_le_bytes());
+        }
+        let mut file = NamedTempFile::new().unwrap();
+        file.write_all(&bytes).unwrap();
+        let fw = Firmware::open(file.path()).unwrap();
+        (file, fw)
+    }
+
+    fn firmware_file() -> (NamedTempFile, Firmware) {
+        let mbr = test_mbr(128);
+        let config = b"[partition]\nname = boot\ndownloadfile = boot.fex\n";
+        build_firmware_image(&[
+            ("sunxi_mbr.fex", "12345678", "1234567890___MBR", mbr),
+            (
+                "sys_partition.fex",
+                "COMMON",
+                "SYS_CONFIG000000",
+                config.to_vec(),
+            ),
+            (
+                "boot.fex",
+                "RFSFAT16",
+                "BOOT_FEX00000000",
+                b"BOOTDATA".to_vec(),
+            ),
+        ])
+    }
+
+    fn sparse_with_hole() -> Vec<u8> {
+        let mut bytes = vec![0u8; 28];
+        bytes[..4].copy_from_slice(&0xed26_ff3au32.to_le_bytes());
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&28u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&12u16.to_le_bytes());
+        bytes[12..16].copy_from_slice(&4096u32.to_le_bytes());
+        bytes[16..20].copy_from_slice(&4u32.to_le_bytes());
+        bytes[20..24].copy_from_slice(&3u32.to_le_bytes());
+        let mut chunk = |kind: u16, blocks: u32, data: &[u8]| {
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&blocks.to_le_bytes());
+            bytes.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            bytes.extend_from_slice(data);
+        };
+        chunk(0xcac1, 1, &vec![0x11u8; 4096]);
+        chunk(0xcac3, 2, &[]);
+        chunk(0xcac2, 1, &0x2233_4455u32.to_le_bytes());
+        bytes
+    }
+
+    struct Mock {
+        port: Port,
+        mode: u32,
+        queries: BTreeMap<u32, u32>,
+        live_mbr: Option<Vec<u8>>,
+        written: WrittenChunks,
+        verify_calls: Arc<Mutex<Vec<(u32, u64)>>>,
+        fel_reads: VecDeque<Result<Vec<u8>, String>>,
+        fail_verify: bool,
+    }
+
+    impl Wire for Mock {
+        fn port(&self) -> &Port {
+            &self.port
+        }
+        fn mode(&mut self) -> Result<u32, String> {
+            Ok(self.mode)
+        }
+        fn fel_write(&mut self, _: u32, _: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+        fn fel_exec(&mut self, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+        fn fel_read(&mut self, _: u32, len: usize) -> Result<Vec<u8>, String> {
+            if let Some(next) = self.fel_reads.pop_front() {
+                return next;
+            }
+            let mut v = vec![0u8; len];
+            v[..4].copy_from_slice(&2u32.to_le_bytes());
+            Ok(v)
+        }
+        fn reconnect_fes(&mut self, _: &Port, _: Duration, _: &AtomicBool) -> Result<(), String> {
+            self.mode = 2;
+            Ok(())
+        }
+        fn fes_query(&mut self, cmd: u32, _: &[u8], len: usize) -> Result<Vec<u8>, String> {
+            if cmd == 0x0207 {
+                if let Some(mbr) = &self.live_mbr {
+                    return Ok(mbr.clone());
+                }
+                return Ok(test_mbr(*self.queries.get(&cmd).unwrap_or(&128)));
+            }
+            let value = *self.queries.get(&cmd).unwrap_or(&0);
+            Ok((0..len)
+                .map(|i| value.to_le_bytes().get(i).copied().unwrap_or(0))
+                .collect())
+        }
+        fn fes_chunk(&mut self, data: &[u8], addr: u32, tag: u32, _: bool) -> Result<(), String> {
+            self.written
+                .lock()
+                .unwrap()
+                .push((tag, addr, data.to_vec()));
+            Ok(())
+        }
+        fn fes_verify(&mut self, addr: u32, len: u64) -> Result<VerifyResp, String> {
+            self.verify_calls.lock().unwrap().push((addr, len));
+            let written = self.written.lock().unwrap();
+            let mut sum = Checksum::default();
+            let mut cursor = addr;
+            let mut remaining = len;
+            for (tag, chunk_addr, data) in written.iter() {
+                if *tag == TAG_FLASH && *chunk_addr == cursor && remaining > 0 {
+                    let take = (data.len() as u64).min(remaining) as usize;
+                    sum.update(&data[..take]);
+                    cursor = cursor.wrapping_add((take / 512) as u32);
+                    remaining -= take as u64;
+                }
+            }
+            let crc = sum.finalize();
+            Ok(VerifyResp {
+                flag: CRC_VALID_FLAG,
+                fes_crc: 0,
+                media_crc: if self.fail_verify {
+                    crc.wrapping_add(1)
+                } else {
+                    crc
+                },
+            })
+        }
+        fn fes_verify_status(&mut self, _: u32) -> Result<VerifyResp, String> {
+            Ok(VerifyResp {
+                flag: CRC_VALID_FLAG,
+                fes_crc: 0,
+                media_crc: 0,
+            })
+        }
+        fn fes_tool_mode(&mut self, _: u32, _: u32) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    fn mock(fail_verify: bool) -> Mock {
+        Mock {
+            port: Port {
+                bus: 1,
+                path: vec![1, 2],
+            },
+            mode: 2,
+            queries: BTreeMap::from([
+                (FES_QUERY_STORAGE, STORAGE_EMMC),
+                (FES_QUERY_SECURE, BOOT_MODE_NORMAL),
+                (FES_FLASH_SIZE, 4096),
+            ]),
+            live_mbr: None,
+            written: Arc::default(),
+            verify_calls: Arc::default(),
+            fel_reads: VecDeque::new(),
+            fail_verify,
+        }
+    }
+
+    #[test]
+    fn selected_mode_writes_only_selected_partition_and_verifies() {
+        let (_file, fw) = firmware_file();
+        assert!(fw.verify().is_empty(), "{:?}", fw.verify());
+        let mut mock = mock(false);
+        let mut events = Vec::new();
+        run_with_wire(
+            &mut mock,
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["boot".into()]),
+                verify: true,
+                post_action: PostAction::Reboot,
+            },
+            &AtomicBool::new(false),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+        let written = mock.written.lock().unwrap();
+        assert_eq!(written.len(), 1);
+        assert_eq!(written[0].0, TAG_FLASH);
+        assert_eq!(written[0].1, 128);
+        assert_eq!(written[0].2, b"BOOTDATA");
+        assert!(!events.iter().any(|event| matches!(
+            event,
+            Event::Stage(Stage::Erase | Stage::WriteMbr | Stage::WriteBoot)
+        )));
+    }
+
+    #[test]
+    fn keep_data_accepts_board_resized_udisk_updates_ro_rootfs_and_boot_images() {
+        // Firmware has bootloader at sector 0 (allowed!), ro rootfs, and auto-sized UDISK (sectors=0)
+        let fw_mbr = test_mbr_entries(&[
+            ("bootloader", 0, 16, 0, 0),
+            ("rootfs", 16, 32, 0, 1),
+            ("UDISK", 48, 0, 0, 0),
+        ]);
+        // Live board MBR has U-Boot-filled UDISK sectors (4000) and non-zero stamp!
+        let mut live_mbr = test_mbr_entries(&[
+            ("bootloader", 0, 16, 0, 0),
+            ("rootfs", 16, 32, 0, 1),
+            ("UDISK", 48, 4000, 0, 0),
+        ]);
+        live_mbr[28..32].copy_from_slice(&0x1234_5678u32.to_le_bytes());
+        let crc = crc32fast::hash(&live_mbr[4..]);
+        live_mbr[..4].copy_from_slice(&crc.to_le_bytes());
+
+        let config = b"[partition]\nname=bootloader\ndownloadfile=bootloader.fex\n\
+                       [partition]\nname=rootfs\ndownloadfile=rootfs.fex\n\
+                       [partition]\nname=UDISK\ndownloadfile=udisk.fex\n";
+        let (_file, fw) = build_firmware_image(&[
+            ("sunxi_mbr.fex", "12345678", "1234567890___MBR", fw_mbr),
+            (
+                "sys_partition.fex",
+                "COMMON",
+                "SYS_CONFIG000000",
+                config.to_vec(),
+            ),
+            (
+                "bootloader.fex",
+                "RFSFAT16",
+                "BOOTLOADER_FEX00",
+                b"BLDR".to_vec(),
+            ),
+            (
+                "rootfs.fex",
+                "RFSFAT16",
+                "ROOTFS_FEX000000",
+                b"ROOTFS".to_vec(),
+            ),
+            (
+                "udisk.fex",
+                "RFSFAT16",
+                "UDISK_FEX0000000",
+                b"UDISK".to_vec(),
+            ),
+            (
+                "u-boot.fex",
+                "12345678",
+                "UBOOT_0000000000",
+                b"UBOOT".to_vec(),
+            ),
+            (
+                "boot0.fex",
+                "12345678",
+                "1234567890BOOT_0",
+                b"BOOT0".to_vec(),
+            ),
+        ]);
+
+        let mut device = mock(false);
+        device.live_mbr = Some(live_mbr);
+        let mut events = Vec::new();
+        run_with_wire(
+            &mut device,
+            &fw,
+            &Options {
+                mode: Mode::KeepData,
+                verify: true,
+                post_action: PostAction::Reboot,
+            },
+            &AtomicBool::new(false),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+
+        let written = device.written.lock().unwrap();
+        let flash_addrs: Vec<u32> = written
+            .iter()
+            .filter(|(tag, _, _)| *tag == TAG_FLASH)
+            .map(|(_, addr, _)| *addr)
+            .collect();
+        // Both bootloader (sector 0) and ro rootfs (sector 16) were written; UDISK (sector 48) was skipped
+        assert_eq!(flash_addrs, vec![0, 16]);
+        // Boot1 & Boot0 were updated in KeepData mode, while Erase and MBR were skipped
+        assert!(written.iter().any(|(tag, _, _)| *tag == TAG_BOOT1));
+        assert!(written.iter().any(|(tag, _, _)| *tag == TAG_BOOT0));
+        assert!(
+            !written
+                .iter()
+                .any(|(tag, _, _)| *tag == TAG_ERASE || *tag == TAG_MBR)
+        );
+    }
+
+    #[test]
+    fn sparse_partition_skips_dont_care_holes_and_verifies_each_written_run() {
+        let fw_mbr = test_mbr_entries(&[("rootfs", 32, 64, 0, 0)]);
+        let config = b"[partition]\nname=rootfs\ndownloadfile=rootfs.fex\n";
+        let (_file, fw) = build_firmware_image(&[
+            (
+                "sunxi_mbr.fex",
+                "12345678",
+                "1234567890___MBR",
+                fw_mbr.clone(),
+            ),
+            (
+                "sys_partition.fex",
+                "COMMON",
+                "SYS_CONFIG000000",
+                config.to_vec(),
+            ),
+            (
+                "rootfs.fex",
+                "RFSFAT16",
+                "ROOTFS_FEX000000",
+                sparse_with_hole(),
+            ),
+        ]);
+        let mut device = mock(false);
+        device.live_mbr = Some(fw_mbr);
+        run_with_wire(
+            &mut device,
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["rootfs".into()]),
+                verify: true,
+                post_action: PostAction::Reboot,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let written = device.written.lock().unwrap();
+        assert_eq!(written.len(), 2);
+        // First run: sector 32, 4096 bytes
+        assert_eq!(written[0].1, 32);
+        assert_eq!(written[0].2.len(), 4096);
+        // Skipped 8192 bytes (16 sectors) -> second run at sector 32 + 24 = 56
+        assert_eq!(written[1].1, 56);
+        assert_eq!(written[1].2.len(), 4096);
+        assert_eq!(
+            *device.verify_calls.lock().unwrap(),
+            vec![(32, 4096), (56, 4096)]
+        );
+    }
+
+    #[test]
+    fn boot_image_selection_supports_nand_spinor_ufs_and_toc() {
+        let (_f, fw) = build_firmware_image(&[
+            (
+                "preboot.fex",
+                "12345678",
+                "TOC0_PREBOOT0000",
+                b"pre".to_vec(),
+            ),
+            ("toc1.fex", "12345678", "TOC1_00000000000", b"toc1".to_vec()),
+            ("toc0.fex", "12345678", "TOC0_SPINOR00000", b"toc0".to_vec()),
+            (
+                "bootpkg_nor.fex",
+                "12345678",
+                "BOOTPKG-NOR00000",
+                b"pkgnor".to_vec(),
+            ),
+            (
+                "boot0_nor.fex",
+                "12345678",
+                "1234567890BNOR_0",
+                b"bnor".to_vec(),
+            ),
+            (
+                "boot0_nand.fex",
+                "BOOT",
+                "BOOT0_0000000000",
+                b"bnand".to_vec(),
+            ),
+            (
+                "uboot.fex",
+                "12345678",
+                "UBOOT_0000000000",
+                b"uboot".to_vec(),
+            ),
+        ]);
+        let toc = load_boot_images(&fw, STORAGE_SPINOR, BOOT_MODE_TOC).unwrap();
+        assert_eq!(toc.len(), 3);
+        assert_eq!(toc[0].0, TAG_PREBOOT);
+        assert_eq!(toc[1].1, b"toc1");
+        assert_eq!(toc[2].1, b"toc0");
+
+        let pkg_nor = load_boot_images(&fw, STORAGE_SPINOR, BOOT_MODE_PKG).unwrap();
+        assert_eq!(pkg_nor[0].1, b"pkgnor");
+        assert_eq!(pkg_nor[1].1, b"bnor");
+
+        let nand = load_boot_images(&fw, STORAGE_NAND, BOOT_MODE_NORMAL).unwrap();
+        assert_eq!(nand[0].1, b"uboot");
+        assert_eq!(nand[1].1, b"bnand");
+    }
+
+    #[test]
+    fn init_dram_retries_transient_usb_read_errors() {
+        let mut fes = vec![0u8; 64];
+        fes[4..12].copy_from_slice(b"eGON.BT0");
+        fes[28..32].copy_from_slice(&0x2000u32.to_le_bytes());
+        fes[32..36].copy_from_slice(&0x1000u32.to_le_bytes());
+        let (_f, fw) = build_firmware_image(&[("fes1.fex", "FES", "FES_1-0000000000", fes)]);
+        let mut device = mock(false);
+        let mut ready = vec![0u8; 136];
+        ready[..4].copy_from_slice(&2u32.to_le_bytes());
+        device.fel_reads.push_back(Err("temporary timeout".into()));
+        device.fel_reads.push_back(Ok(ready));
+        init_dram(&mut device, &fw, &AtomicBool::new(false)).unwrap();
+    }
+
+    #[test]
+    fn refuses_unknown_capacity_changed_layout_and_missing_boot_before_writing() {
+        let (_file, firmware) = firmware_file();
+        for (mode, command, value) in [
+            (Mode::KeepData, FES_FLASH_SIZE, 0),
+            (Mode::Selected(vec!["boot".into()]), 0x0207, 256),
+            (Mode::EraseAll, FES_QUERY_STORAGE, STORAGE_EMMC),
+        ] {
+            let mut device = mock(false);
+            device.queries.insert(command, value);
+            let result = run_with_wire(
+                &mut device,
+                &firmware,
+                &Options {
+                    mode,
+                    ..Options::default()
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+            );
+            assert!(result.is_err());
+            assert!(device.written.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn verification_mismatch_is_a_failure() {
+        let (_file, fw) = firmware_file();
+        let mut mock = mock(true);
+        let error = run_with_wire(
+            &mut mock,
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["boot".into()]),
+                verify: true,
+                post_action: PostAction::Reboot,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(error.contains("checksum mismatch"), "{error}");
+    }
+
+    #[test]
+    fn many_devices_write_only_their_own_port_and_obey_cancellation() {
+        let (_file, fw) = firmware_file();
+        let ports = vec![
+            Port {
+                bus: 0,
+                path: b"port-a".to_vec(),
+            },
+            Port {
+                bus: 0,
+                path: b"port-b".to_vec(),
+            },
+        ];
+        let written = Arc::new(Mutex::new(BTreeMap::<Port, WrittenChunks>::new()));
+        let open_ports = written.clone();
+        let results = run_many_with(
+            ports.clone(),
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["boot".into()]),
+                verify: true,
+                post_action: PostAction::Reboot,
+            },
+            &AtomicBool::new(false),
+            move |port| {
+                let target = Arc::new(Mutex::new(Vec::new()));
+                open_ports
+                    .lock()
+                    .unwrap()
+                    .insert(port.clone(), target.clone());
+                Ok(Box::new(Mock {
+                    port: port.clone(),
+                    mode: 2,
+                    queries: BTreeMap::from([
+                        (FES_QUERY_STORAGE, STORAGE_EMMC),
+                        (FES_QUERY_SECURE, BOOT_MODE_NORMAL),
+                        (FES_FLASH_SIZE, 4096),
+                    ]),
+                    live_mbr: None,
+                    written: target,
+                    verify_calls: Arc::default(),
+                    fel_reads: VecDeque::new(),
+                    fail_verify: false,
+                }))
+            },
+            &mut |_, _| {},
+        );
+        assert_eq!(results.len(), 2);
+        let mut seen = std::collections::BTreeSet::new();
+        for (port, result) in results {
+            result.unwrap();
+            seen.insert(port);
+        }
+        assert_eq!(seen, ports.into_iter().collect());
+        let written = written.lock().unwrap();
+        for chunks in written.values() {
+            let chunks = chunks.lock().unwrap();
+            assert_eq!(chunks.len(), 1);
+            assert_eq!(chunks[0].2, b"BOOTDATA");
+        }
+        let mut saw_error_event = false;
+        let cancelled = run_many_with(
+            vec![Port {
+                bus: 0,
+                path: b"port-c".to_vec(),
+            }],
+            &fw,
+            &Options::default(),
+            &AtomicBool::new(true),
+            |port| {
+                Ok(Box::new(Mock {
+                    port,
+                    mode: 2,
+                    queries: BTreeMap::new(),
+                    live_mbr: None,
+                    written: Arc::default(),
+                    verify_calls: Arc::default(),
+                    fel_reads: VecDeque::new(),
+                    fail_verify: false,
+                }))
+            },
+            &mut |_, event| {
+                if matches!(event, Event::Error(ref msg) if msg == "cancelled") {
+                    saw_error_event = true;
+                }
+            },
+        );
+        assert!(cancelled[0].1.as_ref().unwrap_err().contains("cancelled"));
+        assert!(saw_error_event);
+    }
+}

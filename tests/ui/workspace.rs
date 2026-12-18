@@ -10,6 +10,242 @@ use shellrs::app::{SetHostMenuSort, Shortcut};
 use shellrs::settings::HostMenuSort;
 
 #[gpui_kit::test]
+fn title_bar_tools_can_be_dragged_into_a_new_order(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    use shellrs::settings::TitleBarItem;
+
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| {
+        let hosts = window.find("title-bar-slot-hosts").bounds();
+        let credentials = window.find("title-bar-slot-credentials").bounds();
+        let quick = window.find("title-bar-slot-quick-connect").bounds();
+        let adb = window.find("title-bar-slot-adb-devices").bounds();
+        assert!(hosts.left() < credentials.left());
+        assert!(quick.left() < adb.left());
+        let from = credentials.center();
+        let to = point(hosts.left() + px(2.), hosts.center().y);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(point(from.x - px(8.), from.y), Some(MouseButton::Left), cx);
+        assert!(window.try_find("title-bar-drag-preview").is_some());
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_up(to, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    let left = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .settings()
+            .read(cx)
+            .settings()
+            .title_bar
+            .left_order()
+            .to_vec()
+    });
+    assert_eq!(left[..2], [TitleBarItem::Credentials, TitleBarItem::Hosts]);
+    in_frame(cx, handle, |window, cx| {
+        let credentials = window.find("title-bar-slot-credentials").bounds();
+        let hosts = window.find("title-bar-slot-hosts").bounds();
+        let quick = window.find("title-bar-slot-quick-connect").bounds();
+        let adb = window.find("title-bar-slot-adb-devices").bounds();
+        assert!(credentials.left() < hosts.left());
+        let from = quick.center();
+        let to = point(adb.right() + px(3.), adb.center().y);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_up(to, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    let right = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .settings()
+            .read(cx)
+            .settings()
+            .title_bar
+            .right_order()
+            .to_vec()
+    });
+    assert_eq!(
+        right[..2],
+        [TitleBarItem::AdbDevices, TitleBarItem::QuickConnect]
+    );
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("quick-connect").is_none());
+        assert!(
+            window.find("title-bar-slot-adb-devices").bounds().left()
+                < window.find("title-bar-slot-quick-connect").bounds().left()
+        );
+        window.click("show-hosts", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.find("host-search").visible());
+    });
+}
+
+#[gpui_kit::test]
+fn locked_title_bar_ignores_drags_and_reset_only_restores_order(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    use shellrs::app::{MoveTitleBarItem, ResetTitleBarOrder, ToggleTitleBarLock};
+    use shellrs::settings::{TitleBarDrop, TitleBarItem};
+
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(MoveTitleBarItem((
+                TitleBarItem::QuickConnect,
+                TitleBarDrop::After(TitleBarItem::AdbDevices),
+            ))),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ToggleTitleBarLock), cx);
+    });
+    let order = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .settings()
+                .read(cx)
+                .settings()
+                .title_bar
+                .right_order()
+                .to_vec()
+        })
+    };
+    let is_locked = |cx: &mut TestAppContext| {
+        workspace.read_with(cx, |workspace, cx| {
+            workspace.settings().read(cx).settings().title_bar.locked()
+        })
+    };
+    let locked = order(cx);
+    assert_eq!(
+        locked[..2],
+        [TitleBarItem::AdbDevices, TitleBarItem::QuickConnect]
+    );
+    in_frame(cx, handle, |window, cx| {
+        let theme = window.find("title-bar-slot-theme").bounds().center();
+        let quick = window
+            .find("title-bar-slot-quick-connect")
+            .bounds()
+            .center();
+        window.pointer_down(quick, MouseButton::Left, cx);
+        window.pointer_move(theme, Some(MouseButton::Left), cx);
+        assert!(window.try_find("title-bar-drag-preview").is_none());
+        window.pointer_up(theme, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(order(cx), locked);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ResetTitleBarOrder), cx);
+    });
+    assert_eq!(
+        order(cx),
+        shellrs::settings::TitleBarSettings::default()
+            .right_order()
+            .to_vec()
+    );
+    assert!(is_locked(cx));
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ToggleTitleBarLock), cx);
+    });
+    assert!(!is_locked(cx));
+}
+
+#[gpui_kit::test]
+fn hidden_title_bar_tools_keep_their_place_and_dropdown_controls_drag_as_a_whole(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestEventExt;
+    use shellrs::settings::TitleBarItem;
+
+    let (handle, workspace) = open_workspace(cx);
+    workspace.update(cx, |workspace, cx| {
+        workspace.settings().update(cx, |store, cx| {
+            store.update(|settings| settings.window.show_serial_assistant = false, cx)
+        });
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("title-bar-slot-serial-assistant").is_none());
+    });
+    in_frame(cx, handle, |window, cx| {
+        let quick = window.find("title-bar-slot-quick-connect").bounds();
+        let from = window.find("new-local-terminal").bounds().center();
+        let to = point(quick.left() + px(2.), quick.center().y);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(point(from.x - px(8.), from.y), Some(MouseButton::Left), cx);
+        assert!(window.try_find("title-bar-drag-preview").is_some());
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        window.pointer_up(to, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    let order = workspace.read_with(cx, |workspace, cx| {
+        workspace
+            .settings()
+            .read(cx)
+            .settings()
+            .title_bar
+            .right_order()
+            .to_vec()
+    });
+    assert_eq!(order[0], TitleBarItem::LocalTerminal);
+    assert_eq!(order[1], TitleBarItem::QuickConnect);
+    assert_eq!(order[5], TitleBarItem::SerialAssistant);
+    assert!(workspace.read_with(cx, |workspace, _| {
+        workspace.local_terminal(LocalTerminalId(1)).is_none()
+    }));
+    workspace.update(cx, |workspace, cx| {
+        workspace.settings().update(cx, |store, cx| {
+            store.update(|settings| settings.window.show_serial_assistant = true, cx)
+        });
+    });
+    cx.run_until_parked();
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("title-bar-slot-serial-assistant").is_some());
+        let local = window.find("title-bar-slot-local-terminal").bounds();
+        let quick = window.find("title-bar-slot-quick-connect").bounds();
+        let serial = window.find("title-bar-slot-serial-assistant").bounds();
+        let temporary = window.find("title-bar-slot-temporary-connection").bounds();
+        assert!(local.left() < quick.left());
+        assert!(serial.left() < temporary.left());
+    });
+}
+
+#[gpui_kit::test]
+fn escaping_a_title_bar_drag_keeps_the_saved_order(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestEventExt;
+    use shellrs::settings::TitleBarSettings;
+
+    let (handle, workspace) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| {
+        let from = window.find("title-quick-connect").bounds().center();
+        let adb = window.find("title-bar-slot-adb-devices").bounds();
+        let to = point(adb.right() + px(3.), adb.center().y);
+        window.pointer_down(from, MouseButton::Left, cx);
+        window.pointer_move(point(from.x + px(8.), from.y), Some(MouseButton::Left), cx);
+        window.pointer_move(to, Some(MouseButton::Left), cx);
+        assert!(window.try_find("title-bar-drag-preview").is_some());
+        window.press("escape", cx);
+        assert!(window.try_find("title-bar-drag-preview").is_none());
+        window.pointer_up(to, MouseButton::Left, cx);
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        workspace.read_with(cx, |workspace, cx| {
+            workspace
+                .settings()
+                .read(cx)
+                .settings()
+                .title_bar
+                .right_order()
+                .to_vec()
+        }),
+        TitleBarSettings::default().right_order().to_vec()
+    );
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("quick-connect").is_none());
+    });
+}
+
+#[gpui_kit::test]
 fn hiding_the_host_sidebar_leaves_a_host_dropdown_in_the_title_bar(cx: &mut TestAppContext) {
     let (handle, _) = open_workspace(cx);
     in_frame(cx, handle, |window, _| {
