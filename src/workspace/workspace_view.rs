@@ -2723,22 +2723,6 @@ impl Workspace {
             }
             return;
         }
-        if command == crate::flashing::FlashingCommand::KillConflictingTools {
-            if !window.has_active_dialog(cx) {
-                let programs = panel.read(cx).conflicting_tools_summary();
-                confirm_danger(
-                    t!("flashing.tool.kill_title"),
-                    Some(t!("flashing.tool.kill_message", programs = programs)),
-                    t!("flashing.tool.kill_confirm"),
-                    Rc::new(move |_, cx| {
-                        panel.update(cx, |panel, cx| panel.command(command.clone(), cx))
-                    }),
-                    window,
-                    cx,
-                );
-            }
-            return;
-        }
         panel.update(cx, |panel, cx| panel.command(command, cx));
     }
 
@@ -2960,7 +2944,7 @@ impl Workspace {
     pub(super) fn flashing_needs_confirmation(&self, cx: &mut App) -> bool {
         self.flashing_tab.as_ref().is_some_and(|panel| {
             panel.update(cx, |panel, cx| {
-                if panel.drain_run_events() {
+                if panel.poll_native_work() {
                     cx.notify();
                 }
                 panel.is_burning() || panel.is_rebooting()

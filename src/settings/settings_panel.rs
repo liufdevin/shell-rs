@@ -1297,7 +1297,6 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     }
     if cfg!(windows) {
         let store = panel.store.clone();
-        let phoenix_store = panel.store.clone();
         let driver = panel.flashing_driver_check.read(cx);
         let checking = driver.is_checking();
         groups.push(
@@ -1347,27 +1346,6 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                 )
                 .description(driver.message())
                 .keywords(keywords(t!("flashing.driver.title"))),
-                SettingItem::new(
-                    t!("flashing.settings.phoenix"),
-                    SettingField::render(move |options, _, cx| {
-                        let enabled = phoenix_store.read(cx).settings().flashing_phoenix_console;
-                        let writer = phoenix_store.clone();
-                        Switch::new("flashing-phoenix-console")
-                            .with_size(options.size())
-                            .accessibility_label(t!("flashing.settings.phoenix"))
-                            .checked(enabled)
-                            .on_change(move |enabled, _, cx| {
-                                writer.update(cx, |store, cx| {
-                                    store.update(
-                                        |settings| settings.flashing_phoenix_console = *enabled,
-                                        cx,
-                                    )
-                                });
-                            })
-                    }),
-                )
-                .description(t!("flashing.settings.phoenix_description"))
-                .keywords(keywords(t!("flashing.settings.phoenix"))),
             ]),
         );
     }

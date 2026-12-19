@@ -14,12 +14,6 @@ flashing.settings.recent_limit:
 flashing.settings.recent_limit_description:
   zh-CN: 调小后只保留最新记录。设为 0 会清空并停止记录，仍会记住当前固件。
   en: Lowering the limit keeps only the newest entries. Setting it to 0 clears and disables history while keeping the current firmware selected.
-flashing.settings.phoenix:
-  zh-CN: 使用 PhoenixConsole 官方烧录引擎
-  en: Use the official PhoenixConsole engine
-flashing.settings.phoenix_description:
-  zh-CN: 默认关闭。开启后显示官方工具目录。固件就绪并检测到 FEL/FES 设备后自动烧录，切换引擎后请关闭并重新打开烧录页。
-  en: Off by default. Shows the official tool folder. Firmware is flashed automatically once ready and a FEL/FES device is detected. Close and reopen the flashing tab after switching engines.
 flashing.native.title:
   zh-CN: 固件工具
   en: Firmware tools
@@ -182,12 +176,6 @@ flashing.driver.windows_only:
 flashing.driver.worker_stopped:
   zh-CN: 驱动检测线程意外退出，请重新检测。
   en: The driver-check worker stopped unexpectedly. Check again.
-flashing.tool.choose:
-  zh-CN: 选择工具目录…
-  en: Choose tool folder…
-flashing.tool.invalid:
-  zh-CN: "工具目录不可用，请选择包含 PhoenixConsole.exe 及配套 DLL 的文件夹：%{path}"
-  en: "Choose a folder containing PhoenixConsole.exe and its DLLs: %{path}"
 flashing.firmware:
   zh-CN: 固件文件
   en: Firmware
@@ -581,9 +569,6 @@ flashing.mode.logical:
 flashing.mode.all:
   zh-CN: 全盘擦除
   en: Erase all
-flashing.mode.all_unavailable:
-  zh-CN: 此固件未提供全盘擦除所需的 usbtool 产品版本信息（1.0.0.1 或以上）；仍可选择保留数据或分区擦除
-  en: Full erase requires firmware with usbtool product version 1.0.0.1 or later. Keep data and logical erase remain available.
 flashing.adb.multiple:
   zh-CN: 检测到多台 USB ADB 设备，请在弹窗中选择要重启到 efex 的目标设备。
   en: Multiple USB ADB devices detected. Choose the target device to reboot to efex.
@@ -593,12 +578,6 @@ flashing.adb.pick_title:
 flashing.adb.pick_hint:
   zh-CN: "当前连接了多台 USB ADB 设备，点击目标设备发送 reboot efex："
   en: "Multiple USB ADB devices are connected. Select one to send reboot efex:"
-flashing.tool.ready:
-  zh-CN: 工具：%{path}
-  en: "Tool: %{path}"
-flashing.tool.missing:
-  zh-CN: 未找到 PhoenixConsole_Windows（需要 PhoenixConsole.exe 及配套 DLL）
-  en: PhoenixConsole_Windows was not found (PhoenixConsole.exe and its DLLs are required)
 flashing.log.title:
   zh-CN: 烧录日志
   en: Flash log
@@ -617,9 +596,6 @@ flashing.log.cleared:
 flashing.log.ready:
   zh-CN: 烧录页已就绪；选择固件后会自动等待设备。
   en: The flashing page is ready. Choosing firmware starts waiting for a device.
-flashing.log.tool_missing:
-  zh-CN: 未找到烧录工具，请选择包含 PhoenixConsole.exe 及配套 DLL 的工具目录，或把完整工具放到程序旁边的 PhoenixConsole_Windows 目录。
-  en: Choose a tool folder containing PhoenixConsole.exe and its DLLs, or place the complete tools in PhoenixConsole_Windows beside the program.
 flashing.log.pick_failed:
   zh-CN: 选择路径失败：%{error}
   en: "Could not choose a path: %{error}"
@@ -650,9 +626,6 @@ flashing.log.failed:
 flashing.log.stopped:
   zh-CN: 已停止等待或烧录。
   en: Waiting or flashing was stopped.
-flashing.log.start_failed:
-  zh-CN: 无法启动 PhoenixConsole：%{error}
-  en: "Could not start PhoenixConsole: %{error}"
 flashing.log.adb_reboot:
   zh-CN: 正在通过 ADB 重启设备 %{serial} 到 efex…
   en: "Rebooting %{serial} to efex over ADB…"
@@ -665,30 +638,6 @@ flashing.log.adb_no_device:
 flashing.log.adb_failed:
   zh-CN: ADB 命令失败：%{error}
   en: "ADB command failed: %{error}"
-flashing.tool.open:
-  zh-CN: 打开目录
-  en: Open folder
-flashing.tool.open_failed:
-  zh-CN: "无法打开工具目录：%{error}"
-  en: "Could not open tool folder: %{error}"
-flashing.tool.kill_button:
-  zh-CN: 结束冲突工具并重试
-  en: Terminate conflicting tools & retry
-flashing.tool.kill_title:
-  zh-CN: 结束冲突的烧录工具？
-  en: Terminate conflicting flashing tools?
-flashing.tool.kill_message:
-  zh-CN: "将强制结束以下正在运行的进程并重试：%{programs}"
-  en: "The following running processes will be terminated before retrying: %{programs}"
-flashing.tool.kill_confirm:
-  zh-CN: 强制结束
-  en: Terminate
-flashing.tool.killed:
-  zh-CN: "已结束 %{count} 个冲突进程，正在重试。"
-  en: "Terminated %{count} conflicting process(es); retrying."
-flashing.tool.kill_failed:
-  zh-CN: "无法结束冲突进程：%{error}"
-  en: "Could not terminate conflicting processes: %{error}"
 flashing.mode.label:
   zh-CN: 烧录方式
   en: Mode

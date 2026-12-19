@@ -10,5 +10,6 @@ pub use flash::{
     Event, Mode, Options, Port, PostAction, RawOptions, Stage, run, run_many, run_raw_many, scan,
 };
 pub use image::{
-    ConvertSummary, ConvertTarget, Entry, Firmware, Partition, PartitionChange, RepackSummary,
+    BootComponent, ConvertSummary, ConvertTarget, Entry, Firmware, Partition, PartitionChange,
+    RepackSummary,
 };

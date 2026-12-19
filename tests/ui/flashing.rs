@@ -9,79 +9,6 @@ fn enable_flashing(cx: &mut TestAppContext, workspace: &Entity<Workspace>) {
     cx.run_until_parked();
 }
 
-#[cfg(windows)]
-#[gpui_kit::test]
-fn phoenix_console_is_opt_in_and_replaces_the_native_controls(cx: &mut TestAppContext) {
-    init_app(cx);
-    let (handle, workspace) = open_workspace(cx);
-    enable_flashing(cx, &workspace);
-    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
-    in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-8", cx)
-    });
-    for _ in 0..8 {
-        if in_frame(cx, handle, |window, _| {
-            window
-                .try_find("flashing-phoenix-console")
-                .is_some_and(|field| field.visible())
-        }) {
-            break;
-        }
-        in_frame(cx, handle, |window, cx| {
-            let bounds = window.find("settings").bounds();
-            window.dispatch_event(
-                gpui_kit::ScrollEvent {
-                    position: point(bounds.right() - px(50.), bounds.center().y),
-                    delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-600.))),
-                    modifiers: Default::default(),
-                    touch_phase: gpui_kit::TouchPhase::Moved,
-                    source: gpui_kit::ScrollSource::Pointer,
-                }
-                .to_platform_input(),
-                cx,
-            );
-        });
-    }
-    in_frame(cx, handle, |window, cx| {
-        assert_eq!(
-            window.find("flashing-phoenix-console").checked(),
-            Some(false)
-        );
-        window.click("flashing-phoenix-console", cx);
-    });
-    let settings = workspace.read_with(cx, |workspace, _| workspace.settings().clone());
-    settings.update(cx, |store, _| {
-        assert!(store.settings().flashing_phoenix_console);
-        assert!(store.settings().flashing_enabled);
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.dispatch_action(Box::new(OpenFlashing), cx);
-    });
-    cx.run_until_parked();
-    in_frame(cx, handle, |window, _| {
-        assert!(window.find("flashing-choose-tool").visible());
-        assert!(window.try_find("flashing-native-inspect").is_none());
-    });
-    settings.update(cx, |store, cx| {
-        store.update(|settings| settings.flashing_phoenix_console = false, cx);
-    });
-    in_frame(cx, handle, |window, cx| {
-        assert!(window.find("flashing-choose-tool").visible());
-        window.dispatch_action(Box::new(CloseFlashing), cx);
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.dispatch_action(Box::new(OpenFlashing), cx);
-    });
-    in_frame(cx, handle, |window, _| {
-        assert!(window.try_find("flashing-choose-tool").is_none());
-        assert!(window.find("flashing-native-inspect").visible());
-        assert_eq!(
-            window.find("flashing-native-status").label(),
-            Some("等待 FEL/FES 设备")
-        );
-    });
-}
-
 #[gpui_kit::test]
 async fn flashing_driver_check_is_manual_read_only_and_can_be_retried(cx: &mut TestAppContext) {
     use shellrs::flashing::DriverReport;
@@ -373,7 +300,6 @@ async fn native_firmware_loads_without_phoenix_and_is_ready_to_flash_automatical
     settings.update(cx, |store, cx| {
         store.update(
             |settings| {
-                settings.flashing_tool_directory = Some(folder.path().join("missing"));
                 settings.flashing_partition_mode = true;
             },
             cx,
@@ -519,9 +445,7 @@ fn closing_the_flashing_tab_removes_it(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn reopening_flashing_preserves_the_saved_firmware_even_when_its_tool_is_unavailable(
-    cx: &mut TestAppContext,
-) {
+fn reopening_flashing_preserves_the_saved_firmware_when_missing(cx: &mut TestAppContext) {
     init_app(cx);
     let folder = tempfile::tempdir().unwrap();
     let firmware = folder.path().join("offline.img");
@@ -532,7 +456,6 @@ fn reopening_flashing_preserves_the_saved_firmware_even_when_its_tool_is_unavail
         store.update(
             |settings| {
                 settings.flashing_firmware_path = Some(firmware.clone());
-                settings.flashing_tool_directory = Some(folder.path().to_path_buf());
             },
             cx,
         );
@@ -554,76 +477,6 @@ fn reopening_flashing_preserves_the_saved_firmware_even_when_its_tool_is_unavail
         settings.read_with(cx, |settings, _| settings.settings().flashing_firmware_path),
         Some(firmware)
     );
-}
-
-#[cfg(windows)]
-#[gpui_kit::test]
-fn choosing_a_valid_tool_directory_is_saved_and_restored(cx: &mut TestAppContext) {
-    init_app(cx);
-    let directory = tempfile::tempdir().unwrap();
-    let tool = directory.path().join("PhoenixTools");
-    std::fs::create_dir(&tool).unwrap();
-    std::fs::write(tool.join("PhoenixConsole.exe"), []).unwrap();
-    std::fs::write(tool.join("adb.exe"), []).unwrap();
-    let (handle, workspace) = open_workspace(cx);
-    workspace.update(cx, |workspace, cx| {
-        workspace.settings().update(cx, |store, cx| {
-            store.update(|settings| settings.flashing_phoenix_console = true, cx);
-        });
-    });
-    enable_flashing(cx, &workspace);
-    in_frame(cx, handle, |window, cx| {
-        window.dispatch_action(Box::new(OpenFlashing), cx);
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.click("flashing-choose-tool", cx)
-    });
-    cx.simulate_path_prompt_response(|options| {
-        assert!(options.directories && !options.files && !options.multiple);
-        Some(vec![tool.clone()])
-    });
-    cx.run_until_parked();
-    workspace.read_with(cx, |workspace, cx| {
-        assert_eq!(
-            workspace
-                .settings()
-                .read(cx)
-                .settings()
-                .flashing_tool_directory,
-            Some(tool.clone())
-        );
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.click("flashing-choose-tool", cx)
-    });
-    cx.simulate_path_prompt_response(|_| Some(vec![directory.path().to_path_buf()]));
-    cx.run_until_parked();
-    workspace.read_with(cx, |workspace, cx| {
-        assert_eq!(
-            workspace
-                .settings()
-                .read(cx)
-                .settings()
-                .flashing_tool_directory,
-            Some(tool.clone())
-        );
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.dispatch_action(Box::new(CloseFlashing), cx);
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.dispatch_action(Box::new(OpenFlashing), cx);
-    });
-    in_frame(cx, handle, |window, _| {
-        assert!(
-            window
-                .find("flashing-tool-directory")
-                .label()
-                .unwrap()
-                .contains(tool.to_str().unwrap())
-        );
-        assert!(enabled(&window.find("flashing-choose")));
-    });
 }
 
 #[gpui_kit::test]

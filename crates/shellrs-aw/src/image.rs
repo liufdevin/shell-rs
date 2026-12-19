@@ -44,6 +44,12 @@ fn check_cancel(cancel: &AtomicBool) -> Result<(), String> {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BootComponent {
+    pub name: String,
+    pub entry: Entry,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub main_type: String,
@@ -452,6 +458,64 @@ impl Firmware {
         self.read_entry(mbr_entry)
     }
 
+    /// Return `boot0` and `boot1` boot components present in this firmware
+    /// (matching PhoenixConsole's partition listing where `boot0` and `boot1`
+    /// appear ahead of the MBR logical partitions).
+    pub fn boot_components(&self) -> Vec<BootComponent> {
+        let mut components = Vec::new();
+        let boot0 = self
+            .entry_by_subtype("12345678", "1234567890BOOT_0")
+            .or_else(|| self.find_subtype("1234567890BOOT_0"))
+            .or_else(|| self.entry("boot0_sdcard.fex"))
+            .or_else(|| self.entry_by_subtype("BOOT", "BOOT0_0000000000"))
+            .or_else(|| self.find_subtype("BOOT0_0000000000"))
+            .or_else(|| self.entry("boot0_nand.fex"))
+            .or_else(|| self.entry_by_subtype("12345678", "1234567890BNOR_0"))
+            .or_else(|| self.find_subtype("1234567890BNOR_0"))
+            .or_else(|| self.entry("boot0_spinor.fex"))
+            .or_else(|| self.entry_by_subtype("12345678", "1234567890BUFS_0"))
+            .or_else(|| self.find_subtype("1234567890BUFS_0"))
+            .or_else(|| self.entry("boot0_ufs.fex"))
+            .or_else(|| self.find_subtype("TOC0_00000000000"))
+            .or_else(|| self.find_subtype("TOC0_SDCARD00000"))
+            .or_else(|| self.find_subtype("TOC0_NAND0000000"))
+            .or_else(|| self.find_subtype("TOC0_SPINOR00000"))
+            .or_else(|| self.find_subtype("TOC0_UFS00000000"))
+            .or_else(|| self.entry("toc0.fex"));
+        if let Some(entry) = boot0
+            && entry.original > 0
+        {
+            components.push(BootComponent {
+                name: "boot0".into(),
+                entry: entry.clone(),
+            });
+        }
+
+        let boot1 = self
+            .entry_by_subtype("12345678", "BOOTPKG-00000000")
+            .or_else(|| self.find_subtype("BOOTPKG-00000000"))
+            .or_else(|| self.entry("boot_package.fex"))
+            .or_else(|| self.entry_by_subtype("12345678", "BOOTPKG-NOR00000"))
+            .or_else(|| self.find_subtype("BOOTPKG-NOR00000"))
+            .or_else(|| self.entry("boot_package_nor.fex"))
+            .or_else(|| self.entry_by_subtype("12345678", "UBOOT_0000000000"))
+            .or_else(|| self.find_subtype("UBOOT_0000000000"))
+            .or_else(|| self.entry("u-boot.fex"))
+            .or_else(|| self.entry("uboot.fex"))
+            .or_else(|| self.entry_by_subtype("12345678", "TOC1_00000000000"))
+            .or_else(|| self.find_subtype("TOC1_00000000000"))
+            .or_else(|| self.entry("toc1.fex"));
+        if let Some(entry) = boot1
+            && entry.original > 0
+        {
+            components.push(BootComponent {
+                name: "boot1".into(),
+                entry: entry.clone(),
+            });
+        }
+        components
+    }
+
     pub fn partitions(&self) -> Result<Vec<Partition>, String> {
         let mbr = self.mbr()?;
         let raw_parts = parse_mbr(&mbr)?;
@@ -722,24 +786,48 @@ impl Firmware {
     ) -> Result<u64, String> {
         check_cancel(cancel)?;
         let parts = self.partitions()?;
-        let part = parts
-            .iter()
-            .find(|p| p.name.eq_ignore_ascii_case(name))
-            .ok_or_else(|| format!("unknown partition {name}"))?;
-        let entry = part
-            .entry
-            .as_ref()
-            .ok_or_else(|| format!("{} has no image", part.name))?;
+        let (entry, is_boot) =
+            if let Some(part) = parts.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+                let entry = part
+                    .entry
+                    .as_ref()
+                    .ok_or_else(|| format!("{} has no image", part.name))?
+                    .clone();
+                (entry, false)
+            } else if let Some(boot) = self
+                .boot_components()
+                .into_iter()
+                .find(|b| b.name.eq_ignore_ascii_case(name))
+            {
+                (boot.entry, true)
+            } else {
+                return Err(format!("unknown partition {name}"));
+            };
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut out = File::create_new(destination).map_err(|e| e.to_string())?;
-        let mut src = self.open_entry(entry)?;
-        let size = sparse::stream_expanded(&mut src, 0, entry.original, |_, buf| {
-            check_cancel(cancel)?;
-            out.write_all(buf).map_err(|e| e.to_string())
-        })?;
-        Ok(size)
+        let mut src = self.open_entry(&entry)?;
+        if is_boot {
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total = 0u64;
+            loop {
+                check_cancel(cancel)?;
+                let n = src.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                out.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+                total += n as u64;
+            }
+            Ok(total)
+        } else {
+            let size = sparse::stream_expanded(&mut src, 0, entry.original, |_, buf| {
+                check_cancel(cancel)?;
+                out.write_all(buf).map_err(|e| e.to_string())
+            })?;
+            Ok(size)
+        }
     }
 
     pub fn compare(&self, other: &Self) -> Result<Vec<PartitionChange>, String> {
@@ -1031,6 +1119,17 @@ impl Firmware {
                         candidate.offset == entry.offset && candidate.name == entry.name
                     })
                     .ok_or_else(|| format!("entry {} not found", entry.name))?
+            } else if let Some(boot) = self
+                .boot_components()
+                .into_iter()
+                .find(|b| b.name.eq_ignore_ascii_case(target_name))
+            {
+                self.entries
+                    .iter()
+                    .position(|candidate| {
+                        candidate.offset == boot.entry.offset && candidate.name == boot.entry.name
+                    })
+                    .ok_or_else(|| format!("entry {} not found", boot.entry.name))?
             } else {
                 self.entries
                     .iter()
@@ -1653,5 +1752,30 @@ mod tests {
             )
             .unwrap_err();
         assert!(err.contains("exceeds partition capacity"));
+
+        // boot0 and boot1 are surfaced as boot components and support extract & repack.
+        let boot_names: Vec<_> = fw.boot_components().into_iter().map(|b| b.name).collect();
+        assert_eq!(boot_names, vec!["boot0", "boot1"]);
+        let extracted_boot1 = dir.path().join("extracted_boot1.bin");
+        fw.extract_partition("boot1", &extracted_boot1).unwrap();
+        assert_eq!(fs::read(&extracted_boot1).unwrap(), uboot);
+        let new_boot1 = dir.path().join("new_boot1.bin");
+        fs::write(&new_boot1, b"NEW_BOOT1_PAYLOAD").unwrap();
+        let repacked_boot1_img = dir.path().join("repacked_boot1.img");
+        let boot1_summary = fw
+            .repack_with_replacements(
+                &[("boot1".into(), new_boot1)],
+                &repacked_boot1_img,
+                &AtomicBool::new(false),
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(boot1_summary.replaced, vec!["boot1"]);
+        let reopened_boot1 = Firmware::open(&repacked_boot1_img).unwrap();
+        let verify_boot1 = dir.path().join("verify_boot1.bin");
+        reopened_boot1
+            .extract_partition("boot1", &verify_boot1)
+            .unwrap();
+        assert_eq!(fs::read(&verify_boot1).unwrap(), b"NEW_BOOT1_PAYLOAD");
     }
 }

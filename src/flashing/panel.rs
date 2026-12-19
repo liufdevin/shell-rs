@@ -36,18 +36,14 @@ use crate::settings::SettingsStore;
 use crate::shared::{ClosableTabTitle, RightClickMenu as _, close_tab_items};
 use crate::terminal::TerminalInteraction;
 
-use super::firmware::FirmwareCapabilities;
 use super::model::{DeviceProgress, FirmwarePartition, FlashPostAction, PartitionStatus};
 use super::process::{
     AdbDeviceCandidate, AdbReboot, FirmwareInfo, inspect_firmware, start_adb_reboot,
 };
 use super::source::{self, Observation, SourceState};
-use super::{
-    Completion, EraseMode, FlashProgress, ParsedLine, Phase, Run, RunEvent, start_wait, tool_dir,
-};
+use super::{EraseMode, FlashProgress, ParsedLine, Phase, Run, RunEvent};
 
 const MAX_LOG_LINES: usize = 4000;
-const DEVICE_CLAIM_NOTICE: Duration = Duration::from_secs(15);
 const DEFAULT_LOG_WIDTH: f32 = 380.;
 const MIN_LOG_WIDTH: f32 = 260.;
 const MAX_LOG_WIDTH: f32 = 760.;
@@ -56,8 +52,6 @@ const MAX_LOG_WIDTH: f32 = 760.;
 /// the panel and gives them back to it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FlashingCommand {
-    ChooseToolDirectory,
-    OpenToolDirectory,
     ChooseFirmware,
     SelectFirmwarePath(PathBuf),
     ClearRecentFirmwares,
@@ -75,7 +69,6 @@ pub enum FlashingCommand {
     SelectAllPartitions,
     InvertPartitions,
     ClearPartitions,
-    KillConflictingTools,
     ResetLayout,
     InspectFirmwareOffline,
     ExtractFirmware,
@@ -174,12 +167,10 @@ pub struct FlashingPanel {
     dispatch: FocusHandle,
     settings: Entity<SettingsStore>,
     focus_handle: FocusHandle,
-    phoenix: bool,
     verify: bool,
     post_action: FlashPostAction,
     auto_flash: bool,
     firmware_encrypted: bool,
-    tool_dir: Option<PathBuf>,
     firmware: Option<PathBuf>,
     mode: EraseMode,
     partition_mode: bool,
@@ -188,7 +179,7 @@ pub struct FlashingPanel {
     partition_error: Option<String>,
     partition_search_input: Option<Entity<InputState>>,
     partition_filter: String,
-    capabilities: Option<FirmwareCapabilities>,
+    firmware_inspected: bool,
     inspection: Option<Run>,
     inspection_receiver: Option<Receiver<Result<FirmwareInfo, String>>>,
     source: SourceState,
@@ -206,23 +197,16 @@ pub struct FlashingPanel {
     log_search_input: Option<Entity<InputState>>,
     log_filter: String,
     log_errors_only: bool,
-    conflicting_tools: Vec<String>,
     follow: bool,
     scroll: ScrollHandle,
     started: Instant,
     burn_started: Option<Instant>,
     burn_log_started: Option<Duration>,
     last_duration: Option<Duration>,
-    run: Option<Run>,
-    receiver: Option<Receiver<RunEvent>>,
-    restart_at: Option<Instant>,
     picking: bool,
-    listening: bool,
-    wait_timed_out: bool,
     #[cfg(windows)]
     device_watch: Option<super::device_monitor::DeviceWatch>,
     fel_devices: BTreeSet<String>,
-    device_lost_at: Option<Instant>,
     closed: bool,
     adb_run: Option<Run>,
     adb_trigger: Option<Receiver<Result<AdbReboot, String>>>,
@@ -270,13 +254,7 @@ impl FlashingPanel {
         let post_action = saved.flashing_post_action;
         let auto_flash = saved.flashing_auto_flash.unwrap_or(true);
         let firmware = saved.flashing_firmware_path.clone();
-        let phoenix = saved.flashing_phoenix_console;
-        let tool_dir = if phoenix {
-            tool_dir(saved.flashing_tool_directory.as_deref())
-        } else {
-            None
-        };
-        let phase = if firmware.is_some() && (!phoenix || tool_dir.is_some()) {
+        let phase = if firmware.is_some() {
             Phase::ReadingFirmware
         } else {
             Phase::NoFirmware
@@ -298,12 +276,10 @@ impl FlashingPanel {
             dispatch,
             settings,
             focus_handle,
-            phoenix,
             verify,
             post_action,
             auto_flash,
             firmware_encrypted: false,
-            tool_dir,
             firmware,
             mode,
             partition_mode: saved.flashing_partition_mode,
@@ -312,7 +288,7 @@ impl FlashingPanel {
             partition_error: None,
             partition_search_input: None,
             partition_filter: String::new(),
-            capabilities: None,
+            firmware_inspected: false,
             inspection: None,
             inspection_receiver: None,
             source: SourceState::default(),
@@ -330,23 +306,16 @@ impl FlashingPanel {
             log_search_input: None,
             log_filter: String::new(),
             log_errors_only: false,
-            conflicting_tools: Vec::new(),
             follow: true,
             scroll: ScrollHandle::new(),
             started: Instant::now(),
             burn_started: None,
             burn_log_started: None,
             last_duration: None,
-            run: None,
-            receiver: None,
-            restart_at: None,
             picking: false,
-            listening: false,
-            wait_timed_out: false,
             #[cfg(windows)]
             device_watch: None,
             fel_devices: BTreeSet::new(),
-            device_lost_at: None,
             closed: false,
             adb_run: None,
             adb_trigger: None,
@@ -370,22 +339,7 @@ impl FlashingPanel {
             _input_subscriptions: Vec::new(),
             _ticks: Task::ready(()),
         };
-        panel.append(
-            if phoenix {
-                t!("flashing.log.ready")
-            } else {
-                t!("flashing.native.ready")
-            },
-            Tone::Muted,
-            Instant::now(),
-        );
-        if phoenix && panel.tool_dir.is_none() {
-            panel.append(
-                t!("flashing.log.tool_missing"),
-                Tone::Danger,
-                Instant::now(),
-            );
-        }
+        panel.append(t!("flashing.native.ready"), Tone::Muted, Instant::now());
         panel._ticks = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
@@ -424,15 +378,11 @@ impl FlashingPanel {
     }
 
     fn running(&self) -> bool {
-        self.phase.is_waiting()
-            || self.is_burning()
+        self.is_burning()
             || self.native_task.is_some()
             || self.native_scan.is_some()
             || self.source_retry_at.is_some()
-            || matches!(
-                self.phase,
-                Phase::Unclaimed | Phase::FirmwareMissing | Phase::FirmwareUpdating
-            )
+            || matches!(self.phase, Phase::FirmwareMissing | Phase::FirmwareUpdating)
     }
 
     fn can_configure(&self) -> bool {
@@ -445,26 +395,6 @@ impl FlashingPanel {
             && !self.picking
     }
 
-    fn can_choose_tool(&self) -> bool {
-        self.phoenix
-            && self.can_configure()
-            && !self.running()
-            && self.run.is_none()
-            && self.retiring.is_none()
-    }
-
-    fn supports_mode(&self, mode: EraseMode) -> bool {
-        if !self.phoenix {
-            return true;
-        }
-        self.capabilities
-            .as_ref()
-            .is_none_or(|capabilities| match mode {
-                EraseMode::KeepData | EraseMode::EraseLogical => true,
-                EraseMode::EraseAll => capabilities.full_erase(),
-            })
-    }
-
     fn can_wait(&self) -> bool {
         self.can_configure()
             && !matches!(self.phase, Phase::FirmwareMissing | Phase::FirmwareUpdating)
@@ -475,38 +405,16 @@ impl FlashingPanel {
     }
 
     fn can_reboot(&self) -> bool {
-        if self.phoenix {
-            self.listening && self.phase.is_waiting() && !self.is_rebooting()
-        } else {
-            !self.running() && !self.is_rebooting()
-        }
-    }
-
-    pub(crate) fn conflicting_tools_summary(&self) -> String {
-        self.conflicting_tools.join(", ")
+        !self.running() && !self.is_rebooting()
     }
 
     pub fn command(&mut self, command: FlashingCommand, cx: &mut Context<Self>) {
         if self.closed {
             return;
         }
-        if self.drain_run_events() {
-            cx.notify();
-        }
         match command {
-            FlashingCommand::ChooseToolDirectory
-            | FlashingCommand::OpenToolDirectory
-            | FlashingCommand::KillConflictingTools
-                if !self.phoenix =>
-            {
-                return;
-            }
-            FlashingCommand::ChooseToolDirectory => self.choose_tool_directory(cx),
-            FlashingCommand::OpenToolDirectory => self.open_tool_directory(),
             FlashingCommand::ChooseFirmware => self.choose_firmware(cx),
-            FlashingCommand::SelectFirmwarePath(path)
-                if (!self.phoenix || self.tool_dir.is_some()) && self.can_configure() =>
-            {
+            FlashingCommand::SelectFirmwarePath(path) if self.can_configure() => {
                 self.select_firmware(path, cx);
             }
             FlashingCommand::ClearRecentFirmwares => {
@@ -533,7 +441,7 @@ impl FlashingPanel {
                 self.log_errors_only = !self.log_errors_only;
             }
             FlashingCommand::SetMode(mode) => {
-                if !self.can_configure() || !self.supports_mode(mode) {
+                if !self.can_configure() {
                     return;
                 }
                 self.mode = mode;
@@ -597,7 +505,6 @@ impl FlashingPanel {
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
-            FlashingCommand::KillConflictingTools => self.kill_conflicting_tools(cx),
             FlashingCommand::ResetLayout => {
                 self.settings.update(cx, |store, cx| {
                     store.update(|settings| settings.flashing_log_width = None, cx);
@@ -614,20 +521,20 @@ impl FlashingPanel {
                 self.extract_single_partition(partition, cx)
             }
             FlashingCommand::CompareFirmware => self.choose_comparison(cx),
-            FlashingCommand::ToggleVerify if !self.phoenix && self.can_configure() => {
+            FlashingCommand::ToggleVerify if self.can_configure() => {
                 self.verify = !self.verify;
                 let verify = self.verify;
                 self.settings.update(cx, |store, cx| {
                     store.update(|settings| settings.flashing_verify = Some(verify), cx);
                 });
             }
-            FlashingCommand::SetPostAction(action) if !self.phoenix && self.can_configure() => {
+            FlashingCommand::SetPostAction(action) if self.can_configure() => {
                 self.post_action = action;
                 self.settings.update(cx, |store, cx| {
                     store.update(|settings| settings.flashing_post_action = action, cx);
                 });
             }
-            FlashingCommand::ToggleAutoFlash if !self.phoenix && self.can_configure() => {
+            FlashingCommand::ToggleAutoFlash if self.can_configure() => {
                 self.auto_flash = !self.auto_flash;
                 let auto_flash = self.auto_flash;
                 self.settings.update(cx, |store, cx| {
@@ -642,12 +549,12 @@ impl FlashingPanel {
             }
             FlashingCommand::StartNativeFlash => self.start_manual_native_burn(cx),
             FlashingCommand::RefreshNativePorts => self.refresh_native_ports(cx),
-            FlashingCommand::ToggleTargetPort(label) if !self.phoenix && self.can_configure() => {
+            FlashingCommand::ToggleTargetPort(label) if self.can_configure() => {
                 if !self.excluded_ports.remove(&label) {
                     self.excluded_ports.insert(label);
                 }
             }
-            FlashingCommand::SelectAllTargetPorts if !self.phoenix && self.can_configure() => {
+            FlashingCommand::SelectAllTargetPorts if self.can_configure() => {
                 self.excluded_ports.clear();
             }
             FlashingCommand::FlashRawImage => self.choose_raw_image(cx),
@@ -671,7 +578,7 @@ impl FlashingPanel {
     }
 
     fn choose_comparison(&mut self, cx: &mut Context<Self>) {
-        if self.phoenix || !self.can_configure() || self.firmware.is_none() {
+        if !self.can_configure() || self.firmware.is_none() {
             return;
         }
         self.picking = true;
@@ -696,7 +603,7 @@ impl FlashingPanel {
     }
 
     fn extract_single_partition(&mut self, partition: String, cx: &mut Context<Self>) {
-        if self.phoenix || !self.can_configure() || !self.source.ready() {
+        if !self.can_configure() || !self.source.ready() {
             return;
         }
         let Some(firmware) = self.firmware.clone() else {
@@ -715,7 +622,7 @@ impl FlashingPanel {
     }
 
     fn choose_raw_image(&mut self, cx: &mut Context<Self>) {
-        if self.phoenix || !self.can_configure() || self.firmware.is_none() {
+        if !self.can_configure() || self.firmware.is_none() {
             return;
         }
         self.picking = true;
@@ -757,7 +664,7 @@ impl FlashingPanel {
     }
 
     fn choose_convert_output(&mut self, target: shellrs_aw::ConvertTarget, cx: &mut Context<Self>) {
-        if self.phoenix || !self.can_configure() || !self.source.ready() {
+        if !self.can_configure() || !self.source.ready() {
             return;
         }
         let Some(firmware) = self.firmware.clone() else {
@@ -804,7 +711,7 @@ impl FlashingPanel {
     }
 
     fn choose_replace_and_repack(&mut self, partition: String, cx: &mut Context<Self>) {
-        if self.phoenix || !self.can_configure() || !self.source.ready() {
+        if !self.can_configure() || !self.source.ready() {
             return;
         }
         let Some(firmware) = self.firmware.clone() else {
@@ -883,7 +790,7 @@ impl FlashingPanel {
     }
 
     fn begin_native_scan(&mut self, intent: NativeScanIntent, cx: &mut Context<Self>) {
-        if self.closed || self.phoenix || self.native_task.is_some() || self.native_scan.is_some() {
+        if self.closed || self.native_task.is_some() || self.native_scan.is_some() {
             return;
         }
         let scanner = self.native_scanner.clone();
@@ -898,7 +805,6 @@ impl FlashingPanel {
 
     fn start_manual_native_burn(&mut self, cx: &mut Context<Self>) {
         if self.closed
-            || self.phoenix
             || self.picking
             || self.native_task.is_some()
             || self.native_scan.is_some()
@@ -919,17 +825,14 @@ impl FlashingPanel {
     }
 
     fn can_manual_native_flash(&self) -> bool {
-        !self.phoenix && self.native_plan().is_some() && !self.fel_devices.is_empty()
+        self.native_plan().is_some() && !self.fel_devices.is_empty()
     }
 
     fn native_plan(&self) -> Option<NativePlan> {
-        if self.phoenix
-            || !self.can_wait()
+        if !self.can_wait()
             || self.phase != Phase::Ready
-            || self.capabilities.is_none()
-            || self.run.is_some()
+            || !self.firmware_inspected
             || self.retiring.is_some()
-            || !self.supports_mode(self.mode)
         {
             return None;
         }
@@ -968,8 +871,7 @@ impl FlashingPanel {
     }
 
     fn native_auto_ready(&self) -> bool {
-        !self.phoenix
-            && self.auto_flash
+        self.auto_flash
             && self.native_plan().is_some()
             && self
                 .fel_devices
@@ -979,7 +881,6 @@ impl FlashingPanel {
 
     fn begin_auto_native_burn(&mut self, cx: &App) -> bool {
         if self.closed
-            || self.phoenix
             || self.picking
             || self.native_task.is_some()
             || self.native_scan.is_some()
@@ -1124,7 +1025,6 @@ impl FlashingPanel {
 
     fn start_native_work(&mut self, work: NativeWork, cx: &mut Context<Self>) {
         if self.closed
-            || self.phoenix
             || !self.can_configure()
             || !self.source.ready()
             || self.source_reload_pending
@@ -1471,7 +1371,7 @@ impl FlashingPanel {
         cx.notify();
     }
 
-    fn poll_native_work(&mut self) -> bool {
+    pub(crate) fn poll_native_work(&mut self) -> bool {
         let mut changed = false;
         while let Some(receiver) = &self.native_task {
             let event = match receiver.try_recv() {
@@ -1793,26 +1693,6 @@ impl FlashingPanel {
         });
     }
 
-    fn open_tool_directory(&mut self) {
-        let Some(dir) = &self.tool_dir else {
-            return;
-        };
-        #[cfg(windows)]
-        {
-            if let Err(error) = std::process::Command::new("explorer").arg(dir).spawn() {
-                self.append(
-                    t!("flashing.tool.open_failed", error = error.to_string()),
-                    Tone::Danger,
-                    Instant::now(),
-                );
-            }
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = dir;
-        }
-    }
-
     fn save_log(&mut self, cx: &mut Context<Self>) {
         let content = self.full_log_text();
         if content.trim().is_empty() {
@@ -1858,50 +1738,6 @@ impl FlashingPanel {
         .detach();
     }
 
-    fn kill_conflicting_tools(&mut self, cx: &mut Context<Self>) {
-        cx.spawn(async move |panel, cx| {
-            let result = cx
-                .background_spawn(async { super::tool_conflict::terminate_conflicts() })
-                .await;
-            let _ = panel.update(cx, |panel, cx| {
-                match result {
-                    Ok(count) => {
-                        panel.conflicting_tools.clear();
-                        panel.append(
-                            t!("flashing.tool.killed", count = count),
-                            Tone::Success,
-                            Instant::now(),
-                        );
-                        panel.partition_error = None;
-                        panel.source_retry_at = None;
-                        if panel.firmware.is_some() && panel.tool_dir.is_some() {
-                            if panel.partitions.is_empty() {
-                                panel.phase = Phase::ReadingFirmware;
-                            } else {
-                                panel.configure_wait();
-                            }
-                        }
-                    }
-                    Err(error) => {
-                        panel.append(
-                            t!("flashing.tool.kill_failed", error = error),
-                            Tone::Danger,
-                            Instant::now(),
-                        );
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn refresh_conflicts(&mut self) {
-        if let Ok(conflicts) = super::tool_conflict::conflict_names() {
-            self.conflicting_tools = conflicts;
-        }
-    }
-
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.partition_search_input.is_none() {
             let input = cx.new(|cx| {
@@ -1932,80 +1768,9 @@ impl FlashingPanel {
         }
     }
 
-    fn choose_tool_directory(&mut self, cx: &mut Context<Self>) {
-        if !self.can_choose_tool() {
-            return;
-        }
-        self.picking = true;
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some(t!("flashing.tool.choose")),
-        });
-        cx.spawn(async move |panel, cx| {
-            let result = picked.await;
-            let _ = panel.update(cx, |panel, cx| {
-                if !panel.picking {
-                    return;
-                }
-                panel.picking = false;
-                match result {
-                    Ok(Ok(Some(paths))) => {
-                        if let Some(path) = paths.into_iter().next() {
-                            panel.select_tool_directory(path, cx);
-                        }
-                    }
-                    Ok(Err(error)) => panel.append(
-                        t!("flashing.log.pick_failed", error = error.to_string()),
-                        Tone::Danger,
-                        Instant::now(),
-                    ),
-                    _ => {}
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn select_tool_directory(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if !super::process::is_tool_dir(&path) {
-            self.append(
-                t!("flashing.tool.invalid", path = path.display()),
-                Tone::Danger,
-                Instant::now(),
-            );
-            return;
-        }
-        self.tool_dir = Some(path.clone());
-        self.partitions.clear();
-        self.selected_partitions.clear();
-        self.partition_error = None;
-        self.capabilities = None;
-        self.phase = if self.firmware.is_some() {
-            Phase::ReadingFirmware
-        } else {
-            Phase::NoFirmware
-        };
-        self.append(
-            t!("flashing.tool.ready", path = path.display()),
-            Tone::Normal,
-            Instant::now(),
-        );
-        self.settings.update(cx, |store, cx| {
-            store.update(|settings| settings.flashing_tool_directory = Some(path), cx);
-        });
-    }
-
     fn choose_firmware(&mut self, cx: &mut Context<Self>) {
-        if (self.phoenix && self.tool_dir.is_none()) || !self.can_configure() {
+        if !self.can_configure() {
             return;
-        }
-        let was_waiting = self.phase.is_waiting();
-        if was_waiting {
-            self.retire_listener();
-            self.phase = Phase::Ready;
         }
         self.picking = true;
         let picked = super::picker::choose_firmware(self.firmware.clone(), cx);
@@ -2024,9 +1789,6 @@ impl FlashingPanel {
                         Instant::now(),
                     ),
                     _ => {}
-                }
-                if was_waiting && panel.phase == Phase::Ready {
-                    panel.configure_wait();
                 }
                 cx.notify();
             });
@@ -2047,7 +1809,6 @@ impl FlashingPanel {
             );
             return;
         }
-        self.retire_listener();
         self.source = SourceState::default();
         self.source_probe = None;
         self.next_source_probe = Instant::now();
@@ -2068,7 +1829,7 @@ impl FlashingPanel {
         self.partitions.clear();
         self.selected_partitions.clear();
         self.partition_error = None;
-        self.capabilities = None;
+        self.firmware_inspected = false;
         self.last_result = None;
         self.last_duration = None;
         self.burn_log_started = None;
@@ -2083,15 +1844,6 @@ impl FlashingPanel {
         cx.notify();
     }
 
-    fn retire_listener(&mut self) {
-        self.stop_process();
-        self.device_lost_at = None;
-        self.receiver = None;
-        if let Some(run) = self.run.take() {
-            self.retiring = Some(run);
-        }
-    }
-
     fn configure_wait(&mut self) {
         if self.source_partition_names.is_some() {
             self.source_partition_names = Some(
@@ -2102,67 +1854,14 @@ impl FlashingPanel {
                     .collect(),
             );
         }
-        self.retire_listener();
         self.progress.clear();
         self.last_result = None;
         self.last_duration = None;
-        if self.firmware.is_none() {
-            self.phase = Phase::NoFirmware;
-        } else if self.phoenix && self.can_wait() {
-            self.phase = Phase::Waiting;
-            self.restart_at = Some(Instant::now());
+        self.phase = if self.firmware.is_none() {
+            Phase::NoFirmware
         } else {
-            self.phase = Phase::Ready;
-        }
-    }
-
-    fn start_wait(&mut self, cx: &mut Context<Self>) {
-        if !self.phoenix || !self.can_wait() || self.retiring.is_some() {
-            return;
-        }
-        let Some(revision) = self.source.revision().cloned() else {
-            return;
+            Phase::Ready
         };
-        let Some(tool_dir) = self.tool_dir.clone() else {
-            self.phase = Phase::Failed;
-            self.append(
-                t!("flashing.log.tool_missing"),
-                Tone::Danger,
-                Instant::now(),
-            );
-            cx.notify();
-            return;
-        };
-        let Some(firmware) = self.firmware.clone() else {
-            self.phase = Phase::NoFirmware;
-            cx.notify();
-            return;
-        };
-        if self.run.is_some() {
-            return;
-        }
-        let rearming = self.phase.is_waiting();
-        self.listening = false;
-        self.wait_timed_out = false;
-        self.phase = Phase::Waiting;
-        self.burn_started = None;
-        if !rearming {
-            self.append(t!("flashing.log.waiting"), Tone::Muted, Instant::now());
-        }
-        let partitions = self
-            .partition_mode
-            .then(|| self.selected_partitions.iter().copied().collect());
-        let (run, receiver) = start_wait(&tool_dir, &firmware, revision, self.mode, partitions);
-        self.set_listener(run, receiver);
-        cx.notify();
-    }
-
-    fn set_listener(&mut self, run: Run, receiver: Receiver<RunEvent>) {
-        self.run = Some(run);
-        self.receiver = Some(receiver);
-        if !self.fel_devices.is_empty() {
-            self.fel_arrived(Instant::now());
-        }
     }
 
     fn firmware_ready(&mut self, info: FirmwareInfo, cx: &mut Context<Self>) {
@@ -2170,7 +1869,6 @@ impl FlashingPanel {
         self.partitions = info.partitions;
         self.firmware_encrypted = info.encrypted;
         self.partition_error = None;
-        self.conflicting_tools.clear();
         self.source_retry_at = None;
         if let Some(names) = self.source_partition_names.take() {
             let selected: BTreeSet<_> = self
@@ -2205,26 +1903,9 @@ impl FlashingPanel {
                     .collect();
             }
         }
-        self.capabilities = Some(info.capabilities);
-        if !self.supports_mode(self.mode) {
-            self.mode = EraseMode::KeepData;
-            self.settings.update(cx, |store, cx| {
-                store.update(
-                    |settings| settings.flashing_erase_mode = EraseMode::KeepData,
-                    cx,
-                )
-            });
-        }
+        self.firmware_inspected = true;
         self.phase = Phase::Ready;
         self.configure_wait();
-    }
-
-    fn stop_process(&mut self) {
-        if let Some(run) = &self.run {
-            run.stop();
-        }
-        self.listening = false;
-        self.restart_at = None;
     }
 
     fn stop_device_watch(&mut self) {
@@ -2239,9 +1920,7 @@ impl FlashingPanel {
         self.closed = true;
         self.picking = false;
         self.phase = Phase::Stopped;
-        self.stop_process();
         self.stop_device_watch();
-        self.receiver = None;
         self.inspection_receiver = None;
         self.adb_trigger = None;
         if let Some(cancel) = self.native_cancel.take() {
@@ -2255,7 +1934,6 @@ impl FlashingPanel {
         self.source_reload_pending = false;
         self.source_retry_at = None;
         self.adb_run = None;
-        self.run = None;
         self.inspection = None;
         self.retiring = None;
         self.burn_started = None;
@@ -2284,7 +1962,6 @@ impl FlashingPanel {
         if !self.running() || self.is_rebooting() {
             return;
         }
-        self.retire_listener();
         self.stop_device_watch();
         self.source_probe = None;
         self.source_retry_at = None;
@@ -2298,9 +1975,6 @@ impl FlashingPanel {
     }
 
     fn start_via_adb(&mut self, target_serial: Option<String>, cx: &mut Context<Self>) {
-        if self.drain_run_events() {
-            cx.notify();
-        }
         if !self.can_reboot() {
             return;
         }
@@ -2309,26 +1983,6 @@ impl FlashingPanel {
         self.adb_run = Some(run);
         self.adb_trigger = Some(receiver);
         cx.notify();
-    }
-
-    pub(crate) fn drain_run_events(&mut self) -> bool {
-        let mut changed = false;
-        for _ in 0..512 {
-            let Some(receiver) = &self.receiver else {
-                break;
-            };
-            match receiver.try_recv() {
-                Ok(event) => self.handle_event(event),
-                Err(TryRecvError::Empty) => break,
-                Err(TryRecvError::Disconnected) => self.handle_event(RunEvent::Exited {
-                    at: Instant::now(),
-                    code: None,
-                    stopped: false,
-                }),
-            }
-            changed = true;
-        }
-        changed
     }
 
     fn update_source(&mut self, observation: Observation, at: Instant) -> bool {
@@ -2374,8 +2028,7 @@ impl FlashingPanel {
             && Instant::now() >= self.next_source_probe
             && let Some(path) = &self.firmware
         {
-            let may_acknowledge = self.run.is_none()
-                && self.native_task.is_none()
+            let may_acknowledge = self.native_task.is_none()
                 && self.inspection.is_none()
                 && self.retiring.is_none()
                 && !self.is_rebooting();
@@ -2395,11 +2048,7 @@ impl FlashingPanel {
             return false;
         }
         let phase = if self.source.ready() {
-            if !self.phoenix || self.tool_dir.is_some() {
-                Phase::ReadingFirmware
-            } else {
-                Phase::NoFirmware
-            }
+            Phase::ReadingFirmware
         } else if matches!(
             self.source.observation(),
             Some(Observation::Missing | Observation::Unavailable(_))
@@ -2412,8 +2061,7 @@ impl FlashingPanel {
         if self.source.ready() {
             self.source_reload_pending = false;
         }
-        if changed || self.run.is_some() || self.inspection.is_some() {
-            self.retire_listener();
+        if changed || self.inspection.is_some() {
             if let Some(inspection) = self.inspection.take() {
                 inspection.stop();
                 self.retiring = Some(inspection);
@@ -2458,16 +2106,12 @@ impl FlashingPanel {
         if self.closed {
             return;
         }
-        let mut changed = self.drain_run_events();
-        changed |= self.poll_native_work();
+        let mut changed = self.poll_native_work();
         changed |= self.poll_native_scan(cx);
         changed |= self.poll_source();
         changed |= self.apply_source_reload();
         #[cfg(windows)]
-        if self.watch_devices
-            && self.phase != Phase::Stopped
-            && (!self.phoenix || (self.firmware.is_some() && self.tool_dir.is_some()))
-        {
+        if self.watch_devices && self.phase != Phase::Stopped {
             let watch = self
                 .device_watch
                 .get_or_insert_with(super::device_monitor::DeviceWatch::start);
@@ -2476,36 +2120,6 @@ impl FlashingPanel {
             for event in events {
                 self.handle_event(event);
             }
-        }
-        if matches!(self.phase, Phase::Preparing | Phase::Unclaimed)
-            && self.fel_devices.is_empty()
-            && self
-                .device_lost_at
-                .is_some_and(|at| at.elapsed() >= Duration::from_secs(2))
-        {
-            self.phase = Phase::Waiting;
-            self.burn_started = None;
-            self.burn_log_started = None;
-            self.device_lost_at = None;
-            self.append(
-                t!("flashing.log.device_removed"),
-                Tone::Muted,
-                Instant::now(),
-            );
-            changed = true;
-        }
-        if self.phase == Phase::Preparing
-            && self
-                .burn_started
-                .is_some_and(|at| at.elapsed() >= DEVICE_CLAIM_NOTICE)
-        {
-            self.phase = Phase::Unclaimed;
-            self.append(
-                t!("flashing.log.device_unclaimed"),
-                Tone::Muted,
-                Instant::now(),
-            );
-            changed = true;
         }
         if self.retiring.as_ref().is_some_and(Run::is_finished) {
             self.retiring = None;
@@ -2529,10 +2143,9 @@ impl FlashingPanel {
             && self.source.ready()
             && self.source_probe.is_none()
             && self.native_task.is_none()
-            && (!self.phoenix || self.tool_dir.is_some())
             && let Some(firmware) = &self.firmware
         {
-            let (inspection, receiver) = inspect_firmware(self.tool_dir.as_deref(), firmware);
+            let (inspection, receiver) = inspect_firmware(firmware);
             self.inspection = Some(inspection);
             self.inspection_receiver = Some(receiver);
         }
@@ -2546,21 +2159,10 @@ impl FlashingPanel {
                         Err(error) => {
                             let repeated = self.partition_error.as_ref() == Some(&error);
                             self.partition_error = Some(error.clone());
-                            if self.phoenix {
-                                self.refresh_conflicts();
-                            }
                             self.phase = Phase::Failed;
-                            if self.phoenix {
-                                self.source_retry_at =
-                                    Some(Instant::now() + Duration::from_secs(5));
-                            }
                             if !repeated {
                                 self.append(
-                                    if self.phoenix {
-                                        t!("flashing.partitions.failed", error = error)
-                                    } else {
-                                        t!("flashing.native.log.failed", error = error)
-                                    },
+                                    t!("flashing.native.log.failed", error = error),
                                     Tone::Danger,
                                     Instant::now(),
                                 );
@@ -2619,19 +2221,6 @@ impl FlashingPanel {
                 self.adb_run = None;
             }
         }
-        if self.phoenix
-            && let Some(at) = self.restart_at
-            && Instant::now() >= at
-            && self.retiring.is_none()
-            && !self.picking
-            && !self.is_rebooting()
-        {
-            self.restart_at = None;
-            if self.firmware.is_some() && self.run.is_none() {
-                self.start_wait(cx);
-                changed = true;
-            }
-        }
         if self.burn_started.is_some() || self.progress.has_active() {
             let second = self.started.elapsed().as_secs();
             if second != self.shown_second {
@@ -2648,40 +2237,20 @@ impl FlashingPanel {
     fn handle_event(&mut self, event: RunEvent) {
         match event {
             #[cfg(any(windows, test))]
-            RunEvent::DevicesPresent { at, devices } => {
-                let arrived = devices
-                    .iter()
-                    .any(|instance| !self.fel_devices.contains(instance));
+            RunEvent::DevicesPresent { devices, .. } => {
                 self.fel_devices = devices;
                 self.native_attempted
                     .retain(|instance| self.fel_devices.contains(instance));
-                if arrived {
-                    self.fel_arrived(at);
-                } else if self.fel_devices.is_empty()
-                    && matches!(self.phase, Phase::Preparing | Phase::Unclaimed)
-                {
-                    self.device_lost_at = Some(at);
-                }
             }
             #[cfg(any(windows, test))]
             RunEvent::DeviceChanged {
-                at,
-                instance,
-                present,
+                instance, present, ..
             } => {
                 if present {
-                    if self.fel_devices.insert(instance) {
-                        self.fel_arrived(at);
-                    }
+                    self.fel_devices.insert(instance);
                 } else {
-                    let removed = self.fel_devices.remove(&instance);
+                    self.fel_devices.remove(&instance);
                     self.native_attempted.remove(&instance);
-                    if removed
-                        && self.fel_devices.is_empty()
-                        && matches!(self.phase, Phase::Preparing | Phase::Unclaimed)
-                    {
-                        self.device_lost_at = Some(at);
-                    }
                 }
             }
             #[cfg(windows)]
@@ -2691,161 +2260,6 @@ impl FlashingPanel {
                     Tone::Muted,
                     at,
                 );
-            }
-            RunEvent::SourceChanged(observation) => {
-                self.run = None;
-                self.receiver = None;
-                self.listening = false;
-                self.source_probe = None;
-                self.next_source_probe = Instant::now();
-                self.update_source(observation, Instant::now());
-            }
-            RunEvent::Line { at, text: line } => {
-                let parsed = super::parse_line(&line);
-                match &parsed {
-                    ParsedLine::Listening => {
-                        if !self.phase.is_waiting() || self.listening {
-                            return;
-                        }
-                        self.listening = true;
-                    }
-                    ParsedLine::NoDeviceTimeout if self.phase.is_waiting() => {
-                        self.wait_timed_out = true;
-                        return;
-                    }
-                    _ => {}
-                }
-                if line.contains("Device checkIn time is 30s") && self.phase.is_waiting() {
-                    return;
-                }
-                if self.progress.is_activity(&parsed)
-                    && (self.phase.is_waiting()
-                        || matches!(self.phase, Phase::Preparing | Phase::Unclaimed))
-                {
-                    if self.phase.is_waiting() {
-                        self.begin_attempt(at);
-                    }
-                    self.phase = Phase::Burning;
-                    self.device_lost_at = None;
-                    self.append(t!("flashing.log.device_found"), Tone::Success, at);
-                }
-                let finished = matches!(
-                    parsed,
-                    ParsedLine::RunFinished { .. }
-                        | ParsedLine::DeviceFinished { .. }
-                        | ParsedLine::DeviceMissing { .. }
-                );
-                self.progress.apply_at(parsed.clone(), at);
-                let tone = match &parsed {
-                    super::ParsedLine::DeviceFinished { success: true, .. } => Tone::Success,
-                    super::ParsedLine::DeviceFinished { success: false, .. } => Tone::Danger,
-                    super::ParsedLine::RunFinished { .. } => {
-                        if self.progress.has_active() {
-                            Tone::Muted
-                        } else if self.progress.completion(Some(0), false) == Completion::Success {
-                            Tone::Success
-                        } else {
-                            Tone::Danger
-                        }
-                    }
-                    _ => Tone::Normal,
-                };
-                self.append(normalize_result_line(&line), tone, at);
-                if finished
-                    && self.progress.all_finished()
-                    && self.last_result.is_none()
-                    && self.phase == Phase::Burning
-                {
-                    self.finish_burn(
-                        self.progress.completion(Some(0), false) == Completion::Success,
-                        at,
-                    );
-                }
-            }
-            RunEvent::Failed { at, error } => {
-                self.run = None;
-                self.receiver = None;
-                self.listening = false;
-                self.restart_at = None;
-                if self.phase == Phase::Stopped {
-                    return;
-                }
-                let attempted_burn = self.phase == Phase::Burning
-                    || (!self.progress.is_empty() && self.last_result.is_none());
-                if attempted_burn {
-                    self.progress.interrupt_active(at);
-                    self.last_result = Some(false);
-                    self.phase = Phase::Waiting;
-                    self.restart_at = Some(at + Duration::from_millis(400));
-                    self.mark_background_activity();
-                } else {
-                    self.phase = Phase::Failed;
-                }
-                if let Some(started) = self.burn_started.take() {
-                    self.last_duration = Some(at.saturating_duration_since(started));
-                }
-                self.refresh_conflicts();
-                self.append(
-                    t!("flashing.log.start_failed", error = error),
-                    Tone::Danger,
-                    at,
-                );
-            }
-            RunEvent::Exited { at, code, stopped } => {
-                self.run = None;
-                self.receiver = None;
-                self.listening = false;
-                if stopped || self.phase == Phase::Stopped {
-                    self.progress.interrupt_active(at);
-                    if self.phase != Phase::Stopped {
-                        self.phase = Phase::Stopped;
-                    }
-                    return;
-                }
-                let completion = self
-                    .progress
-                    .completion(code, self.phase.is_waiting() && self.wait_timed_out);
-                self.progress.interrupt_active(at);
-                if completion == Completion::WaitAgain {
-                    self.restart_at = Some(Instant::now() + Duration::from_millis(400));
-                    return;
-                }
-                let success = completion == Completion::Success;
-                if success {
-                    if self.last_result != Some(true) {
-                        self.finish_burn(true, at);
-                    }
-                    self.restart_at = Some(Instant::now() + Duration::from_millis(400));
-                } else {
-                    if self.last_result.is_some() {
-                        self.phase = Phase::Waiting;
-                        self.restart_at = Some(at + Duration::from_millis(400));
-                        return;
-                    }
-                    let attempted_burn = self.phase == Phase::Burning || !self.progress.is_empty();
-                    if !attempted_burn {
-                        self.burn_started = None;
-                        self.burn_log_started = None;
-                        self.phase = Phase::Waiting;
-                        self.restart_at = Some(at + Duration::from_millis(400));
-                        return;
-                    }
-                    self.last_result = Some(false);
-                    self.phase = Phase::Waiting;
-                    self.restart_at = Some(at + Duration::from_millis(400));
-                    self.mark_background_activity();
-                    if let Some(started) = self.burn_started.take() {
-                        self.last_duration = Some(at.saturating_duration_since(started));
-                    }
-                    self.append(
-                        t!(
-                            "flashing.log.failed",
-                            code = code.map_or_else(|| "—".to_string(), |code| code.to_string())
-                        ),
-                        Tone::Danger,
-                        at,
-                    );
-                }
             }
         }
     }
@@ -2857,41 +2271,6 @@ impl FlashingPanel {
         self.last_duration = None;
         self.last_result = None;
         self.shown_second = 0;
-        self.listening = false;
-        self.wait_timed_out = false;
-        self.device_lost_at = None;
-        self.mark_background_activity();
-    }
-
-    fn fel_arrived(&mut self, at: Instant) {
-        self.device_lost_at = None;
-        if self.phase.is_waiting() && self.restart_at.is_none() {
-            self.begin_attempt(at);
-            self.phase = Phase::Preparing;
-            self.append(t!("flashing.log.fel_found"), Tone::Success, at);
-        }
-    }
-
-    fn finish_burn(&mut self, success: bool, at: Instant) {
-        self.last_duration = self
-            .burn_started
-            .take()
-            .map(|started| at.saturating_duration_since(started));
-        self.last_result = Some(success);
-        self.phase = Phase::Waiting;
-        self.listening = true;
-        self.wait_timed_out = false;
-        self.device_lost_at = None;
-        self.append(
-            if success {
-                t!("flashing.log.success")
-            } else {
-                t!("flashing.result.failed")
-            },
-            if success { Tone::Success } else { Tone::Danger },
-            at,
-        );
-        self.append(t!("flashing.log.next_device"), Tone::Muted, at);
         self.mark_background_activity();
     }
 
@@ -2976,6 +2355,11 @@ impl FlashingPanel {
             .map_or(at, |started| at - started)
     }
 
+    fn fel_waiting_for_firmware(&self) -> bool {
+        !self.fel_devices.is_empty()
+            && matches!(self.phase, Phase::FirmwareUpdating | Phase::ReadingFirmware)
+    }
+
     fn phase_label(&self) -> SharedString {
         if self.fel_waiting_for_firmware() {
             return t!("flashing.phase.fel_waiting_for_firmware");
@@ -2986,9 +2370,6 @@ impl FlashingPanel {
             Phase::FirmwareMissing => t!("flashing.phase.firmware_missing"),
             Phase::FirmwareUpdating => t!("flashing.phase.firmware_updating"),
             Phase::Ready => t!("flashing.phase.ready"),
-            Phase::Waiting => t!("flashing.phase.waiting"),
-            Phase::Preparing => t!("flashing.phase.preparing"),
-            Phase::Unclaimed => t!("flashing.phase.unclaimed"),
             Phase::Burning => t!("flashing.phase.burning"),
             Phase::Failed => t!("flashing.phase.failed"),
             Phase::Stopped => t!("flashing.phase.stopped"),
@@ -2999,24 +2380,14 @@ impl FlashingPanel {
         if self.native_auto_ready() {
             return t!("flashing.native.review");
         }
-        if !self.phoenix && !self.auto_flash && self.phase == Phase::Ready {
+        if !self.auto_flash && self.phase == Phase::Ready {
             return t!("flashing.native.manual_hint");
         }
-        if !self.phoenix
-            && matches!(
-                self.phase,
-                Phase::Ready | Phase::NoFirmware | Phase::Stopped | Phase::Failed
-            )
-        {
+        if matches!(
+            self.phase,
+            Phase::Ready | Phase::NoFirmware | Phase::Stopped | Phase::Failed
+        ) {
             return t!("flashing.native.ready");
-        }
-        if self.fel_waiting_for_firmware()
-            && !matches!(
-                self.source.observation(),
-                Some(Observation::Packing(Some(_)))
-            )
-        {
-            return t!("flashing.hint.fel_waiting_for_firmware");
         }
         match self.phase {
             Phase::NoFirmware => t!("flashing.hint.no_firmware"),
@@ -3028,41 +2399,17 @@ impl FlashingPanel {
                 .source_hint()
                 .unwrap_or_else(|| t!("flashing.source.updating")),
             Phase::Ready => t!("flashing.partitions.hint"),
-            Phase::Waiting if self.last_result == Some(true) => {
-                t!("flashing.hint.waiting_after_success")
-            }
-            Phase::Waiting if self.last_result == Some(false) => {
-                t!("flashing.hint.waiting_after_failure")
-            }
-            Phase::Waiting => t!("flashing.hint.waiting"),
-            Phase::Preparing => t!("flashing.hint.preparing"),
-            Phase::Unclaimed => t!("flashing.hint.unclaimed"),
             Phase::Burning => t!("flashing.hint.burning"),
             Phase::Failed => t!("flashing.hint.failed"),
             Phase::Stopped => t!("flashing.hint.stopped"),
         }
     }
 
-    fn fel_waiting_for_firmware(&self) -> bool {
-        self.phoenix
-            && !self.fel_devices.is_empty()
-            && (matches!(
-                self.phase,
-                Phase::ReadingFirmware | Phase::FirmwareMissing | Phase::FirmwareUpdating
-            ) || self.source_retry_at.is_some())
-    }
-
     fn phase_color(&self, cx: &App) -> Hsla {
-        if self.fel_waiting_for_firmware() {
-            return cx.theme().warning;
-        }
         match self.phase {
             Phase::Burning => cx.theme().success,
             Phase::Failed => cx.theme().danger,
-            Phase::Unclaimed | Phase::FirmwareMissing | Phase::FirmwareUpdating => {
-                cx.theme().warning
-            }
-            Phase::Waiting | Phase::Preparing => cx.theme().primary,
+            Phase::FirmwareMissing | Phase::FirmwareUpdating => cx.theme().warning,
             Phase::NoFirmware | Phase::Stopped | Phase::ReadingFirmware | Phase::Ready => {
                 cx.theme().muted_foreground
             }
@@ -3086,10 +2433,8 @@ impl FlashingPanel {
     }
 
     fn firmware_actions(&self, recent_firmwares: Vec<PathBuf>, cx: &App) -> impl IntoElement {
-        let adb_ready = self.can_reboot();
-        let busy = self.running();
         let configurable = self.can_configure();
-        let can_pick_firmware = (!self.phoenix || self.tool_dir.is_some()) && configurable;
+        let can_pick_firmware = configurable;
         let native_tools_unavailable =
             !configurable || !self.source.ready() || self.source_reload_pending;
         let current_firmware = self.firmware.clone();
@@ -3098,7 +2443,6 @@ impl FlashingPanel {
             .gap_3()
             .flex_wrap()
             .items_center()
-            .when(self.phoenix, |row| row.justify_between())
             .child(
                 h_flex()
                     .gap_2()
@@ -3184,10 +2528,9 @@ impl FlashingPanel {
                         )
                     }),
             )
-            .when(!self.phoenix, |row| {
+            .child({
                 let divider = || div().h_3p5().w(px(1.)).mx_0p5().bg(cx.theme().border);
-                row.child(
-                    Toolbar::new("flashing-firmware-tools")
+                Toolbar::new("flashing-firmware-tools")
                         .small()
                         .flex_wrap()
                         .min_h_8()
@@ -3382,48 +2725,7 @@ impl FlashingPanel {
                                     }
                                     menu
                                 })
-                        }),
-                )
-            })
-            .when(self.phoenix, |row| {
-                row.child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            self.command_button(
-                                "flashing-start",
-                                t!("flashing.start"),
-                                FlashingCommand::StartViaAdb,
-                                !adb_ready,
-                            )
-                            .icon(CatalogIcon::Zap)
-                            .map(|button| {
-                                if adb_ready {
-                                    button.primary()
-                                } else {
-                                    button.outline()
-                                }
-                            })
-                            .tooltip(if adb_ready {
-                                t!("flashing.start_tooltip")
-                            } else {
-                                t!("flashing.start_unavailable")
-                            }),
-                        )
-                        .when(busy, |row| {
-                            row.child(
-                                self.command_button(
-                                    "flashing-stop",
-                                    t!("flashing.stop"),
-                                    FlashingCommand::Stop,
-                                    self.is_rebooting(),
-                                )
-                                .danger()
-                                .icon(CatalogIcon::Square),
-                            )
-                        }),
-                )
+                        })
             })
     }
 
@@ -3432,7 +2734,6 @@ impl FlashingPanel {
         let erase_tile = |mode: EraseMode| {
             let dispatch = self.dispatch.clone();
             let selected = !self.partition_mode && self.mode == mode;
-            let supported = self.supports_mode(mode);
             let (label, desc) = match mode {
                 EraseMode::KeepData => (t!("flashing.mode.keep"), t!("flashing.mode.keep_desc")),
                 EraseMode::EraseLogical => (
@@ -3462,10 +2763,7 @@ impl FlashingPanel {
                     Radio::new(SharedString::from(format!("flashing-mode-{}", mode.flag())))
                         .label(label)
                         .checked(selected)
-                        .disabled(!configurable || !supported)
-                        .when(!supported, |button| {
-                            button.tooltip(t!("flashing.mode.all_unavailable"))
-                        })
+                        .disabled(!configurable)
                         .on_click(move |_, window, cx| {
                             dispatch.dispatch_action(
                                 &FlashingAction(FlashingCommand::SetMode(mode)),
@@ -3540,78 +2838,76 @@ impl FlashingPanel {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t!("flashing.mode.label")),
                     )
-                    .when(!self.phoenix, |row| {
+                    .child({
                         let d_auto = self.dispatch.clone();
                         let d_verify = self.dispatch.clone();
                         let d_post = self.dispatch.clone();
                         let current_post = self.post_action;
-                        row.child(
-                            h_flex()
-                                .items_center()
-                                .flex_wrap()
-                                .gap_3()
-                                .child(
-                                    Checkbox::new("flashing-auto-flash")
-                                        .small()
-                                        .label(t!("flashing.options.auto_flash"))
-                                        .checked(self.auto_flash)
-                                        .disabled(!configurable)
-                                        .tooltip(t!("flashing.options.auto_flash_tooltip"))
-                                        .on_click(move |_, window, cx| {
-                                            d_auto.dispatch_action(
-                                                &FlashingAction(FlashingCommand::ToggleAutoFlash),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                )
-                                .child(
-                                    Checkbox::new("flashing-verify")
-                                        .small()
-                                        .label(t!("flashing.options.verify"))
-                                        .checked(self.verify)
-                                        .disabled(!configurable)
-                                        .tooltip(t!("flashing.options.verify_tooltip"))
-                                        .on_click(move |_, window, cx| {
-                                            d_verify.dispatch_action(
-                                                &FlashingAction(FlashingCommand::ToggleVerify),
-                                                window,
-                                                cx,
-                                            );
-                                        }),
-                                )
-                                .child(
-                                    Button::new("flashing-post-action")
-                                        .xsmall()
-                                        .outline()
-                                        .disabled(!configurable)
-                                        .label(t!(
-                                            "flashing.options.post_action_label",
-                                            action = post_action_label(current_post)
-                                        ))
-                                        .dropdown_menu(move |mut menu, _, _| {
-                                            for action in FlashPostAction::ALL {
-                                                let d = d_post.clone();
-                                                menu = menu.item(
-                                                    PopupMenuItem::new(post_action_label(action))
-                                                        .checked(action == current_post)
-                                                        .on_click(move |_, window, cx| {
-                                                            d.dispatch_action(
-                                                                &FlashingAction(
-                                                                    FlashingCommand::SetPostAction(
-                                                                        action,
-                                                                    ),
+                        h_flex()
+                            .items_center()
+                            .flex_wrap()
+                            .gap_3()
+                            .child(
+                                Checkbox::new("flashing-auto-flash")
+                                    .small()
+                                    .label(t!("flashing.options.auto_flash"))
+                                    .checked(self.auto_flash)
+                                    .disabled(!configurable)
+                                    .tooltip(t!("flashing.options.auto_flash_tooltip"))
+                                    .on_click(move |_, window, cx| {
+                                        d_auto.dispatch_action(
+                                            &FlashingAction(FlashingCommand::ToggleAutoFlash),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .child(
+                                Checkbox::new("flashing-verify")
+                                    .small()
+                                    .label(t!("flashing.options.verify"))
+                                    .checked(self.verify)
+                                    .disabled(!configurable)
+                                    .tooltip(t!("flashing.options.verify_tooltip"))
+                                    .on_click(move |_, window, cx| {
+                                        d_verify.dispatch_action(
+                                            &FlashingAction(FlashingCommand::ToggleVerify),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .child(
+                                Button::new("flashing-post-action")
+                                    .xsmall()
+                                    .outline()
+                                    .disabled(!configurable)
+                                    .label(t!(
+                                        "flashing.options.post_action_label",
+                                        action = post_action_label(current_post)
+                                    ))
+                                    .dropdown_menu(move |mut menu, _, _| {
+                                        for action in FlashPostAction::ALL {
+                                            let d = d_post.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(post_action_label(action))
+                                                    .checked(action == current_post)
+                                                    .on_click(move |_, window, cx| {
+                                                        d.dispatch_action(
+                                                            &FlashingAction(
+                                                                FlashingCommand::SetPostAction(
+                                                                    action,
                                                                 ),
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                );
-                                            }
-                                            menu
-                                        }),
-                                ),
-                        )
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                        menu
+                                    }),
+                            )
                     }),
             )
             .child(
@@ -3824,8 +3120,7 @@ impl FlashingPanel {
                                         };
                                         let tile_dispatch = self.dispatch.clone();
                                         let part_name_for_menu = part.name.clone();
-                                        let allow_part_menu =
-                                            !self.phoenix && configurable && self.source.ready();
+                                        let allow_part_menu = configurable && self.source.ready();
                                         let size_text = part.size.map(format_bytes);
                                         let tile = h_flex()
                                             .id((
@@ -4297,11 +3592,7 @@ impl FlashingPanel {
                     div()
                         .text_xs()
                         .text_color(cx.theme().warning)
-                        .child(if self.phoenix {
-                            t!("flashing.partitions.hint")
-                        } else {
-                            t!("flashing.native.selection")
-                        }),
+                        .child(t!("flashing.native.selection")),
                 )
             })
     }
@@ -4318,9 +3609,7 @@ impl FlashingPanel {
         let progress_text: SharedString = percent
             .map(|percent| format!("{percent}%").into())
             .unwrap_or_else(|| {
-                if self.phase == Phase::Unclaimed {
-                    t!("flashing.progress.unclaimed")
-                } else if self.is_burning() {
+                if self.is_burning() {
                     t!("flashing.progress.preparing")
                 } else {
                     "—".into()
@@ -4388,12 +3677,7 @@ impl FlashingPanel {
                                     && (self.burn_started.is_some()
                                         || self.last_duration.is_some()),
                                 |label| {
-                                    let text = if matches!(
-                                        self.phase,
-                                        Phase::Preparing | Phase::Unclaimed
-                                    ) {
-                                        t!("flashing.detected_elapsed", time = self.elapsed())
-                                    } else if self.burn_started.is_some() {
+                                    let text = if self.burn_started.is_some() {
                                         t!("flashing.elapsed", time = self.elapsed())
                                     } else {
                                         t!("flashing.last_elapsed", time = self.elapsed())
@@ -4952,12 +4236,6 @@ impl Render for FlashingPanel {
                 }
             });
         }
-        let tool_ready = self.tool_dir.is_some();
-        let tool_state = if let Some(dir) = &self.tool_dir {
-            t!("flashing.tool.ready", path = dir.display())
-        } else {
-            t!("flashing.tool.missing")
-        };
         let firmware = self
             .firmware
             .as_ref()
@@ -4984,10 +4262,8 @@ impl Render for FlashingPanel {
             )
         };
         let log_width = saved_log_width.unwrap_or(DEFAULT_LOG_WIDTH);
-        let can_pick_firmware = (!self.phoenix || tool_ready) && self.can_configure();
+        let can_pick_firmware = self.can_configure();
         let drop_dispatch = self.dispatch.clone();
-        let conflicts_summary = self.conflicting_tools_summary();
-        let has_conflicts = !self.conflicting_tools.is_empty();
 
         let firmware_status = if self.firmware.is_none() {
             t!("flashing.meta.none")
@@ -5050,145 +4326,7 @@ impl Render for FlashingPanel {
                     );
                 }
             })
-            .when(!self.phoenix, |panel| panel.child(self.native_toolbar(cx)))
-            .when(self.phoenix, |panel| panel.child(
-                h_flex()
-                    .gap_2()
-                    .items_center()
-                    .justify_between()
-                    .flex_wrap()
-                    .child(
-                        h_flex()
-                            .id("flashing-tool-directory")
-                            .test_support()
-                            .aria_label(tool_state.clone())
-                            .flex_1()
-                            .min_w_0()
-                            .px_2p5()
-                            .py_1()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(if tool_ready {
-                                cx.theme().border
-                            } else {
-                                cx.theme().danger.opacity(0.45)
-                            })
-                            .bg(if tool_ready {
-                                cx.theme().muted
-                            } else {
-                                cx.theme().danger.opacity(0.10)
-                            })
-                            .gap_1p5()
-                            .items_center()
-                            .child(
-                                Icon::new(if tool_ready {
-                                    CatalogIcon::CircleCheck
-                                } else {
-                                    CatalogIcon::CircleAlert
-                                })
-                                .xsmall()
-                                .text_color(if tool_ready {
-                                    cx.theme().success
-                                } else {
-                                    cx.theme().danger
-                                }),
-                            )
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(if tool_ready {
-                                        cx.theme().muted_foreground
-                                    } else {
-                                        cx.theme().danger
-                                    })
-                                    .child(tool_state),
-                            ),
-                    )
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .when(tool_ready, |row| {
-                                row.child(
-                                    self.command_button(
-                                        "flashing-open-tool",
-                                        t!("flashing.tool.open"),
-                                        FlashingCommand::OpenToolDirectory,
-                                        false,
-                                    )
-                                    .xsmall()
-                                    .ghost()
-                                    .icon(CatalogIcon::ExternalLink),
-                                )
-                            })
-                            .child(
-                                self.command_button(
-                                    "flashing-choose-tool",
-                                    t!("flashing.tool.choose"),
-                                    FlashingCommand::ChooseToolDirectory,
-                                    !self.can_choose_tool(),
-                                )
-                                .xsmall()
-                                .outline()
-                                .icon(CatalogIcon::FolderRoot),
-                            )
-                            .child(
-                                self.command_button(
-                                    "flashing-native-key",
-                                    t!("flashing.key.button"),
-                                    FlashingCommand::OpenKeyManager,
-                                    false,
-                                )
-                                .xsmall()
-                                .outline()
-                                .icon(CatalogIcon::KeyRound)
-                                .tooltip(t!("flashing.key.button_tooltip")),
-                            )
-                            .child(self.reset_layout_button()),
-                    ),
-            ))
-            .when(self.phoenix && has_conflicts, |panel| {
-                panel.child(
-                    h_flex()
-                        .gap_3()
-                        .items_center()
-                        .justify_between()
-                        .px_3()
-                        .py_2()
-                        .rounded_lg()
-                        .border_1()
-                        .border_color(cx.theme().danger.opacity(0.45))
-                        .bg(cx.theme().danger.opacity(0.08))
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .min_w_0()
-                                .flex_1()
-                                .child(
-                                    Icon::new(CatalogIcon::CircleAlert)
-                                        .small()
-                                        .text_color(cx.theme().danger),
-                                )
-                                .child(div().text_xs().text_color(cx.theme().danger).child(t!(
-                                    "flashing.tool.conflict",
-                                    programs = conflicts_summary.clone()
-                                ))),
-                        )
-                        .child(
-                            self.command_button(
-                                "flashing-kill-conflicts",
-                                t!("flashing.tool.kill_button"),
-                                FlashingCommand::KillConflictingTools,
-                                false,
-                            )
-                            .xsmall()
-                            .danger(),
-                        ),
-                )
-            })
+            .child(self.native_toolbar(cx))
             .child(
                 div().flex_1().min_h_0().min_w_0().child(
                     h_resizable("flashing-split")
@@ -5252,8 +4390,7 @@ impl Render for FlashingPanel {
                                                                         ),
                                                                 )
                                                                 .when(
-                                                                    !self.phoenix
-                                                                        && self.firmware_encrypted,
+                                                                    self.firmware_encrypted,
                                                                     |row| {
                                                                         let label = t!(
                                                                             "flashing.native.encrypted_badge"
@@ -5800,26 +4937,6 @@ fn tab_menu(
     close_tab_items(menu, CenterTab::Flashing, group, panel, cx)
 }
 
-fn normalize_result_line(line: &str) -> String {
-    let Some((before, result)) = line.split_once("device burn result=") else {
-        return line.to_string();
-    };
-    let Some((index, digit)) = result
-        .char_indices()
-        .find(|(_, character)| character.is_ascii_digit())
-    else {
-        return line.to_string();
-    };
-    let suffix = &result[index + digit.len_utf8()..];
-    if !suffix
-        .chars()
-        .any(|character| character.is_ascii_alphanumeric())
-    {
-        return line.to_string();
-    }
-    format!("{before}device burn result={digit}")
-}
-
 fn recent_firmware_tooltip(path: &std::path::Path) -> SharedString {
     if path.is_absolute() {
         path.display().to_string().into()
@@ -5832,48 +4949,10 @@ fn recent_firmware_tooltip(path: &std::path::Path) -> SharedString {
 
 #[cfg(test)]
 mod tests {
-    use gpui_kit::{
-        AppContext as _, Context, Entity, IntoElement, Render, TestAppContext, Window,
-        component::dock::Panel as _,
-    };
+    use gpui_kit::{AppContext as _, TestAppContext};
     use std::time::{Duration, Instant};
 
     use super::{FlashingPanel, Phase, RunEvent};
-
-    struct FlashingTitle(Entity<FlashingPanel>);
-
-    fn phoenix_settings(cx: &mut TestAppContext) -> Entity<crate::settings::SettingsStore> {
-        cx.new(|_| {
-            let mut store = crate::settings::SettingsStore::in_memory();
-            store
-                .update_unnotified(|settings| settings.flashing_phoenix_console = true)
-                .unwrap()
-                .unwrap();
-            store
-        })
-    }
-
-    impl Render for FlashingTitle {
-        fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-            self.0
-                .update(cx, |panel, cx| panel.title(window, cx).into_any_element())
-        }
-    }
-
-    fn line_event(text: &str) -> RunEvent {
-        RunEvent::Line {
-            at: Instant::now(),
-            text: text.into(),
-        }
-    }
-
-    fn exited_event(code: Option<i32>) -> RunEvent {
-        RunEvent::Exited {
-            at: Instant::now(),
-            code,
-            stopped: false,
-        }
-    }
 
     fn usb_event(at: Instant, present: bool) -> RunEvent {
         RunEvent::DeviceChanged {
@@ -5881,74 +4960,6 @@ mod tests {
             instance: r"USB\VID_1F3A&PID_EFE8\BOARD".into(),
             present,
         }
-    }
-
-    #[test]
-    fn corrupted_result_suffixes_are_removed_without_hiding_clean_chinese_text() {
-        assert_eq!(
-            super::normalize_result_line("line[2199], device burn result=21222222p..."),
-            "line[2199], device burn result=2"
-        );
-        assert_eq!(
-            super::normalize_result_line("line[2200], device burn result=1 烧录完成"),
-            "line[2200], device burn result=1 烧录完成"
-        );
-    }
-
-    #[gpui_kit::test]
-    fn background_burn_marks_the_flashing_tab_until_it_is_opened(cx: &mut TestAppContext) {
-        use gpui_kit::{component::Root, px, size, test::TestWindowExt as _};
-
-        crate::i18n::isolate_thread();
-        crate::i18n::set_locale("zh-CN");
-        cx.update(crate::init);
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        let (run, _stopped) = super::Run::test_run();
-        panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            panel.run = Some(run);
-            panel.tab_active = false;
-        });
-        let title = cx.new(|_| FlashingTitle(panel.clone()));
-        let handle = cx.open_window(size(px(360.), px(80.)), |window, cx| {
-            Root::new(title, window, cx)
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(
-                window
-                    .within("flashing-tab")
-                    .try_find("new-output")
-                    .is_none()
-            );
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(line_event("device:[2] fes plugin"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.within("flashing-tab").find("new-output").visible());
-            panel.update(cx, |panel, cx| panel.show(window, cx));
-            window.render_frame(cx);
-            assert!(
-                window
-                    .within("flashing-tab")
-                    .try_find("new-output")
-                    .is_none()
-            );
-            panel.update(cx, |panel, cx| {
-                gpui_kit::base::dock::Panel::set_active(panel, false, window, cx);
-                panel.handle_event(line_event("device:[2] burn finish, result=Success"));
-                panel.handle_event(line_event("device burn result=2"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.within("flashing-tab").find("new-output").visible());
-        })
-        .unwrap();
-        panel.update(cx, |panel, _| {
-            assert!(panel.has_unread_output());
-        });
     }
 
     #[gpui_kit::test]
@@ -5963,9 +4974,17 @@ mod tests {
         let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
         panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            panel.handle_event(line_event("line[2180], device [2] progress = 86%"));
-            panel.handle_event(line_event("line[2199], device burn result=2 烧录完成"));
+            panel.phase = Phase::Ready;
+            panel.append(
+                "line[2180], device [2] progress = 86%",
+                super::Tone::Normal,
+                Instant::now(),
+            );
+            panel.append(
+                "line[2199], device burn result=2 烧录完成",
+                super::Tone::Normal,
+                Instant::now(),
+            );
         });
         let handle = cx.open_window(size(px(1000.), px(800.)), |window, cx| {
             Root::new(panel, window, cx)
@@ -6085,13 +5104,11 @@ mod tests {
                 })
         };
         let first_timestamp = timestamp(1_700_000_000);
-        let settings = phoenix_settings(cx);
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
-        let (run, stopped) = super::Run::test_run();
         let at = Instant::now();
         panel.update(cx, |panel, cx| {
             panel.select_firmware(path.clone(), cx);
-            panel.tool_dir = Some(directory.path().to_path_buf());
             panel.update_source(super::source::observe(&path), at);
             panel.firmware_ready(
                 super::FirmwareInfo {
@@ -6100,15 +5117,12 @@ mod tests {
                         name: "ROOTFS".into(),
                         ..Default::default()
                     }],
-                    capabilities: super::FirmwareCapabilities::default(),
                     encrypted: false,
                 },
                 cx,
             );
             panel.partition_mode = true;
             panel.selected_partitions.insert(1);
-            panel.run = Some(run);
-            panel.restart_at = None;
             panel.next_source_probe = at + Duration::from_secs(3600);
         });
         let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
@@ -6141,7 +5155,6 @@ mod tests {
                 panel.tick(cx);
                 assert_eq!(panel.phase, Phase::FirmwareMissing);
                 assert!(panel.firmware.as_ref() == Some(&path));
-                assert!(stopped.load(std::sync::atomic::Ordering::Relaxed));
                 let count = panel.logs.len();
                 panel.update_source(super::Observation::Missing, at + Duration::from_secs(300));
                 panel.tick(cx);
@@ -6173,16 +5186,14 @@ mod tests {
                         name: "ROOTFS".into(),
                         ..Default::default()
                     }],
-                    capabilities: super::FirmwareCapabilities::default(),
                     encrypted: false,
                 }))
                 .unwrap();
             panel.inspection_receiver = Some(receiver);
             panel.tick(cx);
-            assert_eq!(panel.phase, Phase::Waiting);
+            assert_eq!(panel.phase, Phase::Ready);
             assert!(panel.selected_partitions.contains(&3));
             assert!(!panel.selected_partitions.contains(&1));
-            assert!(panel.restart_at.is_some());
             assert_eq!(
                 settings.read(cx).settings().flashing_firmware_path.as_ref(),
                 Some(&path)
@@ -6201,594 +5212,30 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn source_changes_do_not_kill_active_devices_and_stop_prevents_automatic_recovery(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        let (run, stopped) = super::Run::test_run();
-        panel.update(cx, |panel, cx| {
-            panel.phase = Phase::Waiting;
-            panel.run = Some(run);
-            panel.handle_event(line_event("device:[2] fes plugin"));
-            panel.handle_event(line_event("device [2] progress = 30%"));
-            panel.update_source(super::Observation::Missing, Instant::now());
-            assert!(!panel.apply_source_reload());
-            assert_eq!(panel.phase, Phase::Burning);
-            assert!(!stopped.load(std::sync::atomic::Ordering::Relaxed));
-            assert!(panel.source_hint().is_some());
-            panel.handle_event(line_event("device:[2] burn finish, result=Success"));
-            panel.apply_source_reload();
-            assert_eq!(panel.phase, Phase::FirmwareMissing);
-            assert!(stopped.load(std::sync::atomic::Ordering::Relaxed));
-            assert!(panel.progress.devices().next().unwrap().1.success);
-            panel.stop(cx);
-            assert_eq!(panel.phase, Phase::Stopped);
-            panel.tick(cx);
-            assert!(panel.source_probe.is_none());
-            assert!(!panel.apply_source_reload());
-            let (sender, receiver) = std::sync::mpsc::channel();
-            panel.source_probe = Some(receiver);
-            panel.shutdown();
-            assert!(sender.send(super::Observation::Missing).is_err());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn fel_waits_through_packaging_and_only_a_present_board_is_handed_off(cx: &mut TestAppContext) {
-        use gpui_kit::component::Root;
-        use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{px, size};
-
-        crate::i18n::isolate_thread();
-        crate::i18n::set_locale("zh-CN");
-        cx.update(crate::init);
-        let folder = tempfile::tempdir().unwrap();
-        let firmware = folder.path().join("board.img");
-        std::fs::write(&firmware, b"new image").unwrap();
-        let settings = phoenix_settings(cx);
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
-            Root::new(panel.clone(), window, cx)
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            for stays_connected in [false, true] {
-                let at = Instant::now();
-                panel.update(cx, |panel, cx| {
-                    panel.select_firmware(firmware.clone(), cx);
-                    panel.tool_dir = Some(folder.path().to_path_buf());
-                    panel.update_source(super::Observation::Packing(None), at);
-                    panel.apply_source_reload();
-                    panel.handle_event(usb_event(at, true));
-                    assert_eq!(panel.phase, Phase::FirmwareUpdating);
-                    assert!(!panel.can_wait());
-                    assert!(panel.run.is_none());
-                    cx.notify();
-                });
-                window.render_frame(cx);
-                assert_eq!(
-                    window.find("flashing-phase").label(),
-                    Some("已检测到开发板，新固件尚未就绪")
-                );
-
-                if !stays_connected {
-                    panel.update(cx, |panel, cx| {
-                        panel.handle_event(usb_event(at, false));
-                        cx.notify();
-                    });
-                    window.render_frame(cx);
-                    assert_eq!(window.find("flashing-phase").label(), Some("等待固件就绪"));
-                }
-
-                panel.update(cx, |panel, cx| {
-                    let published = super::source::observe(&firmware);
-                    panel.update_source(published.clone(), at);
-                    panel.update_source(published, at + super::source::STABLE_INTERVAL);
-                    panel.apply_source_reload();
-                    assert_eq!(panel.phase, Phase::ReadingFirmware);
-                    assert_eq!(panel.fel_waiting_for_firmware(), stays_connected);
-                    panel.firmware_ready(
-                        super::FirmwareInfo {
-                            partitions: vec![],
-                            capabilities: super::FirmwareCapabilities::default(),
-                            encrypted: false,
-                        },
-                        cx,
-                    );
-                    assert!(panel.restart_at.take().is_some());
-                    assert!(panel.can_wait());
-                    assert!(panel.source.revision().is_some());
-                    let (run, _) = super::Run::test_run();
-                    let (_sender, receiver) = std::sync::mpsc::channel();
-                    panel.set_listener(run, receiver);
-                    assert_eq!(
-                        panel.phase,
-                        if stays_connected {
-                            Phase::Preparing
-                        } else {
-                            Phase::Waiting
-                        }
-                    );
-                    panel.retire_listener();
-                    panel.retiring = None;
-                });
-            }
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn rendered_status_changes_on_usb_arrival_before_the_first_percentage(cx: &mut TestAppContext) {
-        use gpui_kit::component::Root;
-        use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{px, size};
-
-        crate::i18n::isolate_thread();
-        crate::i18n::set_locale("zh-CN");
-        cx.update(crate::init);
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, _| panel.phase = Phase::Waiting);
-        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
-            Root::new(panel.clone(), window, cx)
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(window.find("flashing-phase").label(), Some("等待设备"));
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(usb_event(Instant::now(), true));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(window.find("flashing-phase").label(), Some("已检测设备"));
-            assert_eq!(
-                window.find("flashing-progress-value").label(),
-                Some("准备写入…")
-            );
-            panel.update(cx, |panel, cx| {
-                panel.burn_started = Some(Instant::now() - super::DEVICE_CLAIM_NOTICE);
-                panel.tick(cx);
-            });
-            window.render_frame(cx);
-            assert_eq!(window.find("flashing-phase").label(), Some("等待工具接管"));
-            assert_eq!(
-                window.find("flashing-progress-value").label(),
-                Some("尚未确认写入")
-            );
-            panel.update(cx, |panel, cx| {
-                assert!(panel.progress.overall_percent().is_none());
-                panel.handle_event(line_event("device [3] progress = 1%"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(window.find("flashing-phase").label(), Some("正在烧录"));
-            assert_eq!(window.find("flashing-progress-value").label(), Some("1%"));
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn eight_device_ui_keeps_other_writes_running_after_success_failure_and_slot_reuse(
-        cx: &mut TestAppContext,
-    ) {
-        use gpui_kit::component::Root;
-        use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{px, size};
-
-        crate::i18n::isolate_thread();
-        crate::i18n::set_locale("zh-CN");
-        cx.update(crate::init);
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        let start = Instant::now() - Duration::from_secs(20);
-        let (run, stopped) = super::Run::test_run();
-        panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            panel.run = Some(run);
-            for device in 1..=8 {
-                panel.handle_event(RunEvent::Line {
-                    at: start + Duration::from_secs(device as u64),
-                    text: format!("device:[{device}] fes plugin"),
-                });
-                panel.handle_event(RunEvent::Line {
-                    at: start + Duration::from_secs(9),
-                    text: format!("device [{device}] progress = {}%", device * 5),
-                });
-            }
-            assert_eq!(panel.progress.devices().count(), 8);
-        });
-        let handle = cx.open_window(size(px(1400.), px(900.)), |window, cx| {
-            Root::new(panel.clone(), window, cx)
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert!(window.try_find("flashing-primary-progress").is_none());
-            for device in 1..=8_u64 {
-                assert!(window.find(("flashing-device-progress", device)).visible());
-                assert_eq!(
-                    window.find(("flashing-device-state", device)).label(),
-                    Some("正在烧录")
-                );
-                assert!(window.find(("flashing-device-elapsed", device)).visible());
-            }
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(RunEvent::Line {
-                    at: start + Duration::from_secs(10),
-                    text: "device:[1] burn finish, result=Success".into(),
-                });
-                panel.handle_event(line_event("device burn result=2"));
-                panel.handle_event(RunEvent::Line {
-                    at: start + Duration::from_secs(12),
-                    text: "device:[2] burn finish, result=Failed".into(),
-                });
-                panel.handle_event(line_event("device [3] progress = 62%"));
-                assert_eq!(panel.phase, Phase::Burning);
-                assert!(panel.last_result.is_none());
-                assert!(!panel.can_configure());
-                assert!(panel.restart_at.is_none());
-                assert!(!stopped.load(std::sync::atomic::Ordering::Relaxed));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(
-                window.find(("flashing-device-elapsed", 1_u64)).label(),
-                Some("已用时 00:09")
-            );
-            assert_eq!(
-                window.find(("flashing-device-elapsed", 2_u64)).label(),
-                Some("已用时 00:10")
-            );
-            assert_eq!(
-                window.find(("flashing-result-device", 1_u64)).label(),
-                Some("设备 1 烧录成功")
-            );
-            assert_eq!(
-                window.find(("flashing-result-device", 2_u64)).label(),
-                Some("设备 2 烧录失败")
-            );
-            assert_eq!(
-                window.find(("flashing-device-state", 8_u64)).label(),
-                Some("正在烧录")
-            );
-            panel.update(cx, |panel, cx| {
-                let other = panel
-                    .progress
-                    .devices()
-                    .find(|(device, _)| **device == 8)
-                    .unwrap()
-                    .1
-                    .clone();
-                panel.handle_event(line_event("device:[1] fes plugin"));
-                panel.handle_event(line_event("device [1] progress = 1%"));
-                assert_eq!(
-                    panel
-                        .progress
-                        .devices()
-                        .find(|(device, _)| **device == 8)
-                        .unwrap()
-                        .1,
-                    &other
-                );
-                assert_eq!(panel.phase, Phase::Burning);
-                assert!(panel.restart_at.is_none());
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.try_find(("flashing-result-device", 1_u64)).is_none());
-            assert_eq!(
-                window.find(("flashing-device-state", 1_u64)).label(),
-                Some("正在烧录")
-            );
-            assert_eq!(
-                window.find(("flashing-device-elapsed", 2_u64)).label(),
-                Some("已用时 00:10")
-            );
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(exited_event(Some(-1073741819)));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(
-                window.find(("flashing-result-device", 2_u64)).label(),
-                Some("设备 2 烧录失败")
-            );
-            assert_eq!(
-                window.find(("flashing-device-state", 8_u64)).label(),
-                Some("已中断")
-            );
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn progress_bars_follow_actual_device_count_and_results_name_each_device(
-        cx: &mut TestAppContext,
-    ) {
-        use gpui_kit::component::Root;
-        use gpui_kit::test::TestWindowExt as _;
-        use gpui_kit::{px, size};
-
-        crate::i18n::isolate_thread();
-        crate::i18n::set_locale("zh-CN");
-        cx.update(crate::init);
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, _| panel.phase = Phase::Waiting);
-        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
-            Root::new(panel.clone(), window, cx)
-        });
-        cx.update_window(handle.into(), |_, window, cx| {
-            window.render_frame(cx);
-            assert_eq!(
-                window.find("flashing-progress-label").label(),
-                Some("烧录进度")
-            );
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(line_event("device [2] progress = 40%"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.find("flashing-primary-progress").visible());
-            assert_eq!(
-                window.find("flashing-progress-label").label(),
-                Some("设备 2 烧录进度")
-            );
-            assert_eq!(window.find("flashing-progress-value").label(), Some("40%"));
-            assert!(
-                window
-                    .try_find(("flashing-device-progress", 2_u64))
-                    .is_none()
-            );
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(line_event("device:[2] burn finish, result=Success"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(
-                window.find(("flashing-result-device", 2_u64)).label(),
-                Some("设备 2 烧录成功")
-            );
-            assert!(window.try_find("flashing-result-summary").is_none());
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(line_event("device:[2] fes plugin"));
-                panel.handle_event(line_event("device [3] progress = 20%"));
-                panel.handle_event(line_event("device:[2] burn finish, result=Success"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.try_find("flashing-primary-progress").is_none());
-            assert!(window.try_find("flashing-progress-label").is_none());
-            assert!(window.find(("flashing-device-progress", 2_u64)).visible());
-            assert!(window.find(("flashing-device-progress", 3_u64)).visible());
-            assert!(window.try_find(("flashing-result-device", 3_u64)).is_none());
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(line_event("device:[3] burn finish, result=Failed"));
-                panel.handle_event(line_event("device burn result=2"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert_eq!(
-                window.find(("flashing-result-device", 2_u64)).label(),
-                Some("设备 2 烧录成功")
-            );
-            assert_eq!(
-                window.find(("flashing-result-device", 3_u64)).label(),
-                Some("设备 3 烧录失败")
-            );
-            panel.update(cx, |panel, cx| {
-                panel.handle_event(line_event("device:[5] fes plugin"));
-                panel.handle_event(line_event("device [5] progress = 1%"));
-                cx.notify();
-            });
-            window.render_frame(cx);
-            assert!(window.find("flashing-primary-progress").visible());
-            assert_eq!(
-                window.find("flashing-progress-label").label(),
-                Some("设备 5 烧录进度")
-            );
-            for device in [2_u64, 3_u64, 5_u64] {
-                assert!(
-                    window
-                        .try_find(("flashing-device-progress", device))
-                        .is_none()
-                );
-                assert!(
-                    window
-                        .try_find(("flashing-result-device", device))
-                        .is_none()
-                );
-            }
-        })
-        .unwrap();
-    }
-
-    #[gpui_kit::test]
-    fn a_detected_device_without_tool_confirmation_shows_recovery_without_restarting(
-        cx: &mut TestAppContext,
-    ) {
+    fn closing_cancels_every_owned_run_and_discards_pending_results(cx: &mut TestAppContext) {
         let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
         panel.update(cx, |panel, cx| {
-            panel.phase = Phase::Waiting;
-            let (run, stopped) = super::Run::test_run();
-            panel.run = Some(run);
-            let detected = Instant::now() - super::DEVICE_CLAIM_NOTICE - Duration::from_secs(1);
-            panel.handle_event(usb_event(detected, true));
-            panel.tick(cx);
-            assert_eq!(panel.phase, Phase::Unclaimed);
-            assert!(panel.can_configure());
-            assert!(panel.running());
-            assert!(!panel.is_burning());
-            assert!(panel.last_result.is_none());
-            assert!(panel.restart_at.is_none());
-            assert!(!stopped.load(std::sync::atomic::Ordering::Relaxed));
-            let count = panel.logs.len();
-            panel.tick(cx);
-            panel.handle_event(usb_event(Instant::now(), true));
-            assert_eq!(panel.logs.len(), count);
-            assert_eq!(panel.phase, Phase::Unclaimed);
-            panel.handle_event(line_event("device [3] progress = 1%"));
-            assert_eq!(panel.phase, Phase::Burning);
-            assert_eq!(panel.burn_started, Some(detected));
-            panel.tick(cx);
-            assert_eq!(panel.phase, Phase::Burning);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn preparation_exit_is_not_a_failed_burn_and_start_errors_do_not_override_last_success(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, cx| {
-            panel.phase = Phase::Waiting;
-            panel.handle_event(usb_event(Instant::now() - Duration::from_secs(30), true));
-            panel.tick(cx);
-            assert_eq!(panel.phase, Phase::Unclaimed);
-            panel.handle_event(line_event("device burn result=2"));
-            assert_eq!(panel.phase, Phase::Unclaimed);
-            assert!(panel.last_result.is_none());
-            panel.handle_event(exited_event(Some(2)));
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.last_result.is_none());
-            assert!(panel.burn_started.is_none());
-            panel.last_result = Some(true);
-            panel.progress.apply(super::ParsedLine::DeviceFinished {
-                device: 3,
-                success: true,
-            });
-            panel.handle_event(RunEvent::Failed {
-                at: Instant::now(),
-                error: "PhoenixSuit.exe is running".into(),
-            });
-            assert_eq!(panel.phase, Phase::Failed);
-            assert_eq!(panel.last_result, Some(true));
-            assert!(panel.restart_at.is_none());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn fel_arrival_shows_activity_before_any_console_output_and_preserves_the_clock(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            panel.last_result = Some(false);
-            panel.progress.apply(super::ParsedLine::Progress {
-                device: 3,
-                percent: 83,
-            });
-            let detected_at = Instant::now() - Duration::from_secs(8);
-            panel.handle_event(usb_event(detected_at, true));
-            assert_eq!(panel.phase, Phase::Preparing);
-            assert!(panel.is_burning());
-            assert!(!panel.can_configure());
-            assert_eq!(panel.burn_started, Some(detected_at));
-            assert!(panel.last_result.is_none());
-            assert!(panel.progress.overall_percent().is_none());
-            assert!(panel.phase_hint().contains("FEL"));
-            let count = panel.logs.len();
-            panel.handle_event(usb_event(Instant::now(), true));
-            assert_eq!(panel.logs.len(), count);
-            panel.handle_event(usb_event(Instant::now(), false));
-            panel.handle_event(usb_event(Instant::now(), true));
-            assert_eq!(panel.burn_started, Some(detected_at));
-            panel.handle_event(line_event("device:[3] fes plugin"));
-            assert_eq!(panel.phase, Phase::Burning);
-            assert_eq!(panel.burn_started, Some(detected_at));
-            panel.handle_event(line_event("device [3] progress = 12%"));
-            assert_eq!(panel.progress.overall_percent(), Some(12));
-            panel.handle_event(line_event("device:[3] burn finish, result=Success"));
-            panel.handle_event(line_event("device burn result=2"));
-            assert_eq!(panel.last_result, Some(true));
-            assert_eq!(panel.elapsed(), "00:08");
-            let devices = panel.fel_devices.clone();
-            panel.handle_event(RunEvent::DevicesPresent {
-                at: Instant::now(),
-                devices,
-            });
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert_eq!(panel.last_result, Some(true));
-            panel.handle_event(usb_event(Instant::now(), false));
-            panel.handle_event(usb_event(Instant::now(), true));
-            assert_eq!(panel.phase, Phase::Preparing);
-            assert!(panel.last_result.is_none());
-            assert!(panel.progress.is_empty());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn unplugging_before_writes_restores_waiting_but_usb_handover_does_not_interrupt_writes(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, cx| {
-            panel.phase = Phase::Waiting;
-            panel.handle_event(usb_event(Instant::now(), true));
-            panel.handle_event(usb_event(Instant::now() - Duration::from_secs(3), false));
-            panel.tick(cx);
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.can_configure());
-            assert!(panel.last_result.is_none());
-            assert!(panel.burn_started.is_none());
-            panel.handle_event(usb_event(Instant::now(), true));
-            panel.handle_event(line_event("device:[3] fes plugin"));
-            panel.handle_event(usb_event(Instant::now() - Duration::from_secs(3), false));
-            panel.tick(cx);
-            assert_eq!(panel.phase, Phase::Burning);
-            panel.stop(cx);
-            panel.handle_event(usb_event(Instant::now(), true));
-            assert_eq!(panel.phase, Phase::Stopped);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn closing_cancels_every_owned_run_and_discards_pending_restart_events(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, cx| {
-            let (run, run_stopped) = super::Run::test_run();
             let (inspection, inspection_stopped) = super::Run::test_run();
             let (retiring, retiring_stopped) = super::Run::test_run();
             let (adb, adb_stopped) = super::Run::test_run();
-            panel.run = Some(run);
             panel.inspection = Some(inspection);
             panel.retiring = Some(retiring);
             panel.adb_run = Some(adb);
-            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-            sender.send(line_event("device:[1] fes plugin")).unwrap();
-            panel.receiver = Some(receiver);
             let (inspection_sender, receiver) = std::sync::mpsc::channel();
             panel.inspection_receiver = Some(receiver);
             let (adb_sender, receiver) = std::sync::mpsc::channel();
             panel.adb_trigger = Some(receiver);
-            panel.phase = Phase::Waiting;
+            panel.phase = Phase::Ready;
             panel.picking = true;
-            panel.listening = true;
-            panel.restart_at = Some(Instant::now());
 
             panel.shutdown();
-            for stopped in [
-                run_stopped,
-                inspection_stopped,
-                retiring_stopped,
-                adb_stopped,
-            ] {
+            for stopped in [inspection_stopped, retiring_stopped, adb_stopped] {
                 assert!(stopped.load(std::sync::atomic::Ordering::Relaxed));
             }
-            assert!(sender.send(line_event("device burn result=1")).is_err());
             assert!(inspection_sender.send(Err("late result".into())).is_err());
             assert!(adb_sender.send(Err("late ADB result".into())).is_err());
             assert!(!panel.picking);
-            assert!(!panel.listening);
-            assert!(panel.restart_at.is_none());
-            assert!(panel.run.is_none());
             assert!(panel.inspection.is_none());
             assert!(panel.retiring.is_none());
             assert!(panel.adb_run.is_none());
@@ -6798,343 +5245,6 @@ mod tests {
             );
             panel.tick(cx);
             assert_eq!(panel.phase, Phase::Stopped);
-            assert!(panel.restart_at.is_none());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn releasing_the_panel_cancels_its_background_run(cx: &mut TestAppContext) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        let (run, stopped) = super::Run::test_run();
-        panel.update(cx, |panel, _| panel.run = Some(run));
-        cx.update(|_| drop(panel));
-        cx.run_until_parked();
-        assert!(stopped.load(std::sync::atomic::Ordering::Relaxed));
-    }
-
-    #[gpui_kit::test]
-    fn completed_and_failed_burns_both_return_to_waiting(cx: &mut TestAppContext) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            panel.handle_event(line_event("line[42], device:[1] fes plugin"));
-            assert_eq!(panel.phase, Phase::Burning);
-            panel.handle_event(line_event("line[43], device [1] progress = 45%"));
-            assert_eq!(panel.progress.overall_percent(), Some(45));
-            panel.handle_event(line_event("device:[1] burn finish, result=Success"));
-            panel.handle_event(line_event("line[44], device burn result=1"));
-            panel.handle_event(exited_event(Some(0)));
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert_eq!(panel.last_result, Some(true));
-            assert!(panel.restart_at.take().is_some());
-            assert_eq!(panel.progress.overall_percent(), Some(100));
-
-            panel.handle_event(line_event("line[42], device:[1] fes plugin"));
-            panel.handle_event(line_event("line[44], device burn result=0"));
-            panel.handle_event(exited_event(Some(0)));
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert_eq!(panel.last_result, Some(false));
-            assert!(panel.restart_at.take().is_some());
-
-            panel.phase = Phase::Stopped;
-            panel.handle_event(line_event("line[44], device burn result=1"));
-            panel.handle_event(exited_event(Some(0)));
-            assert_eq!(panel.phase, Phase::Stopped);
-            assert!(panel.restart_at.is_none());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn confirmed_device_success_survives_unused_slots_and_console_timeout(cx: &mut TestAppContext) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            for line in [
-                "line[2141], device:[3] fes plugin",
-                "line[2153], device [3] progress = 83%",
-                "line[2172], device:[3] burn finish, result=Success",
-                "line[2192], device:[1]: None, device not plug in, result=No device",
-                "line[2199], device burn result=2",
-                "line[2235], Time out, result = 2",
-            ] {
-                panel.handle_event(line_event(line));
-            }
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert_eq!(panel.last_result, Some(true));
-            assert_eq!(panel.progress.overall_percent(), Some(100));
-            panel.handle_event(exited_event(Some(2)));
-            assert_eq!(panel.last_result, Some(true));
-            assert!(panel.restart_at.take().is_some());
-            panel.handle_event(line_event("Detected 1 device, flashing..."));
-            assert_eq!(panel.phase, Phase::Burning);
-            assert!(panel.progress.is_empty());
-            assert!(panel.last_result.is_none());
-            assert!(panel.burn_started.is_some());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn a_crashed_burn_keeps_its_failure_until_the_next_device_is_detected(cx: &mut TestAppContext) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            panel.handle_event(line_event("device:[1] fes plugin"));
-            panel.handle_event(line_event("device [1] progress = 68%"));
-            panel.handle_event(exited_event(Some(-1073741819)));
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert_eq!(panel.last_result, Some(false));
-            assert_eq!(panel.progress.overall_percent(), Some(68));
-            assert!(panel.restart_at.take().is_some());
-            assert!(!panel.listening);
-
-            panel.handle_event(line_event("device:[1] fes plugin"));
-            assert_eq!(panel.phase, Phase::Burning);
-            assert_eq!(panel.progress.overall_percent(), Some(0));
-            assert!(panel.last_result.is_none());
-            panel.handle_event(line_event("device [1] progress = 1%"));
-            assert_eq!(panel.progress.overall_percent(), Some(1));
-        });
-    }
-
-    #[gpui_kit::test]
-    fn idle_listening_is_quiet_and_only_device_writes_start_the_timer(cx: &mut TestAppContext) {
-        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, _| {
-            panel.phase = Phase::Waiting;
-            panel.logs.clear();
-            for _ in 0..200 {
-                panel.handle_event(line_event(
-                    "line[1591], usbproproc service is ready, listening device...",
-                ));
-            }
-            assert_eq!(panel.logs.len(), 1);
-            assert!(panel.burn_started.is_none());
-            panel.handle_event(line_event(
-                "line[50], error: no device checkIn in 30 senconds, will end this process!",
-            ));
-            assert_eq!(panel.logs.len(), 1);
-            panel.handle_event(exited_event(Some(1)));
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.restart_at.is_some());
-            assert!(panel.last_result.is_none());
-
-            panel.restart_at = None;
-            panel.started = Instant::now() - Duration::from_secs(20);
-            let detected_at = Instant::now() - Duration::from_secs(8);
-            panel.handle_event(RunEvent::Line {
-                at: detected_at,
-                text: "device:[1] fes plugin".into(),
-            });
-            assert_eq!(panel.phase, Phase::Burning);
-            assert!(panel.burn_started.is_some());
-            assert_eq!(
-                panel.log_clock(panel.logs.back().unwrap().at),
-                Duration::ZERO
-            );
-            panel.handle_event(line_event("device [1] progress = 100%"));
-            panel.handle_event(line_event("device:[1] burn finish, result=Success"));
-            panel.handle_event(line_event("device burn result=1"));
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.burn_started.is_none());
-            assert_eq!(panel.elapsed(), "00:08");
-            assert!(panel.log_clock(panel.logs.back().unwrap().at) >= Duration::from_secs(8));
-            assert_eq!(panel.last_result, Some(true));
-            assert!(panel.restart_at.is_none());
-            panel.handle_event(line_event("device:[1] fes plugin"));
-            assert_eq!(panel.phase, Phase::Burning);
-            assert!(panel.burn_started.is_some());
-            assert_eq!(panel.progress.overall_percent(), Some(0));
-            assert!(panel.last_result.is_none());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn partitions_remain_editable_while_waiting_and_lock_only_during_writes(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = phoenix_settings(cx);
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, cx| {
-            panel.partition_mode = true;
-            panel.firmware = Some(std::path::PathBuf::from("firmware.img"));
-            panel.partitions = vec![
-                super::FirmwarePartition {
-                    index: 1,
-                    name: "BOOT".into(),
-                    ..Default::default()
-                },
-                super::FirmwarePartition {
-                    index: 2,
-                    name: "ROOTFS".into(),
-                    ..Default::default()
-                },
-            ];
-            panel.phase = Phase::Ready;
-            assert!(!panel.can_wait());
-            panel.command(super::FlashingCommand::TogglePartition(88), cx);
-            assert!(panel.selected_partitions.is_empty());
-            panel.command(super::FlashingCommand::TogglePartition(1), cx);
-            assert!(panel.can_wait());
-            panel.command(super::FlashingCommand::SelectAllPartitions, cx);
-            assert_eq!(
-                panel
-                    .selected_partitions
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>(),
-                [1, 2]
-            );
-            panel.phase = Phase::Waiting;
-            panel.command(super::FlashingCommand::TogglePartition(1), cx);
-            assert_eq!(
-                panel
-                    .selected_partitions
-                    .iter()
-                    .copied()
-                    .collect::<Vec<_>>(),
-                [2]
-            );
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.restart_at.is_some());
-            panel.phase = Phase::Burning;
-            panel.command(super::FlashingCommand::TogglePartition(2), cx);
-            assert!(panel.selected_partitions.contains(&2));
-            panel.phase = Phase::Ready;
-            panel.command(super::FlashingCommand::SelectAllPartitions, cx);
-            panel.command(super::FlashingCommand::SelectAllPartitions, cx);
-            assert!(!panel.can_wait());
-            assert_eq!(panel.phase, Phase::Ready);
-            assert!(panel.restart_at.is_none());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn waiting_allows_mode_changes_but_unsupported_erase_is_rejected(cx: &mut TestAppContext) {
-        let settings = phoenix_settings(cx);
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
-        panel.update(cx, |panel, cx| {
-            panel.firmware = Some(std::path::PathBuf::from("firmware.img"));
-            panel.phase = Phase::Waiting;
-            panel.capabilities = Some(super::FirmwareCapabilities {
-                plugin_product_version: None,
-            });
-            assert!(panel.can_configure());
-            panel.command(
-                super::FlashingCommand::SetMode(super::EraseMode::EraseAll),
-                cx,
-            );
-            assert_eq!(panel.mode, super::EraseMode::KeepData);
-            panel.command(
-                super::FlashingCommand::SetMode(super::EraseMode::EraseLogical),
-                cx,
-            );
-            assert_eq!(panel.mode, super::EraseMode::EraseLogical);
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.restart_at.is_some());
-            assert!(panel.burn_started.is_none());
-            assert_eq!(
-                settings.read(cx).settings().flashing_erase_mode,
-                super::EraseMode::EraseLogical
-            );
-            panel.stop(cx);
-            assert_eq!(panel.phase, Phase::Stopped);
-            assert!(panel.restart_at.is_none());
-            panel.command(
-                super::FlashingCommand::SetMode(super::EraseMode::EraseLogical),
-                cx,
-            );
-            assert_eq!(panel.phase, Phase::Waiting);
-            panel.phase = Phase::Burning;
-            panel.command(
-                super::FlashingCommand::SetMode(super::EraseMode::KeepData),
-                cx,
-            );
-            assert_eq!(panel.mode, super::EraseMode::EraseLogical);
-            assert!(!panel.can_configure());
-        });
-    }
-
-    #[gpui_kit::test]
-    fn changing_configuration_discards_old_events_and_drains_write_events_first(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = phoenix_settings(cx);
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
-        panel.update(cx, |panel, cx| {
-            panel.phase = Phase::Waiting;
-            panel.firmware = Some(std::path::PathBuf::from("firmware.img"));
-            let (sender, receiver) = std::sync::mpsc::channel();
-            panel.receiver = Some(receiver);
-            panel.command(
-                super::FlashingCommand::SetMode(super::EraseMode::EraseLogical),
-                cx,
-            );
-            assert!(
-                sender
-                    .send(RunEvent::Exited {
-                        at: Instant::now(),
-                        code: Some(1),
-                        stopped: true
-                    })
-                    .is_err()
-            );
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.restart_at.is_some());
-
-            let (sender, receiver) = std::sync::mpsc::channel();
-            panel.receiver = Some(receiver);
-            sender.send(line_event("device:[1] fes plugin")).unwrap();
-            panel.command(
-                super::FlashingCommand::SetMode(super::EraseMode::KeepData),
-                cx,
-            );
-            assert_eq!(panel.phase, Phase::Burning);
-            assert_eq!(panel.mode, super::EraseMode::EraseLogical);
-        });
-    }
-
-    #[gpui_kit::test]
-    fn replacing_firmware_clears_partitions_and_saves_a_compatible_erase_mode(
-        cx: &mut TestAppContext,
-    ) {
-        let settings = phoenix_settings(cx);
-        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
-        let folder = tempfile::tempdir().unwrap();
-        let path = folder.path().join("replacement.img");
-        std::fs::write(&path, b"fixture").unwrap();
-        panel.update(cx, |panel, cx| {
-            panel.phase = Phase::Waiting;
-            panel.mode = super::EraseMode::EraseAll;
-            panel.selected_partitions.insert(1);
-            let (sender, receiver) = std::sync::mpsc::channel();
-            panel.receiver = Some(receiver);
-            panel.select_firmware(path.clone(), cx);
-            assert_eq!(panel.firmware.as_ref(), Some(&path));
-            assert_eq!(panel.phase, Phase::ReadingFirmware);
-            assert!(!panel.can_configure());
-            assert!(panel.selected_partitions.is_empty());
-            assert!(sender.send(line_event("device:[1] fes plugin")).is_err());
-            panel.firmware_ready(
-                super::FirmwareInfo {
-                    partitions: vec![],
-                    capabilities: super::FirmwareCapabilities::default(),
-                    encrypted: false,
-                },
-                cx,
-            );
-            assert_eq!(panel.mode, super::EraseMode::KeepData);
-            assert_eq!(
-                settings.read(cx).settings().flashing_erase_mode,
-                super::EraseMode::KeepData
-            );
-            assert_eq!(panel.phase, Phase::Waiting);
-            assert!(panel.can_configure());
-            assert!(panel.burn_started.is_none());
         });
     }
 
@@ -7147,11 +5257,7 @@ mod tests {
         std::fs::write(&firmware, b"fixture").unwrap();
         let invalid = folder.path().join("board.txt");
         std::fs::write(&invalid, b"fixture").unwrap();
-        let tools = folder.path().join("tools");
-        std::fs::create_dir(&tools).unwrap();
-        std::fs::write(tools.join("PhoenixConsole.exe"), []).unwrap();
-        std::fs::write(tools.join("adb.exe"), []).unwrap();
-        let settings = phoenix_settings(cx);
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
         panel.update(cx, |panel, cx| {
             panel.select_firmware(firmware.clone(), cx);
@@ -7161,17 +5267,13 @@ mod tests {
                 settings.read(cx).settings().flashing_firmware_path,
                 Some(firmware.clone())
             );
-            panel.select_tool_directory(tools.clone(), cx);
-            assert_eq!(panel.firmware.as_ref(), Some(&firmware));
             assert_eq!(panel.phase, Phase::ReadingFirmware);
         });
         let reopened = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
         reopened.read_with(cx, |panel, _| {
             assert_eq!(panel.firmware.as_ref(), Some(&firmware));
-            assert_eq!(panel.tool_dir.as_ref(), Some(&tools));
             assert_eq!(panel.phase, Phase::ReadingFirmware);
             assert!(panel.inspection.is_none());
-            assert!(panel.run.is_none());
             assert!(panel.burn_started.is_none());
         });
     }
@@ -7244,7 +5346,6 @@ mod tests {
                             ..Default::default()
                         },
                     ],
-                    capabilities: super::FirmwareCapabilities::default(),
                     encrypted: false,
                 },
                 cx,
@@ -7301,7 +5402,6 @@ mod tests {
                             ..Default::default()
                         },
                     ],
-                    capabilities: super::FirmwareCapabilities::default(),
                     encrypted: false,
                 },
                 cx,
@@ -7428,24 +5528,19 @@ mod tests {
     }
 
     #[gpui_kit::test]
-    fn native_mode_allows_full_erase_without_usbtool_and_keeps_fel_passive(
-        cx: &mut TestAppContext,
-    ) {
+    fn native_mode_allows_full_erase_and_keeps_fel_passive(cx: &mut TestAppContext) {
         let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
         let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
         panel.update(cx, |panel, cx| {
             panel.firmware = Some(std::path::PathBuf::from("board.img"));
             panel.phase = Phase::Ready;
-            panel.capabilities = Some(super::FirmwareCapabilities {
-                plugin_product_version: None,
-            });
-            assert!(panel.supports_mode(super::EraseMode::EraseAll));
+            panel.firmware_inspected = true;
             panel.command(
                 super::FlashingCommand::SetMode(super::EraseMode::EraseAll),
                 cx,
             );
             assert_eq!(panel.mode, super::EraseMode::EraseAll);
-            // FEL arrival updates device count without switching native mode to Phoenix Preparing.
+            // FEL arrival updates device count while keeping native mode in Ready.
             panel.handle_event(usb_event(Instant::now(), true));
             assert_eq!(panel.fel_devices.len(), 1);
             assert_eq!(panel.phase, Phase::Ready);
@@ -7487,9 +5582,7 @@ mod tests {
         panel.update(cx, |panel, cx| {
             panel.firmware = Some(path);
             panel.phase = Phase::Ready;
-            panel.capabilities = Some(super::FirmwareCapabilities {
-                plugin_product_version: None,
-            });
+            panel.firmware_inspected = true;
             panel.update_source(super::source::observe(panel.firmware.as_ref().unwrap()), at);
             panel.handle_event(usb_event(at, true));
             assert!(panel.native_auto_ready());

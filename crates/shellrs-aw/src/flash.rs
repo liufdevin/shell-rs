@@ -433,16 +433,25 @@ pub(crate) fn run_with_wire(
         return Err(format!("firmware check failed: {}", issues.join("; ")));
     }
     let parts = firmware.partitions()?;
-    let selected = select_partitions(&parts, options)?;
+    let selection = select_partitions(&parts, firmware, options)?;
+    let selected = selection.parts;
+    let write_boot0 = selection.write_boot0;
+    let write_boot1 = selection.write_boot1;
+    let write_boot = write_boot0 || write_boot1;
     let is_selected = matches!(options.mode, Mode::Selected(_));
     let is_keep_data = matches!(options.mode, Mode::KeepData);
     let preserve_layout = is_selected || is_keep_data;
-    if selected.is_empty() {
+    if selected.is_empty() && !write_boot {
         return Err("no partition selected".into());
     }
-    emit(Event::PartitionPlan(
-        selected.iter().map(|part| part.name.clone()).collect(),
-    ));
+    let mut plan: Vec<String> = selected.iter().map(|part| part.name.clone()).collect();
+    if write_boot1 {
+        plan.push("boot1".into());
+    }
+    if write_boot0 {
+        plan.push("boot0".into());
+    }
+    emit(Event::PartitionPlan(plan));
     let mbr = firmware.mbr()?;
     if !mbr.len().is_multiple_of(16384) || mbr.len() > 65536 {
         return Err("unsupported MBR size".into());
@@ -548,12 +557,13 @@ pub(crate) fn run_with_wire(
             "firmware requires {max_end} bytes but device reports {capacity} bytes"
         ));
     }
-    let write_boot = !is_selected;
     let boot_images = if write_boot {
-        load_boot_images(firmware, storage, secure)?
+        load_boot_images_filtered(firmware, storage, secure, write_boot0, write_boot1)?
     } else {
         Vec::new()
     };
+    let boot_bytes: u64 = boot_images.iter().map(|(_, data)| data.len() as u64).sum();
+    total = total.checked_add(boot_bytes).ok_or("image size overflow")?;
     if !preserve_layout {
         emit(Event::Stage(Stage::Erase));
         let erase = match options.mode {
@@ -570,60 +580,70 @@ pub(crate) fn run_with_wire(
         confirm_status(wire, TAG_MBR, "MBR", 30, cancel)?;
     }
     check_cancel(cancel)?;
-    emit(Event::Stage(Stage::WritePartitions));
     let mut written = 0u64;
     if !selected.is_empty() {
+        emit(Event::Stage(Stage::WritePartitions));
         wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
-    }
-    let result = (|| -> Result<(), String> {
-        if preserve_layout {
-            if !supports_logical_fes_up(storage) {
-                return Err(format!(
-                    "live partition layout verification is not supported on {} storage",
-                    storage_name(storage)
-                ));
+        let result = (|| -> Result<(), String> {
+            if preserve_layout {
+                if !supports_logical_fes_up(storage) {
+                    return Err(format!(
+                        "live partition layout verification is not supported on {} storage",
+                        storage_name(storage)
+                    ));
+                }
+                let mut args = [0u8; 12];
+                args[4..8].copy_from_slice(&16384u32.to_le_bytes());
+                args[8..].copy_from_slice(&(TAG_FLASH | 0x10000).to_le_bytes());
+                let live = wire.fes_query(0x0207, &args, 16384)?;
+                validate_live_mbr(&live, &parts, &selected, is_keep_data)?;
             }
-            let mut args = [0u8; 12];
-            args[4..8].copy_from_slice(&16384u32.to_le_bytes());
-            args[8..].copy_from_slice(&(TAG_FLASH | 0x10000).to_le_bytes());
-            let live = wire.fes_query(0x0207, &args, 16384)?;
-            validate_live_mbr(&live, &parts, &selected, is_keep_data)?;
-        }
-        for part in &selected {
-            check_cancel(cancel)?;
-            emit(Event::Partition(part.name.clone()));
-            let entry = part
-                .entry
-                .as_ref()
-                .ok_or_else(|| format!("{} has no image", part.name))?;
-            let max_bytes = if part.size > 0 {
-                part.size
-            } else {
-                capacity.saturating_sub(part.offset)
-            };
-            stream_partition(
-                wire,
-                firmware,
-                part,
-                entry,
-                max_bytes,
-                options.verify,
-                &mut written,
-                total,
-                cancel,
-                emit,
-            )?;
-        }
-        Ok(())
-    })();
-    let close = wire.fes_query(FES_FLASH_SET_OFF, &[0u8; 4], 0);
-    result?;
-    close?;
+            for part in &selected {
+                check_cancel(cancel)?;
+                emit(Event::Partition(part.name.clone()));
+                let entry = part
+                    .entry
+                    .as_ref()
+                    .ok_or_else(|| format!("{} has no image", part.name))?;
+                let max_bytes = if part.size > 0 {
+                    part.size
+                } else {
+                    capacity.saturating_sub(part.offset)
+                };
+                stream_partition(
+                    wire,
+                    firmware,
+                    part,
+                    entry,
+                    max_bytes,
+                    options.verify,
+                    &mut written,
+                    total,
+                    cancel,
+                    emit,
+                )?;
+            }
+            Ok(())
+        })();
+        let close = wire.fes_query(FES_FLASH_SET_OFF, &[0u8; 4], 0);
+        result?;
+        close?;
+    }
     if write_boot {
         emit(Event::Stage(Stage::WriteBoot));
         for (tag, data) in boot_images {
+            if tag == TAG_BOOT1 {
+                emit(Event::Partition("boot1".into()));
+            } else if tag == TAG_BOOT0 {
+                emit(Event::Partition("boot0".into()));
+            }
+            let len = data.len() as u64;
             write_tag(wire, &data, tag, cancel)?;
             confirm_status(wire, tag, "boot image", 30, cancel)?;
+            written = written.saturating_add(len);
+            if total > 0 {
+                emit(Event::Progress { written, total });
+            }
         }
     }
     check_cancel(cancel)?;
@@ -934,37 +954,65 @@ fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> Result<(), Stri
     }
 }
 
+struct SelectedTargets<'a> {
+    parts: Vec<&'a Partition>,
+    write_boot0: bool,
+    write_boot1: bool,
+}
+
 fn select_partitions<'a>(
     parts: &'a [Partition],
+    firmware: &Firmware,
     options: &Options,
-) -> Result<Vec<&'a Partition>, String> {
+) -> Result<SelectedTargets<'a>, String> {
     match &options.mode {
         Mode::Selected(names) => {
+            let boot_components = firmware.boot_components();
             let mut out = Vec::new();
+            let mut write_boot0 = false;
+            let mut write_boot1 = false;
             for name in names {
-                let part = parts
-                    .iter()
-                    .find(|p| p.name.eq_ignore_ascii_case(name))
-                    .ok_or_else(|| format!("unknown partition {name}"))?;
-                if part.entry.is_none() {
-                    return Err(format!("{name} has no image in firmware"));
-                }
-                if !out
-                    .iter()
-                    .any(|p: &&Partition| p.name.eq_ignore_ascii_case(name))
+                if let Some(part) = parts.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
+                    if part.entry.is_none() {
+                        return Err(format!("{name} has no image in firmware"));
+                    }
+                    if !out
+                        .iter()
+                        .any(|p: &&Partition| p.name.eq_ignore_ascii_case(name))
+                    {
+                        out.push(part);
+                    }
+                } else if name.eq_ignore_ascii_case("boot0")
+                    && boot_components.iter().any(|b| b.name == "boot0")
                 {
-                    out.push(part);
+                    write_boot0 = true;
+                } else if name.eq_ignore_ascii_case("boot1")
+                    && boot_components.iter().any(|b| b.name == "boot1")
+                {
+                    write_boot1 = true;
+                } else {
+                    return Err(format!("unknown partition {name}"));
                 }
             }
-            Ok(out)
+            Ok(SelectedTargets {
+                parts: out,
+                write_boot0,
+                write_boot1,
+            })
         }
-        Mode::KeepData => Ok(parts
-            .iter()
-            .filter(|p| p.entry.is_some() && !p.keep_data)
-            .collect()),
-        Mode::EraseLogical | Mode::EraseAll => {
-            Ok(parts.iter().filter(|p| p.entry.is_some()).collect())
-        }
+        Mode::KeepData => Ok(SelectedTargets {
+            parts: parts
+                .iter()
+                .filter(|p| p.entry.is_some() && !p.keep_data)
+                .collect(),
+            write_boot0: true,
+            write_boot1: true,
+        }),
+        Mode::EraseLogical | Mode::EraseAll => Ok(SelectedTargets {
+            parts: parts.iter().filter(|p| p.entry.is_some()).collect(),
+            write_boot0: true,
+            write_boot1: true,
+        }),
     }
 }
 
@@ -1357,10 +1405,21 @@ fn confirm_status(
     Err(format!("{name}: write verification not confirmed"))
 }
 
+#[cfg(test)]
 fn load_boot_images(
     firmware: &Firmware,
     storage: u32,
     secure: u32,
+) -> Result<Vec<(u32, Vec<u8>)>, String> {
+    load_boot_images_filtered(firmware, storage, secure, true, true)
+}
+
+fn load_boot_images_filtered(
+    firmware: &Firmware,
+    storage: u32,
+    secure: u32,
+    include_boot0: bool,
+    include_boot1: bool,
 ) -> Result<Vec<(u32, Vec<u8>)>, String> {
     let preboot_subtype = match secure {
         BOOT_MODE_NORMAL | BOOT_MODE_PKG => Some("1234567890PREB_0"),
@@ -1394,42 +1453,46 @@ fn load_boot_images(
     };
 
     let mut images = Vec::new();
-    if let Some(subtype) = preboot_subtype
-        && let Some(entry) = firmware.find_subtype(subtype)
-    {
-        let data = firmware.read_entry(entry)?;
-        if data.is_empty() || entry.encrypted {
-            return Err(format!("invalid boot component: {subtype}"));
+    if include_boot1 {
+        if let Some(subtype) = preboot_subtype
+            && let Some(entry) = firmware.find_subtype(subtype)
+        {
+            let data = firmware.read_entry(entry)?;
+            if data.is_empty() || entry.encrypted {
+                return Err(format!("invalid boot component: {subtype}"));
+            }
+            images.push((TAG_PREBOOT, data));
         }
-        images.push((TAG_PREBOOT, data));
+
+        let boot1_entry = firmware
+            .entry_by_subtype(boot1.0, boot1.1)
+            .or_else(|| firmware.find_subtype(boot1.1))
+            .ok_or_else(|| format!("missing boot component: {}/{}", boot1.0, boot1.1))?;
+        let boot1_data = firmware.read_entry(boot1_entry)?;
+        if boot1_data.is_empty() || boot1_entry.encrypted {
+            return Err(format!("invalid boot component: {}", boot1.1));
+        }
+        images.push((TAG_BOOT1, boot1_data));
     }
 
-    let boot1_entry = firmware
-        .entry_by_subtype(boot1.0, boot1.1)
-        .or_else(|| firmware.find_subtype(boot1.1))
-        .ok_or_else(|| format!("missing boot component: {}/{}", boot1.0, boot1.1))?;
-    let boot1_data = firmware.read_entry(boot1_entry)?;
-    if boot1_data.is_empty() || boot1_entry.encrypted {
-        return Err(format!("invalid boot component: {}", boot1.1));
+    if include_boot0 {
+        let boot0_entry = firmware
+            .entry_by_subtype(boot0_primary.0, boot0_primary.1)
+            .or_else(|| firmware.find_subtype(boot0_primary.1))
+            .or_else(|| firmware.entry_by_subtype(boot0_fallback.0, boot0_fallback.1))
+            .or_else(|| firmware.find_subtype(boot0_fallback.1))
+            .ok_or_else(|| {
+                format!(
+                    "missing boot component: {}/{}",
+                    boot0_primary.0, boot0_primary.1
+                )
+            })?;
+        let boot0_data = firmware.read_entry(boot0_entry)?;
+        if boot0_data.is_empty() || boot0_entry.encrypted {
+            return Err(format!("invalid boot component: {}", boot0_primary.1));
+        }
+        images.push((TAG_BOOT0, boot0_data));
     }
-    images.push((TAG_BOOT1, boot1_data));
-
-    let boot0_entry = firmware
-        .entry_by_subtype(boot0_primary.0, boot0_primary.1)
-        .or_else(|| firmware.find_subtype(boot0_primary.1))
-        .or_else(|| firmware.entry_by_subtype(boot0_fallback.0, boot0_fallback.1))
-        .or_else(|| firmware.find_subtype(boot0_fallback.1))
-        .ok_or_else(|| {
-            format!(
-                "missing boot component: {}/{}",
-                boot0_primary.0, boot0_primary.1
-            )
-        })?;
-    let boot0_data = firmware.read_entry(boot0_entry)?;
-    if boot0_data.is_empty() || boot0_entry.encrypted {
-        return Err(format!("invalid boot component: {}", boot0_primary.1));
-    }
-    images.push((TAG_BOOT0, boot0_data));
 
     Ok(images)
 }
@@ -2096,5 +2159,83 @@ mod tests {
                 .iter()
                 .any(|(tag, addr, data)| *tag == TAG_FLASH && *addr == 0 && data == &raw_payload)
         );
+    }
+
+    #[test]
+    fn selected_mode_can_flash_boot1_alone_without_touching_mbr_or_boot0() {
+        let mbr = test_mbr_entries(&[("boot", 100, 16, 0, 0)]);
+        let cfg = "[partition]\nname=boot\ndownloadfile=\"boot.fex\"\n";
+        let (_file, fw) = build_firmware_image(&[
+            ("sunxi_mbr.fex", "12345678", "1234567890___MBR", mbr),
+            (
+                "sys_partition.fex",
+                "COMMON",
+                "SYS_CONFIG000000",
+                cfg.as_bytes().to_vec(),
+            ),
+            ("boot.fex", "RFSFAT16", "BOOT_FEX00000000", vec![0x11; 512]),
+            (
+                "boot0_sdcard.fex",
+                "12345678",
+                "1234567890BOOT_0",
+                b"BOOT0_DATA".to_vec(),
+            ),
+            (
+                "u-boot.fex",
+                "12345678",
+                "UBOOT_0000000000",
+                b"BOOT1_DATA".to_vec(),
+            ),
+        ]);
+
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut plan = Vec::new();
+        let mut seen = Vec::new();
+        let results = run_many_with(
+            vec![Port {
+                bus: 1,
+                path: b"boot1-only".to_vec(),
+            }],
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["boot1".into()]),
+                verify: true,
+                post_action: PostAction::KeepInFes,
+            },
+            &AtomicBool::new(false),
+            |port| {
+                let mut queries = BTreeMap::new();
+                queries.insert(FES_QUERY_STORAGE, STORAGE_EMMC);
+                queries.insert(FES_QUERY_SECURE, BOOT_MODE_NORMAL);
+                queries.insert(FES_FLASH_SIZE, 200_000);
+                Ok(Box::new(Mock {
+                    port,
+                    mode: 2,
+                    queries,
+                    live_mbr: None,
+                    written: written.clone(),
+                    verify_calls: Arc::default(),
+                    fel_reads: VecDeque::new(),
+                    fail_verify: false,
+                }))
+            },
+            &mut |_, event| match event {
+                Event::PartitionPlan(p) => plan = p,
+                Event::Partition(name) => seen.push(name),
+                _ => {}
+            },
+        );
+        assert!(results[0].1.is_ok(), "{:?}", results[0].1);
+        assert_eq!(plan, vec!["boot1"]);
+        assert_eq!(seen, vec!["boot1"]);
+        let chunks = written.lock().unwrap();
+        assert!(
+            chunks
+                .iter()
+                .any(|(tag, _, data)| *tag == TAG_BOOT1 && data == b"BOOT1_DATA")
+        );
+        assert!(!chunks.iter().any(|(tag, _, _)| *tag == TAG_BOOT0));
+        assert!(!chunks.iter().any(|(tag, _, _)| *tag == TAG_FLASH));
+        assert!(!chunks.iter().any(|(tag, _, _)| *tag == TAG_MBR));
     }
 }

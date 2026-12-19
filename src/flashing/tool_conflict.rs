@@ -30,55 +30,6 @@ pub(super) fn conflict_names() -> Result<Vec<String>, String> {
     }
 }
 
-pub(super) fn terminate_conflicts() -> Result<usize, String> {
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-        use windows_sys::Win32::System::Threading::{
-            OpenProcess, PROCESS_TERMINATE, TerminateProcess,
-        };
-
-        let entries = processes_with_pids()
-            .map_err(|error| t!("flashing.tool.process_check_failed", error = error).to_string())?;
-        let targets: Vec<_> = entries
-            .into_iter()
-            .filter(|(_, name)| conflicting(name))
-            .collect();
-        if targets.is_empty() {
-            return Ok(0);
-        }
-        let mut terminated = 0usize;
-        let mut errors = Vec::new();
-        for (pid, name) in targets {
-            let raw = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
-            if raw.is_null() {
-                errors.push(format!(
-                    "{name} ({pid}): {}",
-                    std::io::Error::last_os_error()
-                ));
-                continue;
-            }
-            let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
-            if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } != 0 {
-                terminated += 1;
-            } else {
-                errors.push(format!(
-                    "{name} ({pid}): {}",
-                    std::io::Error::last_os_error()
-                ));
-            }
-        }
-        if terminated == 0 && !errors.is_empty() {
-            return Err(errors.join("; "));
-        }
-        Ok(terminated)
-    }
-    #[cfg(not(windows))]
-    {
-        Ok(0)
-    }
-}
-
 #[cfg(any(windows, test))]
 fn conflicting(name: &str) -> bool {
     [
@@ -89,8 +40,6 @@ fn conflicting(name: &str) -> bool {
     ]
     .iter()
     .any(|candidate| name.eq_ignore_ascii_case(candidate))
-        || (name.to_ascii_lowercase().starts_with(".shelllf-console-")
-            && name.to_ascii_lowercase().ends_with(".exe"))
 }
 
 #[cfg(windows)]
@@ -158,7 +107,6 @@ mod tests {
             "LiveSuit.exe",
             "PhoenixUSBPro.exe",
             "PhoenixConsole.exe",
-            ".shelllf-console-private.exe",
         ] {
             assert!(conflicting(name));
         }

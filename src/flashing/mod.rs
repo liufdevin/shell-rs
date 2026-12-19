@@ -1,9 +1,6 @@
-mod compatibility;
-mod console;
 #[cfg(windows)]
 mod device_monitor;
 mod driver;
-mod firmware;
 mod key_dialog;
 mod key_store;
 mod mark;
@@ -24,11 +21,11 @@ pub use key_store::{
     is_write_unlocked, verify_and_unlock_write,
 };
 pub(crate) use mark::FlashingMark;
-use model::{Completion, FlashProgress, ParsedLine, Phase, parse_line};
 pub use model::{EraseMode, FlashPostAction};
+use model::{FlashProgress, ParsedLine, Phase};
 pub use panel::{FlashingCommand, FlashingPanel, FlashingPanelEvent};
 pub use process::AdbDeviceCandidate;
-use process::{Run, RunEvent, start_wait, tool_dir};
+use process::{Run, RunEvent};
 
 pub(crate) type NativeScanner =
     Arc<dyn Fn() -> Result<Vec<shellrs_aw::Port>, String> + Send + Sync>;

@@ -209,36 +209,23 @@ mod tests {
     use crate::settings::{AppSettings, Appearance, InterfaceLanguage};
 
     #[test]
-    fn phoenix_requires_explicit_opt_in_even_with_a_saved_tool_folder() {
+    fn old_phoenix_settings_keys_are_ignored_on_load() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
         fs::write(
             &path,
             serde_json::json!({
                 "flashing_tool_directory": directory.path(),
+                "flashing_phoenix_console": true,
                 "flashing_native_engine": false,
                 "flashing_enabled": true
             })
             .to_string(),
         )
         .unwrap();
-        let (mut store, problem) = SettingsStore::load(path.clone());
+        let (store, problem) = SettingsStore::load(path);
         assert!(problem.is_none());
         assert!(store.settings().flashing_enabled);
-        assert!(!store.settings().flashing_phoenix_console);
-        for enabled in [true, false] {
-            store
-                .update_unnotified(|settings| settings.flashing_phoenix_console = enabled)
-                .unwrap()
-                .unwrap();
-            let (reopened, problem) = SettingsStore::load(path.clone());
-            assert!(problem.is_none());
-            assert_eq!(reopened.settings().flashing_phoenix_console, enabled);
-            assert_eq!(
-                reopened.settings().flashing_tool_directory.as_deref(),
-                Some(directory.path())
-            );
-        }
     }
 
     #[test]
@@ -270,33 +257,25 @@ mod tests {
             ["boot", "rootfs"]
         );
         assert!(!store.settings().flashing_enabled);
-        assert!(store.settings().flashing_tool_directory.is_none());
         assert!(store.settings().flashing_firmware_path.is_none());
     }
 
     #[test]
-    fn flashing_is_opt_in_and_the_tool_directory_survives_reloading() {
+    fn flashing_is_opt_in_and_survives_reloading() {
         let defaults: AppSettings = serde_json::from_str("{}").unwrap();
         assert!(!defaults.flashing_enabled);
-        assert!(defaults.flashing_tool_directory.is_none());
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("settings.json");
-        let tools = directory.path().join("PhoenixTools");
         let (mut store, _) = SettingsStore::load(path.clone());
         store
             .update_unnotified(|settings| {
                 settings.flashing_enabled = true;
-                settings.flashing_tool_directory = Some(tools.clone());
             })
             .unwrap()
             .unwrap();
         let (mut reloaded, problem) = SettingsStore::load(path.clone());
         assert!(problem.is_none());
         assert!(reloaded.settings().flashing_enabled);
-        assert_eq!(
-            reloaded.settings().flashing_tool_directory,
-            Some(tools.clone())
-        );
         reloaded
             .update_unnotified(|settings| settings.flashing_enabled = false)
             .unwrap()
@@ -304,7 +283,6 @@ mod tests {
         let (reloaded, problem) = SettingsStore::load(path);
         assert!(problem.is_none());
         assert!(!reloaded.settings().flashing_enabled);
-        assert_eq!(reloaded.settings().flashing_tool_directory, Some(tools));
     }
 
     #[test]
