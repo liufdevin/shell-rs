@@ -1,4 +1,7 @@
 use std::{
+    fs::File,
+    io::Read as _,
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
@@ -56,6 +59,7 @@ pub enum Mode {
 pub enum PostAction {
     Reboot,
     PowerOff,
+    KeepInFes,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +67,23 @@ pub struct Options {
     pub mode: Mode,
     pub verify: bool,
     pub post_action: PostAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RawOptions {
+    pub logic_offset: Option<u64>,
+    pub command_mode: bool,
+    pub post_action: PostAction,
+}
+
+impl Default for RawOptions {
+    fn default() -> Self {
+        Self {
+            logic_offset: None,
+            command_mode: false,
+            post_action: PostAction::Reboot,
+        }
+    }
 }
 
 impl Default for Options {
@@ -94,8 +115,17 @@ pub enum Stage {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
     Stage(Stage),
+    DeviceInfo {
+        storage: String,
+        secure: String,
+        capacity: u64,
+    },
+    PartitionPlan(Vec<String>),
     Partition(String),
-    Progress { written: u64, total: u64 },
+    Progress {
+        written: u64,
+        total: u64,
+    },
     Finished(bool),
     Info(String),
     Warning(String),
@@ -197,6 +227,125 @@ pub fn run_many(
     }
 }
 
+/// Flash a standalone raw disk image block-by-block onto one or more devices
+/// using `boot_firmware` (`IMAGEWTY`) for FEL DRAM init and U-Boot/FES boot,
+/// matching OpenixCLI `raw` mode.
+pub fn run_raw_many(
+    ports: Vec<Port>,
+    boot_firmware: &Firmware,
+    raw_image: &Path,
+    options: &RawOptions,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(Port, Event),
+) -> Vec<(Port, Result<(), String>)> {
+    #[cfg(windows)]
+    {
+        let cancel_open = cancel.clone();
+        run_raw_many_with(
+            ports,
+            boot_firmware,
+            raw_image,
+            options,
+            cancel,
+            move |port| {
+                Ok(Box::new(crate::usb::UsbWire::open(
+                    port,
+                    cancel_open.clone(),
+                )?))
+            },
+            emit,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (boot_firmware, raw_image, options, cancel, emit);
+        ports
+            .into_iter()
+            .map(|port| {
+                (
+                    port,
+                    Err("native AW flashing is available on Windows only".into()),
+                )
+            })
+            .collect()
+    }
+}
+
+pub(crate) fn run_raw_many_with<F>(
+    ports: Vec<Port>,
+    boot_firmware: &Firmware,
+    raw_image: &Path,
+    options: &RawOptions,
+    cancel: &AtomicBool,
+    open: F,
+    emit: &mut dyn FnMut(Port, Event),
+) -> Vec<(Port, Result<(), String>)>
+where
+    F: Fn(Port) -> Result<Box<dyn Wire>, String> + Sync,
+{
+    if ports.len() > 8
+        || ports.is_empty()
+        || ports.iter().any(|port| port.path.is_empty())
+        || ports.iter().collect::<std::collections::HashSet<_>>().len() != ports.len()
+    {
+        return ports
+            .into_iter()
+            .map(|port| (port, Err("Invalid or duplicate USB target".into())))
+            .collect();
+    }
+    let (sender, receiver) = mpsc::sync_channel::<(Port, Event)>(128);
+    let mut results = Vec::new();
+    thread::scope(|scope| {
+        let handles: Vec<_> = ports
+            .into_iter()
+            .map(|port| {
+                let sender = sender.clone();
+                let open = &open;
+                (
+                    port.clone(),
+                    scope.spawn(move || {
+                        let result = check_cancel(cancel)
+                            .and_then(|_| open(port.clone()))
+                            .and_then(|mut wire| {
+                                if wire.port() != &port {
+                                    return Err("USB target changed".into());
+                                }
+                                run_raw_with_wire(
+                                    wire.as_mut(),
+                                    boot_firmware,
+                                    raw_image,
+                                    options,
+                                    cancel,
+                                    &mut |event| {
+                                        let _ = sender.send((port.clone(), event));
+                                    },
+                                )
+                            });
+                        if let Err(error) = &result {
+                            let _ = sender.send((port.clone(), Event::Error(error.clone())));
+                        }
+                        let _ = sender.send((port, Event::Finished(result.is_ok())));
+                        result
+                    }),
+                )
+            })
+            .collect();
+        drop(sender);
+        while let Ok((port, event)) = receiver.recv() {
+            emit(port, event);
+        }
+        for (port, handle) in handles {
+            results.push((
+                port,
+                handle
+                    .join()
+                    .unwrap_or_else(|_| Err("device worker panicked".into())),
+            ));
+        }
+    });
+    results
+}
+
 pub(crate) fn run_many_with<F>(
     ports: Vec<Port>,
     firmware: &Firmware,
@@ -279,9 +428,6 @@ pub(crate) fn run_with_wire(
 ) -> Result<(), String> {
     let port = wire.port().clone();
     emit(Event::Stage(Stage::Detect));
-    if firmware.is_encrypted() {
-        return Err("encrypted firmware is not supported".into());
-    }
     let issues = firmware.verify();
     if !issues.is_empty() {
         return Err(format!("firmware check failed: {}", issues.join("; ")));
@@ -294,6 +440,9 @@ pub(crate) fn run_with_wire(
     if selected.is_empty() {
         return Err("no partition selected".into());
     }
+    emit(Event::PartitionPlan(
+        selected.iter().map(|part| part.name.clone()).collect(),
+    ));
     let mbr = firmware.mbr()?;
     if !mbr.len().is_multiple_of(16384) || mbr.len() > 65536 {
         return Err("unsupported MBR size".into());
@@ -306,7 +455,6 @@ pub(crate) fn run_with_wire(
             return Err("invalid or inconsistent MBR copies".into());
         }
     }
-    let mut reader = firmware.file()?;
     let mut total = 0u64;
     for part in &selected {
         check_cancel(cancel)?;
@@ -316,15 +464,15 @@ pub(crate) fn run_with_wire(
                 .start_sector
                 .checked_add(part.sectors)
                 .is_none_or(|end| end > u64::from(u32::MAX))
-            || entry.encrypted
         {
             return Err(format!(
                 "{}: unsupported partition address or encoding",
                 part.name
             ));
         }
+        let mut reader = firmware.open_entry(entry)?;
         let transfer_bytes = if entry.sparse {
-            let info = sparse::inspect(&mut reader, entry.offset, entry.original)?
+            let info = sparse::inspect(&mut reader, 0, entry.original)?
                 .ok_or_else(|| format!("{}: invalid sparse header", part.name))?;
             info.written_bytes
         } else {
@@ -353,6 +501,11 @@ pub(crate) fn run_with_wire(
     let secure = query_u32(wire, FES_QUERY_SECURE, 4)?;
     let sectors = query_u32(wire, FES_FLASH_SIZE, 4)?;
     let capacity = u64::from(sectors).saturating_mul(512);
+    emit(Event::DeviceInfo {
+        storage: storage_name(storage).to_string(),
+        secure: boot_mode_name(secure).to_string(),
+        capacity,
+    });
     emit(Event::Info(format!(
         "storage={} ({storage}) secure={} ({secure}) capacity={capacity} bytes",
         storage_name(storage),
@@ -474,14 +627,176 @@ pub(crate) fn run_with_wire(
         }
     }
     check_cancel(cancel)?;
-    emit(Event::Stage(Stage::Reboot));
-    let next = match options.post_action {
-        PostAction::Reboot => 2u32,
-        PostAction::PowerOff => 3u32,
-    };
-    wire.fes_tool_mode(1, next)?;
+    match options.post_action {
+        PostAction::Reboot => {
+            emit(Event::Stage(Stage::Reboot));
+            wire.fes_tool_mode(1, 2)?;
+        }
+        PostAction::PowerOff => {
+            emit(Event::Stage(Stage::Reboot));
+            wire.fes_tool_mode(1, 3)?;
+        }
+        PostAction::KeepInFes => {}
+    }
     emit(Event::Stage(Stage::Done));
     Ok(())
+}
+
+fn run_raw_with_wire(
+    wire: &mut dyn Wire,
+    boot_firmware: &Firmware,
+    raw_image: &Path,
+    options: &RawOptions,
+    cancel: &AtomicBool,
+    emit: &mut dyn FnMut(Event),
+) -> Result<(), String> {
+    let port = wire.port().clone();
+    emit(Event::Stage(Stage::Detect));
+    let mut raw_file = File::open(raw_image).map_err(|e| e.to_string())?;
+    let raw_size = raw_file.metadata().map_err(|e| e.to_string())?.len();
+    if raw_size == 0 {
+        return Err("raw image is empty".into());
+    }
+    let raw_sectors = raw_size.div_ceil(512);
+    if raw_sectors > u64::from(u32::MAX) {
+        return Err("raw image exceeds FES sector limit".into());
+    }
+
+    let mode = wire.mode()?;
+    if mode == 1 {
+        emit(Event::Stage(Stage::DramInit));
+        init_dram(wire, boot_firmware, cancel)?;
+        emit(Event::Stage(Stage::LoadUboot));
+        load_uboot(wire, boot_firmware, cancel)?;
+        emit(Event::Stage(Stage::WaitFes));
+        wire.reconnect_fes(&port, Duration::from_secs(45), cancel)?;
+    } else if mode != 2 {
+        return Err(format!("unsupported device mode {mode}"));
+    }
+    check_cancel(cancel)?;
+    if wire.port() != &port || wire.mode()? != 2 {
+        return Err("device did not enter FES mode".into());
+    }
+
+    emit(Event::Stage(Stage::Query));
+    let storage = query_u32(wire, FES_QUERY_STORAGE, 4)?;
+    let secure = query_u32(wire, FES_QUERY_SECURE, 4)?;
+    let sectors = query_u32(wire, FES_FLASH_SIZE, 4)?;
+    let capacity = u64::from(sectors).saturating_mul(512);
+    emit(Event::DeviceInfo {
+        storage: storage_name(storage).to_string(),
+        secure: boot_mode_name(secure).to_string(),
+        capacity,
+    });
+    emit(Event::Info(format!(
+        "storage={} ({storage}) secure={} ({secure}) capacity={capacity} bytes",
+        storage_name(storage),
+        boot_mode_name(secure)
+    )));
+    if capacity == 0 || raw_size > capacity {
+        return Err(format!(
+            "raw image requires {raw_size} bytes but device reports {capacity} bytes"
+        ));
+    }
+
+    let logic_offset = if options.command_mode {
+        0u64
+    } else if let Some(offset) = options.logic_offset {
+        offset
+    } else if storage == STORAGE_SPINOR {
+        2106
+    } else {
+        40960
+    };
+    let virtual_mbr = build_virtual_sunxi_mbr(logic_offset, raw_sectors);
+
+    emit(Event::Stage(Stage::Erase));
+    let mut flag = [0u8; 16];
+    flag[..4].copy_from_slice(&0x12u32.to_le_bytes());
+    write_tag(wire, &flag, TAG_ERASE, cancel)?;
+    confirm_status(wire, TAG_ERASE, "erase flag", 100, cancel)?;
+
+    emit(Event::Stage(Stage::WriteMbr));
+    write_tag(wire, &virtual_mbr, TAG_MBR, cancel)?;
+    confirm_status(wire, TAG_MBR, "virtual MBR", 30, cancel)?;
+
+    emit(Event::Stage(Stage::WritePartitions));
+    emit(Event::PartitionPlan(vec!["raw".into()]));
+    emit(Event::Partition("raw".into()));
+    wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
+    let write_result = (|| -> Result<(), String> {
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut written = 0u64;
+        while written < raw_size {
+            check_cancel(cancel)?;
+            let want = (raw_size - written).min(buf.len() as u64) as usize;
+            let mut got = 0usize;
+            while got < want {
+                let n = raw_file
+                    .read(&mut buf[got..want])
+                    .map_err(|e| e.to_string())?;
+                if n == 0 {
+                    return Err("unexpected end of raw image".into());
+                }
+                got += n;
+            }
+            let padded = got.div_ceil(512) * 512;
+            if padded > got {
+                buf[got..padded].fill(0);
+            }
+            let sector = u32::try_from(written / 512).map_err(|_| "sector overflow")?;
+            let finish = written + got as u64 >= raw_size;
+            wire.fes_chunk(&buf[..padded], sector, TAG_FLASH, finish)?;
+            written += got as u64;
+            emit(Event::Progress {
+                written,
+                total: raw_size,
+            });
+        }
+        Ok(())
+    })();
+    let close = wire.fes_query(FES_FLASH_SET_OFF, &[0u8; 4], 0);
+    write_result?;
+    close?;
+
+    check_cancel(cancel)?;
+    match options.post_action {
+        PostAction::Reboot => {
+            emit(Event::Stage(Stage::Reboot));
+            wire.fes_tool_mode(1, 2)?;
+        }
+        PostAction::PowerOff => {
+            emit(Event::Stage(Stage::Reboot));
+            wire.fes_tool_mode(1, 3)?;
+        }
+        PostAction::KeepInFes => {}
+    }
+    emit(Event::Stage(Stage::Done));
+    Ok(())
+}
+
+/// Build a 4-copy 64 KiB virtual Sunxi MBR with one `"raw"` partition entry.
+pub(crate) fn build_virtual_sunxi_mbr(start_sector: u64, sectors: u64) -> Vec<u8> {
+    const MBR_COPY: usize = 16 * 1024;
+    let mut mbr = vec![0u8; MBR_COPY * 4];
+    for copy in 0..4usize {
+        let slot = &mut mbr[copy * MBR_COPY..(copy + 1) * MBR_COPY];
+        slot[4..8].copy_from_slice(&0x0000_0200u32.to_le_bytes()); // version
+        slot[8..16].copy_from_slice(b"softw411");
+        slot[16..20].copy_from_slice(&4u32.to_le_bytes()); // copy_count
+        slot[20..24].copy_from_slice(&(copy as u32).to_le_bytes()); // index
+        slot[24..28].copy_from_slice(&1u32.to_le_bytes()); // part_count = 1
+        // Partition entry 0 at offset 32 (128 bytes each):
+        let entry = &mut slot[32..32 + 128];
+        entry[0..4].copy_from_slice(&(start_sector as u32).to_le_bytes());
+        entry[4..8].copy_from_slice(&((start_sector >> 32) as u32).to_le_bytes());
+        entry[8..12].copy_from_slice(&(sectors as u32).to_le_bytes());
+        entry[12..16].copy_from_slice(&((sectors >> 32) as u32).to_le_bytes());
+        entry[32..35].copy_from_slice(b"raw");
+        let crc = crc32fast::hash(&slot[4..]);
+        slot[0..4].copy_from_slice(&crc.to_le_bytes());
+    }
+    mbr
 }
 
 fn supports_logical_fes_up(storage: u32) -> bool {
@@ -808,7 +1123,7 @@ fn stream_partition(
 ) -> Result<(), String> {
     let base_sector =
         u32::try_from(part.start_sector).map_err(|_| "partition address exceeds FES limit")?;
-    let mut reader = firmware.file()?;
+    let mut reader = firmware.open_entry(entry)?;
     let mut pending: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut chunk_start = 0u64;
     let mut stream_offset = 0u64;
@@ -887,11 +1202,8 @@ fn stream_partition(
         Ok(())
     };
 
-    let logical_len = sparse::stream_segments(
-        &mut reader,
-        entry.offset,
-        entry.original,
-        |segment| match segment {
+    let logical_len =
+        sparse::stream_segments(&mut reader, 0, entry.original, |segment| match segment {
             sparse::Segment::Data {
                 offset: at,
                 mut data,
@@ -938,8 +1250,7 @@ fn stream_partition(
                     emit,
                 )
             }
-        },
-    )?;
+        })?;
 
     if logical_len == 0 {
         return Err(format!("{} is empty", part.name));
@@ -1714,5 +2025,76 @@ mod tests {
         );
         assert!(cancelled[0].1.as_ref().unwrap_err().contains("cancelled"));
         assert!(saw_error_event);
+    }
+
+    #[test]
+    fn raw_flash_writes_virtual_mbr_and_streams_raw_image_and_emits_device_info() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_fw_file, fw) = firmware_file();
+        let raw_path = dir.path().join("disk.img");
+        let raw_payload = vec![0x5Au8; 1024];
+        std::fs::write(&raw_path, &raw_payload).unwrap();
+
+        let written = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut saw_device_info = false;
+        let mut saw_reboot = false;
+        let results = run_raw_many_with(
+            vec![Port {
+                bus: 1,
+                path: b"raw-port".to_vec(),
+            }],
+            &fw,
+            &raw_path,
+            &RawOptions {
+                logic_offset: None,
+                command_mode: false,
+                post_action: PostAction::KeepInFes,
+            },
+            &AtomicBool::new(false),
+            |port| {
+                let mut queries = BTreeMap::new();
+                queries.insert(FES_QUERY_STORAGE, STORAGE_EMMC);
+                queries.insert(FES_QUERY_SECURE, BOOT_MODE_NORMAL);
+                queries.insert(FES_FLASH_SIZE, 200_000);
+                Ok(Box::new(Mock {
+                    port,
+                    mode: 2,
+                    queries,
+                    live_mbr: None,
+                    written: written.clone(),
+                    verify_calls: Arc::default(),
+                    fel_reads: VecDeque::new(),
+                    fail_verify: false,
+                }))
+            },
+            &mut |_, event| match event {
+                Event::DeviceInfo {
+                    storage,
+                    secure,
+                    capacity,
+                } => {
+                    assert_eq!(storage, "eMMC");
+                    assert_eq!(secure, "Normal");
+                    assert_eq!(capacity, 200_000 * 512);
+                    saw_device_info = true;
+                }
+                Event::Stage(Stage::Reboot) => saw_reboot = true,
+                _ => {}
+            },
+        );
+        assert!(results[0].1.is_ok(), "{:?}", results[0].1);
+        assert!(saw_device_info);
+        assert!(!saw_reboot, "KeepInFes must not send reboot stage");
+        let chunks = written.lock().unwrap();
+        assert!(
+            chunks
+                .iter()
+                .any(|(tag, _, data)| *tag == TAG_MBR && data.len() == 65536)
+        );
+        assert!(
+            chunks
+                .iter()
+                .any(|(tag, addr, data)| *tag == TAG_FLASH && *addr == 0 && data == &raw_payload)
+        );
     }
 }

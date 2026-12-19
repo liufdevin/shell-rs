@@ -1,13 +1,17 @@
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    sync::atomic::{AtomicBool, Ordering},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use sha2::{Digest, Sha256};
 
+use crate::crypto::{EntryCipher, ImageCrypto};
 use crate::sparse;
 
 const SECTOR: u64 = 512;
@@ -50,6 +54,49 @@ pub struct Entry {
     pub checksum: u32,
     pub encrypted: bool,
     pub sparse: bool,
+    pub(crate) cipher: EntryCipher,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConvertTarget {
+    Emmc,
+    SdCard,
+    SdNand,
+    Ufs,
+    SpiNor { size_mb: u32 },
+}
+
+impl ConvertTarget {
+    pub fn logic_offset_sectors(self) -> u64 {
+        match self {
+            Self::Emmc | Self::SdCard | Self::SdNand | Self::Ufs => 40960,
+            Self::SpiNor { .. } => 2106,
+        }
+    }
+
+    pub fn file_suffix(self) -> String {
+        match self {
+            Self::Emmc => "emmc_programmer.img".into(),
+            Self::SdCard => "sdcard_programmer.img".into(),
+            Self::SdNand => "sdnand_programmer.img".into(),
+            Self::Ufs => "ufs_programmer.img".into(),
+            Self::SpiNor { size_mb } => format!("spinor_{size_mb}m_full.bin"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvertSummary {
+    pub output_size: u64,
+    pub partitions_written: usize,
+    pub logic_offset_sectors: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RepackSummary {
+    pub output_size: u64,
+    pub replaced: Vec<String>,
+    pub total_entries: usize,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,13 +133,92 @@ pub(crate) struct MbrPartition {
 #[derive(Clone, Debug)]
 pub struct Firmware {
     path: PathBuf,
-    file: std::sync::Arc<File>,
+    // Kept open to retain the Windows `FILE_SHARE_READ` handle during flashing.
+    _file: Arc<File>,
     pub size: u64,
     pub version: u32,
     pub encrypted: bool,
     pub firmware_id: u32,
     pub hardware_id: u32,
+    stride: u64,
+    raw_header: Vec<u8>,
+    raw_entry_headers: Vec<Vec<u8>>,
+    crypto: Option<Arc<ImageCrypto>>,
     entries: Vec<Entry>,
+}
+
+/// Streaming reader over a single `IMAGEWTY` entry, transparently decrypting
+/// 16-byte cipher blocks when the firmware is RC6/Twofish encrypted.
+pub(crate) struct EntryReader {
+    file: File,
+    base_offset: u64,
+    stored: u64,
+    original: u64,
+    pos: u64,
+    cipher: EntryCipher,
+    crypto: Option<Arc<ImageCrypto>>,
+}
+
+impl EntryReader {
+    fn new(file: File, entry: &Entry, crypto: Option<Arc<ImageCrypto>>) -> Self {
+        Self {
+            file,
+            base_offset: entry.offset,
+            stored: entry.stored,
+            original: entry.original,
+            pos: 0,
+            cipher: entry.cipher,
+            crypto,
+        }
+    }
+}
+
+impl Read for EntryReader {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.pos >= self.original || buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = (self.original - self.pos).min(buf.len() as u64) as usize;
+        if self.cipher == EntryCipher::None {
+            read_exact_at(&self.file, &mut buf[..avail], self.base_offset + self.pos)?;
+            self.pos += avail as u64;
+            return Ok(avail);
+        }
+        let Some(crypto) = &self.crypto else {
+            return Err(io::Error::other("missing IMAGEWTY cipher context"));
+        };
+        let aligned_start = self.pos & !15;
+        let lead = (self.pos - aligned_start) as usize;
+        let max_read = (64 * 1024usize).max(lead + 16);
+        let want = avail.min(max_read - lead);
+        let aligned_end = ((self.pos + want as u64).div_ceil(16) * 16).min(self.stored);
+        let block_len = (aligned_end - aligned_start) as usize;
+        let mut tmp = vec![0u8; block_len];
+        read_exact_at(&self.file, &mut tmp, self.base_offset + aligned_start)?;
+        crypto.decrypt_entry_blocks(self.cipher, &mut tmp);
+        let copy_len = want.min(tmp.len().saturating_sub(lead));
+        buf[..copy_len].copy_from_slice(&tmp[lead..lead + copy_len]);
+        self.pos += copy_len as u64;
+        Ok(copy_len)
+    }
+}
+
+impl Seek for EntryReader {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        let next = match pos {
+            SeekFrom::Start(offset) => offset as i128,
+            SeekFrom::End(delta) => self.original as i128 + delta as i128,
+            SeekFrom::Current(delta) => self.pos as i128 + delta as i128,
+        };
+        if next < 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot seek before start of IMAGEWTY entry",
+            ));
+        }
+        self.pos = (next as u64).min(self.original);
+        Ok(self.pos)
+    }
 }
 
 impl Firmware {
@@ -116,14 +242,24 @@ impl Firmware {
         if size < 64 {
             return Err("firmware is too short for an IMAGEWTY header".into());
         }
-        let mut header = [0u8; 64];
+        let head_len = size.min(1024) as usize;
+        let mut header = vec![0u8; head_len];
         read_exact_at(&file, &mut header, 0).map_err(|e| e.to_string())?;
-        if &header[..8] != b"IMAGEWTY" {
-            if header[..4].iter().any(|b| *b != 0) {
-                return Err("firmware is encrypted or not an Allwinner IMAGEWTY image".into());
+        let (encrypted, crypto) = if &header[..8] == b"IMAGEWTY" {
+            (false, None)
+        } else if head_len >= 1024 {
+            let crypto = ImageCrypto::allwinner();
+            let mut decrypted = header.clone();
+            crypto.header.decrypt_ecb(&mut decrypted);
+            if &decrypted[..8] == b"IMAGEWTY" {
+                header = decrypted;
+                (true, Some(Arc::new(crypto)))
+            } else {
+                return Err("not an Allwinner IMAGEWTY image".into());
             }
+        } else {
             return Err("not an Allwinner IMAGEWTY image".into());
-        }
+        };
         let version = word(&header, 8)?;
         let is_v1 = match version {
             0x100 | 0x200 => true,
@@ -142,11 +278,25 @@ impl Firmware {
         if table_end > size {
             return Err("IMAGEWTY file table exceeds firmware size".into());
         }
+        let mut raw_header = vec![0u8; stride as usize];
+        if encrypted {
+            read_exact_at(&file, &mut raw_header, 0).map_err(|e| e.to_string())?;
+            if let Some(c) = &crypto {
+                c.header.decrypt_ecb(&mut raw_header);
+            }
+        } else {
+            read_exact_at(&file, &mut raw_header, 0).map_err(|e| e.to_string())?;
+        }
+
         let mut entries = Vec::with_capacity(count as usize);
-        let mut raw = vec![0u8; stride as usize];
+        let mut raw_entry_headers = Vec::with_capacity(count as usize);
         for index in 0..count {
+            let mut raw = vec![0u8; stride as usize];
             read_exact_at(&file, &mut raw, stride * (u64::from(index) + 1))
                 .map_err(|e| e.to_string())?;
+            if let Some(c) = &crypto {
+                c.table.decrypt_ecb(&mut raw);
+            }
             let name_len = word(&raw, 0)? as usize;
             if name_len > 256 {
                 return Err("invalid IMAGEWTY filename length".into());
@@ -186,20 +336,35 @@ impl Firmware {
             {
                 return Err(format!("entry {name} exceeds firmware size"));
             }
-            let sparse = is_sparse_at(&file, offset, original);
-            entries.push(Entry {
-                name,
-                main_type,
-                subtype,
+            let cipher = if !encrypted {
+                EntryCipher::None
+            } else if name.to_ascii_lowercase().ends_with(".fex")
+                || main_type == "RFSFAT16"
+                || main_type == "12345678"
+            {
+                EntryCipher::Rc6Content
+            } else {
+                EntryCipher::TwofishNonFex
+            };
+            let entry_stub = Entry {
+                name: name.clone(),
+                main_type: main_type.clone(),
+                subtype: subtype.clone(),
                 offset,
                 stored,
                 original,
                 checksum,
-                encrypted: false,
+                encrypted,
+                sparse: false,
+                cipher,
+            };
+            let sparse = is_sparse_entry(&file, &entry_stub, crypto.as_ref());
+            entries.push(Entry {
                 sparse,
+                ..entry_stub
             });
+            raw_entry_headers.push(raw);
         }
-        let attr = word(&header, 20).unwrap_or(0);
         let (firmware_id, hardware_id) = if is_v1 {
             (
                 word(&header, 44).unwrap_or(0),
@@ -213,12 +378,16 @@ impl Firmware {
         };
         let firmware = Self {
             path: path.to_path_buf(),
-            file: std::sync::Arc::new(file),
+            _file: Arc::new(file),
             size,
             version,
-            encrypted: attr != 0 && entries.is_empty(),
+            encrypted,
             firmware_id,
             hardware_id,
+            stride,
+            raw_header,
+            raw_entry_headers,
+            crypto,
             entries,
         };
         Ok(firmware)
@@ -230,11 +399,12 @@ impl Firmware {
     pub fn entries(&self) -> &[Entry] {
         &self.entries
     }
-    pub(crate) fn file(&self) -> Result<File, String> {
-        File::open(&self.path).map_err(|error| error.to_string())
+    pub(crate) fn open_entry(&self, entry: &Entry) -> Result<EntryReader, String> {
+        let file = File::open(&self.path).map_err(|error| error.to_string())?;
+        Ok(EntryReader::new(file, entry, self.crypto.clone()))
     }
     pub fn is_encrypted(&self) -> bool {
-        self.encrypted || self.entries.is_empty()
+        self.encrypted
     }
 
     pub fn entry(&self, name: &str) -> Option<&Entry> {
@@ -260,14 +430,16 @@ impl Firmware {
         }
         let length = usize::try_from(entry.original).map_err(|_| "firmware entry is too large")?;
         let mut data = vec![0u8; length];
-        read_exact_at(&self.file, &mut data, entry.offset).map_err(|e| e.to_string())?;
+        let mut reader = self.open_entry(entry)?;
+        reader.read_exact(&mut data).map_err(|e| e.to_string())?;
         Ok(data)
     }
 
     pub fn read_entry_prefix(&self, entry: &Entry, length: usize) -> Result<Vec<u8>, String> {
-        let length = usize::try_from(entry.stored.min(length as u64)).unwrap_or(0);
+        let length = usize::try_from(entry.original.min(length as u64)).unwrap_or(0);
         let mut data = vec![0u8; length];
-        read_exact_at(&self.file, &mut data, entry.offset).map_err(|e| e.to_string())?;
+        let mut reader = self.open_entry(entry)?;
+        reader.read_exact(&mut data).map_err(|e| e.to_string())?;
         Ok(data)
     }
 
@@ -284,7 +456,6 @@ impl Firmware {
         let mbr = self.mbr()?;
         let raw_parts = parse_mbr(&mbr)?;
         let config = self.partition_config()?;
-        let mut reader = self.file()?;
         let mut result = Vec::with_capacity(raw_parts.len());
         for (ix, raw_part) in raw_parts.into_iter().enumerate() {
             let info = config.get(&raw_part.name.to_ascii_lowercase());
@@ -323,7 +494,10 @@ impl Firmware {
                 .ok_or("partition start overflow")?;
             offset.checked_add(size).ok_or("partition end overflow")?;
             let expanded_size = match entry {
-                Some(entry) => sparse::expanded_size(&mut reader, entry.offset, entry.original)?,
+                Some(entry) => {
+                    let mut reader = self.open_entry(entry)?;
+                    sparse::expanded_size(&mut reader, 0, entry.original)?
+                }
                 None => None,
             };
             result.push(Partition {
@@ -402,8 +576,8 @@ impl Firmware {
 
     pub fn verify(&self) -> Vec<String> {
         let mut issues = Vec::new();
-        if self.is_encrypted() {
-            issues.push("firmware is encrypted or has no readable entries".into());
+        if self.entries.is_empty() {
+            issues.push("firmware has no readable entries".into());
         }
         let parts = match self.partitions() {
             Ok(parts) => parts,
@@ -483,9 +657,7 @@ impl Firmware {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
-        let mut src = self.file()?;
-        src.seek(SeekFrom::Start(entry.offset))
-            .map_err(|e| e.to_string())?;
+        let mut src = self.open_entry(entry)?;
         let mut out = File::create_new(destination).map_err(|e| e.to_string())?;
         let mut left = entry.original;
         let mut buf = vec![0u8; 128 * 1024];
@@ -562,8 +734,8 @@ impl Firmware {
             fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
         let mut out = File::create_new(destination).map_err(|e| e.to_string())?;
-        let mut src = self.file()?;
-        let size = sparse::stream_expanded(&mut src, entry.offset, entry.original, |_, buf| {
+        let mut src = self.open_entry(entry)?;
+        let size = sparse::stream_expanded(&mut src, 0, entry.original, |_, buf| {
             check_cancel(cancel)?;
             out.write_all(buf).map_err(|e| e.to_string())
         })?;
@@ -624,14 +796,413 @@ impl Firmware {
             return Ok((part.offset, part.size, "—".into()));
         };
         let mut hasher = Sha256::new();
-        let mut src = self.file()?;
-        sparse::stream_expanded(&mut src, entry.offset, entry.original, |_, buf| {
+        let mut src = self.open_entry(entry)?;
+        sparse::stream_expanded(&mut src, 0, entry.original, |_, buf| {
             check_cancel(cancel)?;
             hasher.update(buf);
             Ok(())
         })?;
         Ok((part.offset, part.size, format!("{:x}", hasher.finalize())))
     }
+
+    /// Convert this `IMAGEWTY` firmware into a raw programmer / card image for
+    /// the given storage target (matching OpenixCLI `convert`).
+    pub fn convert_to_raw(
+        &self,
+        target: ConvertTarget,
+        output: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<ConvertSummary, String> {
+        check_cancel(cancel)?;
+        let issues = self.verify();
+        if !issues.is_empty() {
+            return Err(issues.join("; "));
+        }
+        let parts = self.partitions()?;
+        let mbr = self.mbr()?;
+        let logic_offset = target.logic_offset_sectors();
+        let logic_bytes = logic_offset
+            .checked_mul(SECTOR)
+            .ok_or("logic offset overflow")?;
+
+        let total_bytes: u64 = parts
+            .iter()
+            .filter_map(|p| {
+                p.entry
+                    .as_ref()
+                    .map(|e| p.expanded_size.unwrap_or(e.original))
+            })
+            .sum();
+
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = File::create(output).map_err(|e| e.to_string())?;
+        let run = (|| -> Result<ConvertSummary, String> {
+            let mut max_end = logic_bytes.saturating_add(MBR_SIZE as u64);
+
+            // 1. Write boot0 & u-boot/toc1 into the target medium's boot area.
+            match target {
+                ConvertTarget::SpiNor { size_mb } => {
+                    let limit = u64::from(size_mb)
+                        .checked_mul(1024 * 1024)
+                        .ok_or("SPI NOR size overflow")?;
+                    if limit <= logic_bytes + MBR_SIZE as u64 {
+                        return Err("SPI NOR size is too small for partition table".into());
+                    }
+                    let boot0 = self
+                        .entry("boot0_spinor.fex")
+                        .or_else(|| self.find_subtype("BOOT0_0000000000"))
+                        .or_else(|| self.entry("boot0_sdcard.fex"));
+                    let mut boot0_end = 0u64;
+                    if let Some(entry) = boot0 {
+                        let data = self.read_entry(entry)?;
+                        write_at(&mut out, 0, &data)?;
+                        boot0_end = data.len() as u64;
+                    }
+                    let uboot = self
+                        .entry("boot_package_nor.fex")
+                        .or_else(|| self.entry("u-boot_spinor.fex"))
+                        .or_else(|| self.entry("boot_package.fex"))
+                        .or_else(|| self.entry("u-boot.fex"))
+                        .or_else(|| self.find_subtype("UBOOT_0000000000"));
+                    if let Some(entry) = uboot {
+                        let data = self.read_entry(entry)?;
+                        let uboot_at = (128 * SECTOR).max(boot0_end.div_ceil(4096) * 4096);
+                        if uboot_at + data.len() as u64 <= logic_bytes {
+                            write_at(&mut out, uboot_at, &data)?;
+                        }
+                    }
+                    write_at(&mut out, logic_bytes, &mbr[..MBR_SIZE.min(mbr.len())])?;
+                    max_end = limit;
+                }
+                ConvertTarget::Emmc
+                | ConvertTarget::SdCard
+                | ConvertTarget::SdNand
+                | ConvertTarget::Ufs => {
+                    let boot0 = match target {
+                        ConvertTarget::Ufs => self
+                            .entry("boot0_ufs.fex")
+                            .or_else(|| self.entry("boot0_sdcard.fex"))
+                            .or_else(|| self.find_subtype("BOOT0_0000000000")),
+                        _ => self
+                            .entry("boot0_sdcard.fex")
+                            .or_else(|| self.find_subtype("BOOT0_0000000000")),
+                    };
+                    if let Some(entry) = boot0 {
+                        let data = self.read_entry(entry)?;
+                        write_at(&mut out, 16 * SECTOR, &data)?;
+                        if 16 * SECTOR + data.len() as u64 <= 256 * SECTOR {
+                            write_at(&mut out, 256 * SECTOR, &data)?;
+                        }
+                    }
+                    let uboot = self
+                        .entry("boot_package.fex")
+                        .or_else(|| self.entry("toc1.fex"))
+                        .or_else(|| self.entry("u-boot.fex"))
+                        .or_else(|| self.find_subtype("UBOOT_0000000000"));
+                    if let Some(entry) = uboot {
+                        let data = self.read_entry(entry)?;
+                        let primary = 32800 * SECTOR;
+                        if primary + data.len() as u64 <= logic_bytes {
+                            write_at(&mut out, primary, &data)?;
+                        }
+                        let backup = 24576 * SECTOR;
+                        if backup + data.len() as u64 <= primary {
+                            write_at(&mut out, backup, &data)?;
+                        }
+                    }
+                    // Write all 4 copies of sunxi MBR at logic_offset.
+                    if mbr.len() >= MBR_SIZE * 4 {
+                        write_at(&mut out, logic_bytes, &mbr[..MBR_SIZE * 4])?;
+                    } else {
+                        for copy in 0..4u64 {
+                            write_at(
+                                &mut out,
+                                logic_bytes + copy * MBR_SIZE as u64,
+                                &mbr[..MBR_SIZE.min(mbr.len())],
+                            )?;
+                        }
+                    }
+                }
+            }
+
+            // 2. Stream-expand every partition payload to logic_offset + part.offset.
+            let mut written_total = 0u64;
+            let mut partitions_written = 0usize;
+            for part in &parts {
+                check_cancel(cancel)?;
+                let Some(entry) = &part.entry else {
+                    continue;
+                };
+                let dst_base = logic_bytes
+                    .checked_add(part.offset)
+                    .ok_or("partition output offset overflow")?;
+                let expected_size = part.expanded_size.unwrap_or(entry.original);
+                let part_end = dst_base
+                    .checked_add(expected_size)
+                    .ok_or("partition output end overflow")?;
+                if let ConvertTarget::SpiNor { size_mb } = target {
+                    let limit = u64::from(size_mb) * 1024 * 1024;
+                    if part_end > limit {
+                        return Err(format!(
+                            "{} exceeds {} MB SPI NOR image size",
+                            part.name, size_mb
+                        ));
+                    }
+                }
+                let mut src = self.open_entry(entry)?;
+                sparse::stream_expanded(&mut src, 0, entry.original, |rel_offset, chunk| {
+                    check_cancel(cancel)?;
+                    write_at(&mut out, dst_base + rel_offset, chunk)?;
+                    written_total = written_total.saturating_add(chunk.len() as u64);
+                    progress(written_total, total_bytes.max(1));
+                    Ok(())
+                })?;
+                max_end = max_end.max(part_end);
+                partitions_written += 1;
+            }
+            out.set_len(max_end).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            progress(total_bytes.max(1), total_bytes.max(1));
+            Ok(ConvertSummary {
+                output_size: max_end,
+                partitions_written,
+                logic_offset_sectors: logic_offset,
+            })
+        })();
+        if run.is_err() {
+            drop(out);
+            let _ = fs::remove_file(output);
+        }
+        run
+    }
+
+    /// Repack this `IMAGEWTY` firmware into a new `.img` file with one or more
+    /// partition or entry payloads replaced (matching OpenixIMG single-partition
+    /// replacement workflows).
+    pub fn repack_with_replacements(
+        &self,
+        replacements: &[(String, PathBuf)],
+        output: &Path,
+        cancel: &AtomicBool,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<RepackSummary, String> {
+        check_cancel(cancel)?;
+        if replacements.is_empty() {
+            return Err("no replacement files specified".into());
+        }
+        if self.entries.is_empty() || self.raw_entry_headers.len() != self.entries.len() {
+            return Err("firmware has no repackable entry table".into());
+        }
+        let parts = self.partitions().ok();
+        let mut entry_overrides: HashMap<usize, (String, PathBuf, u64)> = HashMap::new();
+        let mut replaced_names = Vec::new();
+        for (target_name, source_path) in replacements {
+            let meta =
+                fs::metadata(source_path).map_err(|e| format!("{}: {e}", source_path.display()))?;
+            let replacement_len = meta.len();
+            if replacement_len == 0 {
+                return Err(format!("{}: replacement file is empty", target_name));
+            }
+            // Prefer matching a partition name so we also validate against MBR capacity.
+            let matched_index = if let Some(parts) = &parts
+                && let Some(part) = parts
+                    .iter()
+                    .find(|p| p.name.eq_ignore_ascii_case(target_name))
+            {
+                let mut check_file = File::open(source_path).map_err(|e| e.to_string())?;
+                let effective_len = sparse::expanded_size(&mut check_file, 0, replacement_len)?
+                    .unwrap_or(replacement_len);
+                if part.size > 0 && effective_len > part.size {
+                    return Err(format!(
+                        "{}: replacement ({effective_len} bytes) exceeds partition capacity ({} bytes)",
+                        part.name, part.size
+                    ));
+                }
+                let entry = part
+                    .entry
+                    .as_ref()
+                    .ok_or_else(|| format!("{} has no image entry in firmware", part.name))?;
+                self.entries
+                    .iter()
+                    .position(|candidate| {
+                        candidate.offset == entry.offset && candidate.name == entry.name
+                    })
+                    .ok_or_else(|| format!("entry {} not found", entry.name))?
+            } else {
+                self.entries
+                    .iter()
+                    .position(|e| e.name.eq_ignore_ascii_case(target_name))
+                    .ok_or_else(|| format!("unknown partition or entry {target_name}"))?
+            };
+            if entry_overrides.contains_key(&matched_index) {
+                return Err(format!("duplicate replacement for {target_name}"));
+            }
+            entry_overrides.insert(
+                matched_index,
+                (target_name.clone(), source_path.clone(), replacement_len),
+            );
+            replaced_names.push(target_name.clone());
+        }
+
+        let is_v1 = matches!(self.version, 0x100 | 0x200);
+        let table_end = self
+            .stride
+            .checked_mul(self.entries.len() as u64 + 1)
+            .ok_or("file table overflow")?;
+        let mut next_offset = table_end.div_ceil(SECTOR) * SECTOR;
+        let mut new_headers = self.raw_entry_headers.clone();
+        let mut layout: Vec<(u64, u64, u64)> = Vec::with_capacity(self.entries.len());
+        let mut total_copy_bytes = 0u64;
+
+        for (ix, entry) in self.entries.iter().enumerate() {
+            let original = entry_overrides
+                .get(&ix)
+                .map_or(entry.original, |(_, _, len)| *len);
+            let stored = if original == 0 {
+                0
+            } else {
+                original.div_ceil(SECTOR) * SECTOR
+            };
+            let offset = next_offset;
+            if is_v1 && (offset > u64::from(u32::MAX) || stored > u64::from(u32::MAX)) {
+                return Err("repacked IMAGEWTY v1 firmware exceeds 4 GiB limit".into());
+            }
+            let raw = &mut new_headers[ix];
+            if is_v1 {
+                put_u32(raw, 36, stored as u32)?;
+                put_u32(raw, 40, original as u32)?;
+                put_u32(raw, 44, offset as u32)?;
+            } else {
+                put_u64(raw, 292, stored)?;
+                put_u64(raw, 300, original)?;
+                put_u64(raw, 308, offset)?;
+            }
+            layout.push((offset, original, stored));
+            next_offset = offset
+                .checked_add(stored)
+                .ok_or("repacked firmware size overflow")?;
+            total_copy_bytes = total_copy_bytes.saturating_add(original);
+        }
+
+        let mut header = self.raw_header.clone();
+        put_u32(&mut header, 16, next_offset.min(u64::from(u32::MAX)) as u32)?;
+        put_u32(&mut header, 20, 0)?; // Clear encrypted flag in repacked output.
+
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = File::create(output).map_err(|e| e.to_string())?;
+        let run = (|| -> Result<RepackSummary, String> {
+            out.write_all(&header).map_err(|e| e.to_string())?;
+            for raw in &new_headers {
+                out.write_all(raw).map_err(|e| e.to_string())?;
+            }
+            let mut copied = 0u64;
+            let mut buf = vec![0u8; 128 * 1024];
+            let zeros = [0u8; 512];
+            for (ix, entry) in self.entries.iter().enumerate() {
+                check_cancel(cancel)?;
+                let (offset, original, stored) = layout[ix];
+                out.seek(SeekFrom::Start(offset))
+                    .map_err(|e| e.to_string())?;
+                if let Some((_, source_path, _)) = entry_overrides.get(&ix) {
+                    let mut src = File::open(source_path).map_err(|e| e.to_string())?;
+                    copy_exact_cancellable(
+                        &mut src,
+                        &mut out,
+                        original,
+                        &mut buf,
+                        cancel,
+                        &mut |n| {
+                            copied = copied.saturating_add(n);
+                            progress(copied, total_copy_bytes.max(1));
+                        },
+                    )?;
+                } else {
+                    let mut src = self.open_entry(entry)?;
+                    copy_exact_cancellable(
+                        &mut src,
+                        &mut out,
+                        original,
+                        &mut buf,
+                        cancel,
+                        &mut |n| {
+                            copied = copied.saturating_add(n);
+                            progress(copied, total_copy_bytes.max(1));
+                        },
+                    )?;
+                }
+                let pad = (stored - original) as usize;
+                if pad > 0 {
+                    out.write_all(&zeros[..pad]).map_err(|e| e.to_string())?;
+                }
+            }
+            out.set_len(next_offset).map_err(|e| e.to_string())?;
+            out.flush().map_err(|e| e.to_string())?;
+            drop(out);
+
+            let check = Firmware::open(output)?;
+            let issues = check.verify();
+            if !issues.is_empty() {
+                return Err(format!(
+                    "repacked firmware check failed: {}",
+                    issues.join("; ")
+                ));
+            }
+            progress(total_copy_bytes.max(1), total_copy_bytes.max(1));
+            Ok(RepackSummary {
+                output_size: next_offset,
+                replaced: replaced_names,
+                total_entries: self.entries.len(),
+            })
+        })();
+        if run.is_err() {
+            let _ = fs::remove_file(output);
+        }
+        run
+    }
+}
+
+fn write_at(file: &mut File, offset: u64, data: &[u8]) -> Result<(), String> {
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| e.to_string())?;
+    file.write_all(data).map_err(|e| e.to_string())
+}
+
+fn put_u32(buf: &mut [u8], at: usize, value: u32) -> Result<(), String> {
+    let slot = buf
+        .get_mut(at..at + 4)
+        .ok_or("IMAGEWTY header field out of range")?;
+    slot.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn put_u64(buf: &mut [u8], at: usize, value: u64) -> Result<(), String> {
+    put_u32(buf, at, value as u32)?;
+    put_u32(buf, at + 4, (value >> 32) as u32)
+}
+
+fn copy_exact_cancellable(
+    src: &mut impl Read,
+    dst: &mut impl Write,
+    mut left: u64,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+    on_bytes: &mut dyn FnMut(u64),
+) -> Result<(), String> {
+    while left > 0 {
+        check_cancel(cancel)?;
+        let take = left.min(buf.len() as u64) as usize;
+        src.read_exact(&mut buf[..take])
+            .map_err(|e| e.to_string())?;
+        dst.write_all(&buf[..take]).map_err(|e| e.to_string())?;
+        left -= take as u64;
+        on_bytes(take as u64);
+    }
+    Ok(())
 }
 
 fn unique_name(base: &str, used: &mut HashSet<String>) -> String {
@@ -704,12 +1275,27 @@ fn download_subtype(file: &str) -> String {
     subtype
 }
 
-fn is_sparse_at(file: &File, offset: u64, length: u64) -> bool {
-    if length < 4 {
+fn is_sparse_entry(file: &File, entry: &Entry, crypto: Option<&Arc<ImageCrypto>>) -> bool {
+    if entry.original < 4 {
         return false;
     }
-    let mut magic = [0u8; 4];
-    read_exact_at(file, &mut magic, offset).is_ok() && u32::from_le_bytes(magic) == 0xed26_ff3a
+    if entry.cipher == EntryCipher::None {
+        let mut magic = [0u8; 4];
+        return read_exact_at(file, &mut magic, entry.offset).is_ok()
+            && u32::from_le_bytes(magic) == 0xed26_ff3a;
+    }
+    let Some(crypto) = crypto else {
+        return false;
+    };
+    if entry.stored < 16 {
+        return false;
+    }
+    let mut block = [0u8; 16];
+    if read_exact_at(file, &mut block, entry.offset).is_err() {
+        return false;
+    }
+    crypto.decrypt_entry_blocks(entry.cipher, &mut block);
+    u32::from_le_bytes(block[..4].try_into().unwrap()) == 0xed26_ff3a
 }
 
 fn read_exact_at(file: &File, buf: &mut [u8], offset: u64) -> io::Result<()> {
@@ -935,5 +1521,137 @@ mod tests {
                 .unwrap_err(),
             "cancelled"
         );
+    }
+
+    #[test]
+    fn encrypted_imagewty_decrypts_verifies_extracts_converts_and_repacks() {
+        let crypto = ImageCrypto::allwinner();
+        let mut mbr = vec![0u8; MBR_SIZE];
+        mbr[8..16].copy_from_slice(b"softw411");
+        mbr[24..28].copy_from_slice(&1u32.to_le_bytes());
+        mbr[36..40].copy_from_slice(&128u32.to_le_bytes());
+        mbr[44..48].copy_from_slice(&32u32.to_le_bytes());
+        mbr[64..68].copy_from_slice(b"boot");
+        let crc = crc32fast::hash(&mbr[4..]);
+        mbr[..4].copy_from_slice(&crc.to_le_bytes());
+        let cfg = b"[partition]\nname=boot\ndownloadfile=boot.fex\n";
+        let boot0 = b"BOOT0_BIN_DATA!!";
+        let uboot = b"UBOOT_BIN_DATA!!";
+        let boot_payload = b"ORIGINAL_BOOT_IMG";
+
+        let raw_entries: [(&str, &[u8]); 5] = [
+            ("sunxi_mbr.fex", &mbr),
+            ("sys_partition.fex", cfg),
+            ("boot0_sdcard.fex", boot0),
+            ("boot_package.fex", uboot),
+            ("boot.fex", boot_payload),
+        ];
+        let stride = 1024usize;
+        let table_end = stride * (raw_entries.len() + 1);
+        let mut plain = vec![0u8; table_end];
+        plain[..8].copy_from_slice(b"IMAGEWTY");
+        plain[8..12].copy_from_slice(&0x300u32.to_le_bytes());
+        plain[32..36].copy_from_slice(&(stride as u32).to_le_bytes());
+        plain[60..64].copy_from_slice(&(raw_entries.len() as u32).to_le_bytes());
+
+        let mut encrypted_bytes = vec![0u8; table_end];
+        for (ix, (name, content)) in raw_entries.iter().enumerate() {
+            let offset = plain.len() as u64;
+            let stored = (content.len() as u64).div_ceil(16) * 16;
+            let slot = &mut plain[(ix + 1) * stride..(ix + 2) * stride];
+            slot[..4].copy_from_slice(&256u32.to_le_bytes());
+            slot[8..16].copy_from_slice(b"RFSFAT16");
+            slot[36..36 + name.len()].copy_from_slice(name.as_bytes());
+            slot[292..300].copy_from_slice(&stored.to_le_bytes());
+            slot[300..308].copy_from_slice(&(content.len() as u64).to_le_bytes());
+            slot[308..316].copy_from_slice(&offset.to_le_bytes());
+
+            let mut padded = vec![0u8; stored as usize];
+            padded[..content.len()].copy_from_slice(content);
+            plain.extend_from_slice(&padded);
+
+            let mut enc_payload = padded;
+            crypto.content.encrypt_ecb(&mut enc_payload);
+            encrypted_bytes.extend_from_slice(&enc_payload);
+        }
+        // Encrypt header and entry table
+        let mut enc_head = plain[..stride].to_vec();
+        crypto.header.encrypt_ecb(&mut enc_head);
+        encrypted_bytes[..stride].copy_from_slice(&enc_head);
+        for ix in 0..raw_entries.len() {
+            let mut enc_entry = plain[(ix + 1) * stride..(ix + 2) * stride].to_vec();
+            crypto.table.encrypt_ecb(&mut enc_entry);
+            encrypted_bytes[(ix + 1) * stride..(ix + 2) * stride].copy_from_slice(&enc_entry);
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let enc_path = dir.path().join("encrypted.img");
+        fs::write(&enc_path, &encrypted_bytes).unwrap();
+
+        let fw = Firmware::open(&enc_path).unwrap();
+        assert!(fw.is_encrypted());
+        assert!(fw.verify().is_empty());
+        let extracted = dir.path().join("boot_out.img");
+        assert_eq!(
+            fw.extract_partition("boot", &extracted).unwrap(),
+            boot_payload.len() as u64
+        );
+        assert_eq!(fs::read(&extracted).unwrap(), boot_payload);
+
+        // Convert to raw eMMC programmer image
+        let emmc_path = dir.path().join("emmc.img");
+        let conv = fw
+            .convert_to_raw(
+                ConvertTarget::Emmc,
+                &emmc_path,
+                &AtomicBool::new(false),
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(conv.partitions_written, 1);
+        assert_eq!(conv.logic_offset_sectors, 40960);
+        let raw_emmc = fs::read(&emmc_path).unwrap();
+        let part_at = ((40960 + 128) * 512) as usize;
+        assert_eq!(
+            &raw_emmc[part_at..part_at + boot_payload.len()],
+            boot_payload
+        );
+        assert_eq!(
+            &raw_emmc[(16 * 512) as usize..(16 * 512) as usize + boot0.len()],
+            boot0
+        );
+
+        // Repack replacing `boot` partition
+        let replacement = dir.path().join("new_boot.img");
+        fs::write(&replacement, b"REPLACED_BOOT_IMAGE_V2").unwrap();
+        let repacked_path = dir.path().join("repacked.img");
+        let summary = fw
+            .repack_with_replacements(
+                &[("boot".into(), replacement)],
+                &repacked_path,
+                &AtomicBool::new(false),
+                &mut |_, _| {},
+            )
+            .unwrap();
+        assert_eq!(summary.replaced, vec!["boot"]);
+        let repacked = Firmware::open(&repacked_path).unwrap();
+        assert!(!repacked.is_encrypted());
+        assert!(repacked.verify().is_empty());
+        let repacked_boot = dir.path().join("repacked_boot.img");
+        repacked.extract_partition("boot", &repacked_boot).unwrap();
+        assert_eq!(fs::read(&repacked_boot).unwrap(), b"REPLACED_BOOT_IMAGE_V2");
+
+        // Reject oversized replacement
+        let huge = dir.path().join("huge.img");
+        fs::write(&huge, vec![0xAAu8; 32 * 512 + 1]).unwrap();
+        let err = repacked
+            .repack_with_replacements(
+                &[("boot".into(), huge)],
+                &dir.path().join("should_fail.img"),
+                &AtomicBool::new(false),
+                &mut |_, _| {},
+            )
+            .unwrap_err();
+        assert!(err.contains("exceeds partition capacity"));
     }
 }

@@ -26,9 +26,15 @@ flashing.native.title:
 flashing.native.inspect:
   zh-CN: 检查固件
   en: Inspect firmware
+flashing.native.inspect_tooltip:
+  zh-CN: 离线校验固件结构、分区表与数据完整性
+  en: Verify firmware structure, partition table, and integrity offline
 flashing.native.extract:
   zh-CN: 解包固件
   en: Extract firmware
+flashing.native.extract_tooltip:
+  zh-CN: 将固件内的所有分区解包到同目录文件夹
+  en: Extract all firmware partitions to a sibling folder
 flashing.native.stop:
   zh-CN: 停止任务
   en: Stop task
@@ -59,6 +65,9 @@ flashing.native.adb_tooltip:
 flashing.native.compare:
   zh-CN: 对比固件…
   en: Compare firmware…
+flashing.native.compare_tooltip:
+  zh-CN: 选择另一个 IMG 固件对比分区偏移、容量与校验差异
+  en: Choose another IMG file to compare partition offsets, sizes, and hashes
 flashing.native.compared:
   zh-CN: 与 %{path} 相比，%{count} 个分区有差异（偏移、容量、SHA-256）。
   en: "Compared with %{path}: %{count} partitions differ (offset, capacity, SHA-256)."
@@ -266,6 +275,156 @@ flashing.device:
 flashing.stage:
   zh-CN: 当前阶段：%{stage}
   en: "Stage: %{stage}"
+flashing.partition.writing:
+  zh-CN: 正在写入 %{partition}
+  en: Writing %{partition}
+flashing.partition.writing_of:
+  zh-CN: 正在写入 %{partition} (%{current}/%{total})
+  en: Writing %{partition} (%{current}/%{total})
+flashing.partition.verifying:
+  zh-CN: 正在校验 %{partition}
+  en: Verifying %{partition}
+flashing.partition.verifying_of:
+  zh-CN: 正在校验 %{partition} (%{current}/%{total})
+  en: Verifying %{partition} (%{current}/%{total})
+flashing.partition.failed_at:
+  zh-CN: 失败分区：%{partition}
+  en: "Failed partition: %{partition}"
+flashing.partition.badge.writing:
+  zh-CN: 写入中
+  en: Writing
+flashing.partition.badge.verifying:
+  zh-CN: 校验中
+  en: Verifying
+flashing.partition.badge.failed:
+  zh-CN: 失败
+  en: Failed
+flashing.partition.done_count:
+  zh-CN: 已完成 %{done}/%{total}
+  en: "%{done}/%{total} done"
+flashing.transfer.metrics:
+  zh-CN: "%{written} / %{total}"
+  en: "%{written} / %{total}"
+flashing.transfer.speed:
+  zh-CN: "%{speed}/s"
+  en: "%{speed}/s"
+flashing.transfer.eta:
+  zh-CN: 约剩 %{time}
+  en: "%{time} left"
+flashing.options.auto_flash:
+  zh-CN: 自动烧录
+  en: Auto flash
+flashing.options.auto_flash_tooltip:
+  zh-CN: 检测到 FEL/FES 设备时自动开始烧录；关闭后需手动点击「开始烧录」
+  en: Flash automatically when a FEL/FES device connects; turn off to start manually
+flashing.options.verify:
+  zh-CN: 写后校验
+  en: Verify writes
+flashing.options.verify_tooltip:
+  zh-CN: 写入每个分区后校验 CRC 完整性；关闭可加快调试烧录
+  en: Verify CRC after writing each partition; disable for faster debug flashes
+flashing.options.post_action_label:
+  zh-CN: 完成后：%{action}
+  en: "After flash: %{action}"
+flashing.options.post_action.reboot:
+  zh-CN: 重启设备
+  en: Reboot
+flashing.options.post_action.poweroff:
+  zh-CN: 关闭电源
+  en: Power off
+flashing.options.post_action.keep_in_fes:
+  zh-CN: 保持烧录模式
+  en: Stay in FES
+flashing.native.start_burn:
+  zh-CN: 开始烧录
+  en: Start flash
+flashing.native.start_burn_tooltip:
+  zh-CN: 向已选中的 FEL/FES 设备开始烧录当前固件
+  en: Flash the current firmware to the selected FEL/FES devices
+flashing.native.ports:
+  zh-CN: 目标 %{selected}/%{total}
+  en: "Targets %{selected}/%{total}"
+flashing.native.ports_all:
+  zh-CN: 勾选全部设备
+  en: Select all devices
+flashing.native.manual_hint:
+  zh-CN: 固件就绪，检测到 FEL/FES 设备后点击「开始烧录」。
+  en: Firmware ready. Click Start flash when a FEL/FES device is connected.
+flashing.native.more_tools:
+  zh-CN: 更多
+  en: More
+flashing.native.more_tools_tooltip:
+  zh-CN: 裸镜像直刷、转为烧录器镜像、单分区提取与替换重打包
+  en: Raw disk flashing, programmer image conversion, partition extraction and repacking
+flashing.native.raw_flash:
+  zh-CN: 刷入裸镜像 (Raw)…
+  en: Flash raw image…
+flashing.native.raw_flash_title:
+  zh-CN: 选择要直刷的裸镜像文件
+  en: Choose raw disk image to flash
+flashing.native.convert_menu:
+  zh-CN: 转为烧录器镜像
+  en: Convert to raw image
+flashing.native.convert.emmc:
+  zh-CN: eMMC / SD / SD NAND 镜像…
+  en: eMMC / SD / SD NAND image…
+flashing.native.convert.ufs:
+  zh-CN: UFS 镜像…
+  en: UFS image…
+flashing.native.convert.spinor16:
+  zh-CN: SPI NOR 镜像 (16 MB)…
+  en: SPI NOR image (16 MB)…
+flashing.native.convert.spinor32:
+  zh-CN: SPI NOR 镜像 (32 MB)…
+  en: SPI NOR image (32 MB)…
+flashing.native.extract_partition_menu:
+  zh-CN: 提取单个分区
+  en: Extract single partition
+flashing.native.extract_partition_action:
+  zh-CN: 提取此分区
+  en: Extract partition
+flashing.native.replace_repack_menu:
+  zh-CN: 替换分区并重打包…
+  en: Replace partition & repack…
+flashing.native.replace_repack_action:
+  zh-CN: 替换此分区并重打包…
+  en: Replace partition & repack…
+flashing.native.replace_pick_title:
+  zh-CN: 选择用于替换 %{partition} 的镜像文件
+  en: Choose replacement image for %{partition}
+flashing.native.encrypted_badge:
+  zh-CN: 加密固件（已自动解密）
+  en: Encrypted (auto-decrypted)
+flashing.raw_image_filter:
+  zh-CN: 镜像文件 (*.img;*.bin;*.fex;*.raw)
+  en: Image files (*.img;*.bin;*.fex;*.raw)
+flashing.all_files_filter:
+  zh-CN: 所有文件 (*.*)
+  en: All files (*.*)
+flashing.native.log.extract_partition_start:
+  zh-CN: 正在提取分区 %{partition} 到 %{path}…
+  en: Extracting partition %{partition} to %{path}…
+flashing.native.log.extract_partition_ok:
+  zh-CN: 已提取分区 %{partition}（%{size}）到 %{path}。
+  en: Extracted partition %{partition} (%{size}) to %{path}.
+flashing.native.log.convert_start:
+  zh-CN: 正在转换固件为烧录器镜像 %{path}…
+  en: Converting firmware to raw image %{path}…
+flashing.native.log.convert_ok:
+  zh-CN: 镜像转换完成：%{path}（%{size}，写入 %{partitions} 个分区，逻辑偏移 %{offset} 扇区）。
+  en: "Conversion complete: %{path} (%{size}, %{partitions} partitions, logic offset %{offset} sectors)."
+flashing.native.log.repack_start:
+  zh-CN: 正在替换分区 %{partition} 并重新打包到 %{path}…
+  en: Replacing partition %{partition} and repacking to %{path}…
+flashing.native.log.repack_ok:
+  zh-CN: 重新打包完成：%{path}（%{size}，共 %{entries} 个条目，已通过校验）。
+  en: "Repack complete: %{path} (%{size}, %{entries} entries, verified)."
+flashing.native.log.raw_start:
+  zh-CN: 正在向 %{devices} 台设备直刷裸镜像 %{path}…
+  en: Flashing raw image %{path} to %{devices} device(s)…
+flashing.native.log.no_selected_ports:
+  zh-CN: 请先勾选至少一台目标设备。
+  en: Select at least one target device first.
 flashing.phase.no_firmware:
   zh-CN: 未选择固件
   en: No firmware
@@ -617,3 +776,222 @@ flashing.log.saved:
 flashing.log.save_failed:
   zh-CN: "保存日志失败：%{error}"
   en: "Could not save log: %{error}"
+flashing.key.button:
+  zh-CN: 秘钥
+  en: Key
+flashing.key.button_tooltip:
+  zh-CN: 查询或写入全志设备 eMMC Secure Storage 秘钥（支持 ADB / 串口 / SSH）
+  en: Inspect or write Allwinner eMMC Secure Storage key via ADB, Serial, or SSH
+flashing.key.title:
+  zh-CN: 全志设备秘钥管理
+  en: Allwinner Device Key Manager
+flashing.key.channel_adb:
+  zh-CN: ADB
+  en: ADB
+flashing.key.channel_serial:
+  zh-CN: 串口
+  en: Serial
+flashing.key.channel_ssh:
+  zh-CN: SSH
+  en: SSH
+flashing.key.refresh:
+  zh-CN: 刷新设备
+  en: Refresh
+flashing.key.discovering:
+  zh-CN: 正在扫描设备并识别全志平台…
+  en: Scanning devices and checking Allwinner platform…
+flashing.key.empty_adb:
+  zh-CN: 未检测到已授权的 ADB 设备。请通过 USB 或网络 ADB 连接开发板后刷新。
+  en: No authorized ADB devices found. Connect a board over USB or network ADB and refresh.
+flashing.key.empty_serial:
+  zh-CN: 未检测到可用串口设备。请检查串口线连接与驱动后刷新。
+  en: No serial ports detected. Check the serial cable and drivers, then refresh.
+flashing.key.empty_ssh:
+  zh-CN: 暂无已保存的 SSH 主机。请先在左侧主机列表添加开发板 SSH 主机。
+  en: No saved SSH hosts. Add the board as an SSH host in the sidebar first.
+flashing.key.badge_allwinner:
+  zh-CN: 全志设备
+  en: Allwinner
+flashing.key.badge_non_allwinner:
+  zh-CN: 非全志
+  en: Non-Allwinner
+flashing.key.baud_label:
+  zh-CN: 波特率：
+  en: "Baud:"
+flashing.key.read_no_auth_hint:
+  zh-CN: 读取查询无需密码，直接检查 6 MiB Secure Storage
+  en: Probing requires no password; reads 6 MiB Secure Storage directly
+flashing.key.probe:
+  zh-CN: 查询秘钥
+  en: Check Key
+flashing.key.probing_short:
+  zh-CN: 查询中…
+  en: Checking…
+flashing.key.probing:
+  zh-CN: 正在识别设备平台并读取 eMMC 6 MiB Secure Storage…
+  en: Detecting platform and reading eMMC 6 MiB Secure Storage…
+flashing.key.probe_empty_hint:
+  zh-CN: 选择目标设备并点击「查询秘钥」，系统会自动判断是否为全志设备，并检查 eMMC 6 MiB Secure Storage 中是否已烧录 szbaijie_key。
+  en: Select a target device and click "Check Key" to verify whether it is an Allwinner board and inspect szbaijie_key in eMMC 6 MiB Secure Storage.
+flashing.key.result_non_allwinner:
+  zh-CN: 非全志设备（已禁止写入）
+  en: Non-Allwinner device (writing blocked)
+flashing.key.result_present:
+  zh-CN: 已烧录秘钥
+  en: Key present
+flashing.key.result_present_protected:
+  zh-CN: 已烧录秘钥（写保护）
+  en: Key present (write-protected)
+flashing.key.result_invalid:
+  zh-CN: 未烧录有效秘钥（存储为无效值）
+  en: No valid key burned (invalid placeholder)
+flashing.key.invalid_detail:
+  zh-CN: "槽位 #%{slot} 当前存储值为 \"%{value}\"，属于无效失败标记，视为未烧录秘钥，可直接重新写入。"
+  en: "Slot #%{slot} holds \"%{value}\", which is an invalid failure placeholder. Treated as unburned and safe to write."
+flashing.key.invalid_protected_detail:
+  zh-CN: "槽位 #%{slot} 当前存储值为 \"%{value}\" 且已设置写保护，无法覆盖。"
+  en: "Slot #%{slot} holds \"%{value}\" and is marked write-protected."
+flashing.key.result_absent:
+  zh-CN: 未烧录秘钥
+  en: Key not burned
+flashing.key.result_unavailable:
+  zh-CN: 无法读取秘钥
+  en: Key unavailable
+flashing.key.meta_platform:
+  zh-CN: 平台
+  en: Platform
+flashing.key.meta_emmc:
+  zh-CN: eMMC
+  en: eMMC
+flashing.key.meta_chipid:
+  zh-CN: ChipID
+  en: ChipID
+flashing.key.meta_uid:
+  zh-CN: UID
+  en: UID
+flashing.key.meta_items:
+  zh-CN: 已有键项
+  en: Items
+flashing.key.show_key:
+  zh-CN: 显示完整
+  en: Show full
+flashing.key.hide_key:
+  zh-CN: 隐藏
+  en: Hide
+flashing.key.copy_key:
+  zh-CN: 复制
+  en: Copy
+flashing.key.copied:
+  zh-CN: 已复制秘钥到剪贴板。
+  en: Key copied to clipboard.
+flashing.key.write_section:
+  zh-CN: 写入秘钥
+  en: Write Key
+flashing.key.state_locked:
+  zh-CN: 已锁定
+  en: Locked
+flashing.key.state_unlocked:
+  zh-CN: 本次运行已解锁
+  en: Unlocked for this session
+flashing.key.password_hint:
+  zh-CN: 写入秘钥需要验证操作密码；验证通过后本次软件运行期间无需重复输入。
+  en: Writing requires the operation password once per application run.
+flashing.key.password_placeholder:
+  zh-CN: 请输入写入授权密码…
+  en: Enter write authorization password…
+flashing.key.unlock:
+  zh-CN: 验证解锁
+  en: Unlock
+flashing.key.password_empty:
+  zh-CN: 请输入写入授权密码。
+  en: Enter the write authorization password.
+flashing.key.password_wrong:
+  zh-CN: 密码错误，未解锁写入权限。
+  en: Incorrect password. Write access remains locked.
+flashing.key.unlock_success:
+  zh-CN: 写入权限已解锁（本次软件运行期间有效）。
+  en: Write access unlocked for this session.
+flashing.key.unlock_required:
+  zh-CN: 请先输入写入密码完成验证。
+  en: Verify the write password first.
+flashing.key.mode_auto:
+  zh-CN: 自动联网获取
+  en: Auto-fetch online
+flashing.key.mode_manual:
+  zh-CN: 手动输入秘钥
+  en: Manual key
+flashing.key.auto_hint:
+  zh-CN: 由本机按设备 UID 与平台名请求授权服务器获取 136 字节秘钥（板子无需联网）。
+  en: Fetches the 136-byte key from the auth server on this PC using the board's UID and platform (board can be offline).
+flashing.key.platform_label:
+  zh-CN: 请求平台
+  en: Request platform
+flashing.key.platform_origin_sysinfo:
+  zh-CN: 来自 sys_info
+  en: From sys_info
+flashing.key.platform_origin_model:
+  zh-CN: 从型号推测，请核对或自定义
+  en: Guessed from model — verify or customize
+flashing.key.platform_origin_custom:
+  zh-CN: 自定义平台
+  en: Custom platform
+flashing.key.platform_origin_missing:
+  zh-CN: 未识别，请手动填写
+  en: Not detected — enter manually
+flashing.key.platform_placeholder:
+  zh-CN: 输入自定义请求平台名（须以 A/T 开头，如 a133 / a527 / t113）
+  en: Enter custom platform name (must start with A/T, e.g. a133 / a527 / t113)
+flashing.key.platform_invalid:
+  zh-CN: 请填写有效的请求平台名（须以 A 或 T 开头，仅含字母/数字/-/_，如 a133 / a527）。
+  en: Enter a valid platform name (starts with A or T; letters, digits, '-' or '_').
+flashing.key.platform_required:
+  zh-CN: 请先确认或自定义填写有效的请求平台名后再写入。
+  en: Confirm or enter a valid request platform name before writing.
+flashing.key.uid_missing:
+  zh-CN: 设备未返回有效 ChipID/UID，请先重新查询或改用手动输入秘钥。
+  en: Device did not report a valid ChipID/UID. Re-probe or switch to Manual key.
+flashing.key.request_preview:
+  zh-CN: "本次请求参数：platform=%{platform} · uid=%{uid}"
+  en: "Request parameters: platform=%{platform} · uid=%{uid}"
+flashing.key.manual_hint:
+  zh-CN: 直接将指定秘钥内容写入 eMMC 6 MiB Secure Storage（szbaijie_key）。
+  en: Writes the supplied key string directly into eMMC 6 MiB Secure Storage (szbaijie_key).
+flashing.key.manual_placeholder:
+  zh-CN: 粘贴或输入要写入的秘钥…
+  en: Paste or enter the key to write…
+flashing.key.manual_empty:
+  zh-CN: 请输入要写入的秘钥内容。
+  en: Enter the key to write.
+flashing.key.no_target_selected:
+  zh-CN: 请先选择目标设备。
+  en: Select a target device first.
+flashing.key.probe_first:
+  zh-CN: 请先点击「查询秘钥」确认目标为全志设备后再写入。
+  en: Click "Check Key" first to verify the target is an Allwinner board.
+flashing.key.not_writable:
+  zh-CN: 当前设备不满足写入条件（需全志平台、唯一 eMMC 且 6 MiB 无分区重叠）。
+  en: Target is not eligible for writing (requires Allwinner SoC, unique eMMC, and clear 6 MiB layout).
+flashing.key.overwrite_warning:
+  zh-CN: 当前设备已烧录秘钥，再次写入将覆盖原值并重新回读校验。
+  en: A key is already present; writing will overwrite it and verify by read-back.
+flashing.key.ready_to_write:
+  zh-CN: 设备校验通过，可直接写入 eMMC 6 MiB Secure Storage。
+  en: Device verified. Ready to write to eMMC 6 MiB Secure Storage.
+flashing.key.write_action:
+  zh-CN: 写入秘钥
+  en: Write Key
+flashing.key.overwrite_action:
+  zh-CN: 覆盖写入秘钥
+  en: Overwrite Key
+flashing.key.writing_short:
+  zh-CN: 写入中…
+  en: Writing…
+flashing.key.writing:
+  zh-CN: 正在写入 eMMC 6 MiB Secure Storage 并回读校验…
+  en: Writing to eMMC 6 MiB Secure Storage and verifying…
+flashing.key.write_success:
+  zh-CN: "秘钥写入成功并通过回读校验（%{len} 字节）。"
+  en: "Key written and verified by read-back (%{len} bytes)."
+flashing.key.close:
+  zh-CN: 关闭
+  en: Close

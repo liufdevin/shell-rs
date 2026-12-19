@@ -12,7 +12,7 @@ use std::{
 use gpui_kit::base::{SelectableText, TextSelection, TextSelectionEvent, TextSelectionHandle};
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _,
-    button::{Button, ButtonVariants as _},
+    button::{Button, ButtonRounded, ButtonVariants as _},
     checkbox::Checkbox,
     dock::{BasePanel, Panel, PanelEvent, TabGroup},
     h_flex,
@@ -22,6 +22,8 @@ use gpui_kit::component::{
     radio::Radio,
     resizable::{ResizablePanelEvent, ResizableState, h_resizable, resizable_panel},
     scroll::ScrollableElement as _,
+    spinner::Spinner,
+    toolbar::Toolbar,
     tooltip::Tooltip,
     v_flex,
 };
@@ -31,11 +33,11 @@ use gpui_kit::*;
 use crate::app::{CatalogIcon, CenterTab, CloseFlashing, FlashingAction};
 use crate::i18n::t;
 use crate::settings::SettingsStore;
-use crate::shared::{ClosableTabTitle, close_tab_items};
+use crate::shared::{ClosableTabTitle, RightClickMenu as _, close_tab_items};
 use crate::terminal::TerminalInteraction;
 
 use super::firmware::FirmwareCapabilities;
-use super::model::{DeviceProgress, FirmwarePartition};
+use super::model::{DeviceProgress, FirmwarePartition, FlashPostAction, PartitionStatus};
 use super::process::{
     AdbDeviceCandidate, AdbReboot, FirmwareInfo, inspect_firmware, start_adb_reboot,
 };
@@ -61,6 +63,7 @@ pub enum FlashingCommand {
     ClearRecentFirmwares,
     StartViaAdb,
     StartViaAdbTarget(String),
+    OpenKeyManager,
     Stop,
     ClearLog,
     SaveLog,
@@ -76,7 +79,18 @@ pub enum FlashingCommand {
     ResetLayout,
     InspectFirmwareOffline,
     ExtractFirmware,
+    ExtractSinglePartition(String),
     CompareFirmware,
+    ToggleVerify,
+    SetPostAction(FlashPostAction),
+    ToggleAutoFlash,
+    StartNativeFlash,
+    RefreshNativePorts,
+    ToggleTargetPort(String),
+    SelectAllTargetPorts,
+    FlashRawImage,
+    ConvertFirmware(shellrs_aw::ConvertTarget),
+    ReplacePartitionAndRepack(String),
 }
 
 enum NativeWorkEvent {
@@ -91,14 +105,45 @@ struct NativePlan {
     revision: source::FileStamp,
     mode: shellrs_aw::Mode,
     ports: Vec<shellrs_aw::Port>,
+    verify: bool,
+    post_action: shellrs_aw::PostAction,
+}
+
+#[derive(Clone)]
+enum NativeScanIntent {
+    Burn(NativePlan),
+    BurnRaw {
+        path: PathBuf,
+        raw_image: PathBuf,
+        post_action: shellrs_aw::PostAction,
+    },
+    ListOnly,
 }
 
 #[derive(Clone)]
 enum NativeWork {
     Inspect,
     Extract,
+    ExtractPartition {
+        partition: String,
+        output: PathBuf,
+    },
     Compare(PathBuf),
+    Convert {
+        target: shellrs_aw::ConvertTarget,
+        output: PathBuf,
+    },
+    Repack {
+        partition: String,
+        replacement: PathBuf,
+        output: PathBuf,
+    },
     Burn(NativePlan),
+    BurnRaw {
+        raw_image: PathBuf,
+        ports: Vec<shellrs_aw::Port>,
+        post_action: shellrs_aw::PostAction,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +167,7 @@ pub enum FlashingPanelEvent {
     Activated,
     Closed,
     PickAdbDevice(Vec<AdbDeviceCandidate>),
+    OpenKeyManager,
 }
 
 pub struct FlashingPanel {
@@ -129,6 +175,10 @@ pub struct FlashingPanel {
     settings: Entity<SettingsStore>,
     focus_handle: FocusHandle,
     phoenix: bool,
+    verify: bool,
+    post_action: FlashPostAction,
+    auto_flash: bool,
+    firmware_encrypted: bool,
     tool_dir: Option<PathBuf>,
     firmware: Option<PathBuf>,
     mode: EraseMode,
@@ -181,7 +231,9 @@ pub struct FlashingPanel {
     native_work: Option<NativeWork>,
     native_scanner: super::NativeScanner,
     native_scan: Option<Receiver<Result<Vec<shellrs_aw::Port>, String>>>,
-    native_scan_plan: Option<NativePlan>,
+    native_scan_intent: Option<NativeScanIntent>,
+    detected_ports: Vec<shellrs_aw::Port>,
+    excluded_ports: BTreeSet<String>,
     native_attempted: BTreeSet<String>,
     watch_devices: bool,
     last_result: Option<bool>,
@@ -214,6 +266,9 @@ impl FlashingPanel {
         let focus_handle = cx.focus_handle();
         let saved = settings.read(cx).settings();
         let mode = saved.flashing_erase_mode;
+        let verify = saved.flashing_verify.unwrap_or(true);
+        let post_action = saved.flashing_post_action;
+        let auto_flash = saved.flashing_auto_flash.unwrap_or(true);
         let firmware = saved.flashing_firmware_path.clone();
         let phoenix = saved.flashing_phoenix_console;
         let tool_dir = if phoenix {
@@ -244,6 +299,10 @@ impl FlashingPanel {
             settings,
             focus_handle,
             phoenix,
+            verify,
+            post_action,
+            auto_flash,
+            firmware_encrypted: false,
             tool_dir,
             firmware,
             mode,
@@ -296,7 +355,9 @@ impl FlashingPanel {
             native_work: None,
             native_scanner,
             native_scan: None,
-            native_scan_plan: None,
+            native_scan_intent: None,
+            detected_ports: Vec::new(),
+            excluded_ports: BTreeSet::new(),
             native_attempted: BTreeSet::new(),
             watch_devices,
             last_result: None,
@@ -455,6 +516,7 @@ impl FlashingPanel {
             }
             FlashingCommand::StartViaAdb => self.start_via_adb(None, cx),
             FlashingCommand::StartViaAdbTarget(serial) => self.start_via_adb(Some(serial), cx),
+            FlashingCommand::OpenKeyManager => cx.emit(FlashingPanelEvent::OpenKeyManager),
             FlashingCommand::Stop => self.stop(cx),
             FlashingCommand::ClearLog => {
                 self.logs.clear();
@@ -548,13 +610,62 @@ impl FlashingPanel {
                 self.start_native_work(NativeWork::Inspect, cx)
             }
             FlashingCommand::ExtractFirmware => self.start_native_work(NativeWork::Extract, cx),
+            FlashingCommand::ExtractSinglePartition(partition) => {
+                self.extract_single_partition(partition, cx)
+            }
             FlashingCommand::CompareFirmware => self.choose_comparison(cx),
+            FlashingCommand::ToggleVerify if !self.phoenix && self.can_configure() => {
+                self.verify = !self.verify;
+                let verify = self.verify;
+                self.settings.update(cx, |store, cx| {
+                    store.update(|settings| settings.flashing_verify = Some(verify), cx);
+                });
+            }
+            FlashingCommand::SetPostAction(action) if !self.phoenix && self.can_configure() => {
+                self.post_action = action;
+                self.settings.update(cx, |store, cx| {
+                    store.update(|settings| settings.flashing_post_action = action, cx);
+                });
+            }
+            FlashingCommand::ToggleAutoFlash if !self.phoenix && self.can_configure() => {
+                self.auto_flash = !self.auto_flash;
+                let auto_flash = self.auto_flash;
+                self.settings.update(cx, |store, cx| {
+                    store.update(
+                        |settings| settings.flashing_auto_flash = Some(auto_flash),
+                        cx,
+                    );
+                });
+                if !self.auto_flash {
+                    self.native_attempted.clear();
+                }
+            }
+            FlashingCommand::StartNativeFlash => self.start_manual_native_burn(cx),
+            FlashingCommand::RefreshNativePorts => self.refresh_native_ports(cx),
+            FlashingCommand::ToggleTargetPort(label) if !self.phoenix && self.can_configure() => {
+                if !self.excluded_ports.remove(&label) {
+                    self.excluded_ports.insert(label);
+                }
+            }
+            FlashingCommand::SelectAllTargetPorts if !self.phoenix && self.can_configure() => {
+                self.excluded_ports.clear();
+            }
+            FlashingCommand::FlashRawImage => self.choose_raw_image(cx),
+            FlashingCommand::ConvertFirmware(target) => self.choose_convert_output(target, cx),
+            FlashingCommand::ReplacePartitionAndRepack(partition) => {
+                self.choose_replace_and_repack(partition, cx)
+            }
             FlashingCommand::SelectFirmwarePath(_)
             | FlashingCommand::SelectPartitionMode
             | FlashingCommand::TogglePartition(_)
             | FlashingCommand::SelectAllPartitions
             | FlashingCommand::InvertPartitions
-            | FlashingCommand::ClearPartitions => {}
+            | FlashingCommand::ClearPartitions
+            | FlashingCommand::ToggleVerify
+            | FlashingCommand::SetPostAction(_)
+            | FlashingCommand::ToggleAutoFlash
+            | FlashingCommand::ToggleTargetPort(_)
+            | FlashingCommand::SelectAllTargetPorts => {}
         }
         cx.notify();
     }
@@ -582,6 +693,233 @@ impl FlashingPanel {
             });
         })
         .detach();
+    }
+
+    fn extract_single_partition(&mut self, partition: String, cx: &mut Context<Self>) {
+        if self.phoenix || !self.can_configure() || !self.source.ready() {
+            return;
+        }
+        let Some(firmware) = self.firmware.clone() else {
+            return;
+        };
+        let parent = firmware
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::download_dir)
+            .or_else(dirs::desktop_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let safe = sanitize_filename(&partition);
+        let output = unique_output_file(&parent, &safe, "img");
+        self.start_native_work(NativeWork::ExtractPartition { partition, output }, cx);
+    }
+
+    fn choose_raw_image(&mut self, cx: &mut Context<Self>) {
+        if self.phoenix || !self.can_configure() || self.firmware.is_none() {
+            return;
+        }
+        self.picking = true;
+        let picked = super::picker::choose_any_image(
+            t!("flashing.native.raw_flash_title"),
+            self.firmware.clone(),
+            cx,
+        );
+        cx.spawn(async move |panel, cx| {
+            let result = picked.await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.picking = false;
+                match result {
+                    Ok(Some(raw_image)) => {
+                        let Some(path) = panel.firmware.clone() else {
+                            return;
+                        };
+                        let post_action = panel.post_action.to_aw();
+                        panel.begin_native_scan(
+                            NativeScanIntent::BurnRaw {
+                                path,
+                                raw_image,
+                                post_action,
+                            },
+                            cx,
+                        );
+                    }
+                    Err(error) => panel.append(
+                        t!("flashing.log.pick_failed", error = error),
+                        Tone::Danger,
+                        Instant::now(),
+                    ),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_convert_output(&mut self, target: shellrs_aw::ConvertTarget, cx: &mut Context<Self>) {
+        if self.phoenix || !self.can_configure() || !self.source.ready() {
+            return;
+        }
+        let Some(firmware) = self.firmware.clone() else {
+            return;
+        };
+        let stem = firmware
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("firmware");
+        let default_name = format!("{stem}_{}", target.file_suffix());
+        let dir = firmware
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(PathBuf::from)
+            .or_else(dirs::download_dir)
+            .unwrap_or_else(|| PathBuf::from("."));
+        self.picking = true;
+        let picked = cx.prompt_for_new_path(&dir, Some(&default_name));
+        cx.spawn(async move |panel, cx| {
+            let result = picked.await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.picking = false;
+                match result {
+                    Ok(Ok(Some(output))) => {
+                        panel.start_native_work(NativeWork::Convert { target, output }, cx);
+                    }
+                    Ok(Err(error)) => panel.append(
+                        t!("flashing.log.pick_failed", error = error),
+                        Tone::Danger,
+                        Instant::now(),
+                    ),
+                    Err(error) => panel.append(
+                        t!("flashing.log.pick_failed", error = error),
+                        Tone::Danger,
+                        Instant::now(),
+                    ),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn choose_replace_and_repack(&mut self, partition: String, cx: &mut Context<Self>) {
+        if self.phoenix || !self.can_configure() || !self.source.ready() {
+            return;
+        }
+        let Some(firmware) = self.firmware.clone() else {
+            return;
+        };
+        self.picking = true;
+        let picked = super::picker::choose_any_image(
+            t!("flashing.native.replace_pick_title", partition = partition),
+            self.firmware.clone(),
+            cx,
+        );
+        cx.spawn(async move |panel, cx| {
+            let result = picked.await;
+            let _ = panel.update(cx, |panel, cx| {
+                panel.picking = false;
+                match result {
+                    Ok(Some(replacement)) => {
+                        let dir = firmware
+                            .parent()
+                            .filter(|p| !p.as_os_str().is_empty())
+                            .map(PathBuf::from)
+                            .or_else(dirs::download_dir)
+                            .unwrap_or_else(|| PathBuf::from("."));
+                        let stem = firmware
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("firmware");
+                        let default_name =
+                            format!("{stem}_{}_repacked.img", sanitize_filename(&partition));
+                        panel.picking = true;
+                        let save = cx.prompt_for_new_path(&dir, Some(&default_name));
+                        cx.spawn(async move |panel, cx| {
+                            let save_res = save.await;
+                            let _ = panel.update(cx, |panel, cx| {
+                                panel.picking = false;
+                                match save_res {
+                                    Ok(Ok(Some(output))) => {
+                                        panel.start_native_work(
+                                            NativeWork::Repack {
+                                                partition,
+                                                replacement,
+                                                output,
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                    Ok(Err(error)) => panel.append(
+                                        t!("flashing.log.pick_failed", error = error),
+                                        Tone::Danger,
+                                        Instant::now(),
+                                    ),
+                                    Err(error) => panel.append(
+                                        t!("flashing.log.pick_failed", error = error),
+                                        Tone::Danger,
+                                        Instant::now(),
+                                    ),
+                                    _ => {}
+                                }
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    }
+                    Err(error) => panel.append(
+                        t!("flashing.log.pick_failed", error = error),
+                        Tone::Danger,
+                        Instant::now(),
+                    ),
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn begin_native_scan(&mut self, intent: NativeScanIntent, cx: &mut Context<Self>) {
+        if self.closed || self.phoenix || self.native_task.is_some() || self.native_scan.is_some() {
+            return;
+        }
+        let scanner = self.native_scanner.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(scanner());
+        });
+        self.native_scan = Some(receiver);
+        self.native_scan_intent = Some(intent);
+        cx.notify();
+    }
+
+    fn start_manual_native_burn(&mut self, cx: &mut Context<Self>) {
+        if self.closed
+            || self.phoenix
+            || self.picking
+            || self.native_task.is_some()
+            || self.native_scan.is_some()
+            || crate::app_lock::is_locked(cx)
+        {
+            return;
+        }
+        let Some(plan) = self.native_plan() else {
+            return;
+        };
+        self.native_attempted
+            .extend(self.fel_devices.iter().cloned());
+        self.begin_native_scan(NativeScanIntent::Burn(plan), cx);
+    }
+
+    fn refresh_native_ports(&mut self, cx: &mut Context<Self>) {
+        self.begin_native_scan(NativeScanIntent::ListOnly, cx);
+    }
+
+    fn can_manual_native_flash(&self) -> bool {
+        !self.phoenix && self.native_plan().is_some() && !self.fel_devices.is_empty()
     }
 
     fn native_plan(&self) -> Option<NativePlan> {
@@ -618,17 +956,20 @@ impl FlashingPanel {
             revision: self.source.revision()?.clone(),
             mode,
             ports: Vec::new(),
+            verify: self.verify,
+            post_action: self.post_action.to_aw(),
         })
     }
 
     fn reset_native_auto(&mut self) {
         self.native_attempted.clear();
         self.native_scan = None;
-        self.native_scan_plan = None;
+        self.native_scan_intent = None;
     }
 
     fn native_auto_ready(&self) -> bool {
         !self.phoenix
+            && self.auto_flash
             && self.native_plan().is_some()
             && self
                 .fel_devices
@@ -658,7 +999,7 @@ impl FlashingPanel {
         self.native_attempted
             .extend(self.fel_devices.iter().cloned());
         self.native_scan = Some(receiver);
-        self.native_scan_plan = Some(plan);
+        self.native_scan_intent = Some(NativeScanIntent::Burn(plan));
         true
     }
 
@@ -676,31 +1017,101 @@ impl FlashingPanel {
             }
         };
         self.native_scan = None;
-        let Some(mut plan) = self.native_scan_plan.take() else {
+        let Some(intent) = self.native_scan_intent.take() else {
             return true;
         };
         if self.closed {
             return true;
         }
-        let current = self.native_plan().map(|current| NativePlan {
-            ports: plan.ports.clone(),
-            ..current
-        });
-        if current.as_ref() != Some(&plan) || self.fel_devices.is_empty() {
-            return true;
-        }
         match result {
-            Ok(ports) if ports.is_empty() => self.append(
-                t!("flashing.native.log.no_device"),
-                Tone::Danger,
-                Instant::now(),
-            ),
-            Ok(ports) if ports.len() > super::model::MAX_DEVICES as usize => {
-                self.append(t!("flashing.native.too_many"), Tone::Danger, Instant::now())
-            }
             Ok(ports) => {
-                plan.ports = ports;
-                self.start_native_work(NativeWork::Burn(plan), cx);
+                self.detected_ports = ports.clone();
+                let active_labels: BTreeSet<String> = ports.iter().map(port_label).collect();
+                self.excluded_ports
+                    .retain(|label| active_labels.contains(label));
+                match intent {
+                    NativeScanIntent::ListOnly => {}
+                    NativeScanIntent::Burn(mut plan) => {
+                        let current = self.native_plan().map(|current| NativePlan {
+                            ports: plan.ports.clone(),
+                            ..current
+                        });
+                        if current.as_ref() != Some(&plan) || self.fel_devices.is_empty() {
+                            return true;
+                        }
+                        if ports.is_empty() {
+                            self.append(
+                                t!("flashing.native.log.no_device"),
+                                Tone::Danger,
+                                Instant::now(),
+                            );
+                        } else {
+                            let selected: Vec<_> = ports
+                                .into_iter()
+                                .filter(|port| !self.excluded_ports.contains(&port_label(port)))
+                                .collect();
+                            if selected.is_empty() {
+                                self.append(
+                                    t!("flashing.native.log.no_selected_ports"),
+                                    Tone::Warning,
+                                    Instant::now(),
+                                );
+                            } else if selected.len() > super::model::MAX_DEVICES as usize {
+                                self.append(
+                                    t!("flashing.native.too_many"),
+                                    Tone::Danger,
+                                    Instant::now(),
+                                );
+                            } else {
+                                plan.ports = selected;
+                                self.start_native_work(NativeWork::Burn(plan), cx);
+                            }
+                        }
+                    }
+                    NativeScanIntent::BurnRaw {
+                        path,
+                        raw_image,
+                        post_action,
+                    } => {
+                        if self.firmware.as_ref() != Some(&path) {
+                            return true;
+                        }
+                        if ports.is_empty() {
+                            self.append(
+                                t!("flashing.native.log.no_device"),
+                                Tone::Danger,
+                                Instant::now(),
+                            );
+                        } else {
+                            let selected: Vec<_> = ports
+                                .into_iter()
+                                .filter(|port| !self.excluded_ports.contains(&port_label(port)))
+                                .collect();
+                            if selected.is_empty() {
+                                self.append(
+                                    t!("flashing.native.log.no_selected_ports"),
+                                    Tone::Warning,
+                                    Instant::now(),
+                                );
+                            } else if selected.len() > super::model::MAX_DEVICES as usize {
+                                self.append(
+                                    t!("flashing.native.too_many"),
+                                    Tone::Danger,
+                                    Instant::now(),
+                                );
+                            } else {
+                                self.start_native_work(
+                                    NativeWork::BurnRaw {
+                                        raw_image,
+                                        ports: selected,
+                                        post_action,
+                                    },
+                                    cx,
+                                );
+                            }
+                        }
+                    }
+                }
             }
             Err(error) => self.append(
                 t!("flashing.native.log.failed", error = error),
@@ -723,7 +1134,7 @@ impl FlashingPanel {
         let Some(path) = self.firmware.clone() else {
             return;
         };
-        if matches!(work, NativeWork::Burn(_)) {
+        if matches!(work, NativeWork::Burn(_) | NativeWork::BurnRaw { .. }) {
             self.begin_attempt(Instant::now());
             self.phase = Phase::Burning;
         }
@@ -849,12 +1260,105 @@ impl FlashingPanel {
                     );
                     Ok(())
                 })(),
+                NativeWork::ExtractPartition { partition, output } => (|| -> Result<(), String> {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    emit(
+                        t!(
+                            "flashing.native.log.extract_partition_start",
+                            partition = partition,
+                            path = output.display()
+                        )
+                        .to_string(),
+                        Tone::Muted,
+                    );
+                    let firmware = shellrs_aw::Firmware::open(&path)?;
+                    let size = firmware.extract_partition_cancellable(
+                        &partition,
+                        &output,
+                        &cancel_worker,
+                    )?;
+                    emit(
+                        t!(
+                            "flashing.native.log.extract_partition_ok",
+                            partition = partition,
+                            size = format_bytes(size),
+                            path = output.display()
+                        )
+                        .to_string(),
+                        Tone::Success,
+                    );
+                    Ok(())
+                })(),
+                NativeWork::Convert { target, output } => (|| -> Result<(), String> {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    emit(
+                        t!("flashing.native.log.convert_start", path = output.display())
+                            .to_string(),
+                        Tone::Muted,
+                    );
+                    let firmware = shellrs_aw::Firmware::open(&path)?;
+                    let summary =
+                        firmware.convert_to_raw(target, &output, &cancel_worker, &mut |_, _| {})?;
+                    emit(
+                        t!(
+                            "flashing.native.log.convert_ok",
+                            path = output.display(),
+                            size = format_bytes(summary.output_size),
+                            partitions = summary.partitions_written,
+                            offset = summary.logic_offset_sectors
+                        )
+                        .to_string(),
+                        Tone::Success,
+                    );
+                    Ok(())
+                })(),
+                NativeWork::Repack {
+                    partition,
+                    replacement,
+                    output,
+                } => (|| -> Result<(), String> {
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    emit(
+                        t!(
+                            "flashing.native.log.repack_start",
+                            partition = partition,
+                            path = output.display()
+                        )
+                        .to_string(),
+                        Tone::Muted,
+                    );
+                    let firmware = shellrs_aw::Firmware::open(&path)?;
+                    let summary = firmware.repack_with_replacements(
+                        &[(partition, replacement)],
+                        &output,
+                        &cancel_worker,
+                        &mut |_, _| {},
+                    )?;
+                    emit(
+                        t!(
+                            "flashing.native.log.repack_ok",
+                            path = output.display(),
+                            size = format_bytes(summary.output_size),
+                            entries = summary.total_entries
+                        )
+                        .to_string(),
+                        Tone::Success,
+                    );
+                    Ok(())
+                })(),
                 NativeWork::Burn(plan) => (|| -> Result<(), String> {
                     let _lease = super::process::ConsoleLease::acquire()?;
                     super::tool_conflict::check()?;
                     let firmware = shellrs_aw::Firmware::open_for_flash(&path)?;
                     let ports = plan.ports;
-                    if shellrs_aw::scan()? != ports
+                    let live = shellrs_aw::scan()?;
+                    if !ports.iter().all(|port| live.contains(port))
                         || source::check_revision(&path, &plan.revision).is_err()
                     {
                         return Err(t!("flashing.native.changed").to_string());
@@ -865,75 +1369,83 @@ impl FlashingPanel {
                     );
                     let options = shellrs_aw::Options {
                         mode: plan.mode,
-                        verify: true,
-                        post_action: shellrs_aw::PostAction::Reboot,
+                        verify: plan.verify,
+                        post_action: plan.post_action,
                     };
                     let mut percentages = vec![None; ports.len()];
+                    let mut last_emit: Vec<Option<Instant>> = vec![None; ports.len()];
                     let results = shellrs_aw::run_many(
                         ports.clone(),
                         &firmware,
                         &options,
                         &cancel_worker,
                         &mut |port, event| {
-                            let Some(index) = ports.iter().position(|target| *target == port)
-                            else {
-                                return;
-                            };
-                            let device = index as u32 + 1;
-                            let label = port_label(&port);
-                            let (text, tone) = match event {
-                                shellrs_aw::Event::Stage(stage) => {
-                                    let text = native_stage(stage).to_string();
-                                    let _ = tx.send(NativeWorkEvent::Progress(
-                                        ParsedLine::DeviceStage {
-                                            device,
-                                            stage: text.clone(),
-                                        },
-                                    ));
-                                    (text, Tone::Muted)
-                                }
-                                shellrs_aw::Event::Partition(name) => {
-                                    let _ = tx.send(NativeWorkEvent::Progress(
-                                        ParsedLine::DeviceStage {
-                                            device,
-                                            stage: name.clone(),
-                                        },
-                                    ));
-                                    (name, Tone::Normal)
-                                }
-                                shellrs_aw::Event::Progress { written, total } => {
-                                    let percent =
-                                        (written.saturating_mul(100) / total.max(1)).min(99) as u8;
-                                    if percentages[index] != Some(percent) {
-                                        percentages[index] = Some(percent);
-                                        let _ = tx.send(NativeWorkEvent::Progress(
-                                            ParsedLine::Progress { device, percent },
-                                        ));
-                                    }
-                                    return;
-                                }
-                                shellrs_aw::Event::Finished(success) => {
-                                    if success {
-                                        let _ = tx.send(NativeWorkEvent::Progress(
-                                            ParsedLine::Progress {
-                                                device,
-                                                percent: 100,
-                                            },
-                                        ));
-                                    }
-                                    let _ = tx.send(NativeWorkEvent::Progress(
-                                        ParsedLine::DeviceFinished { device, success },
-                                    ));
-                                    return;
-                                }
-                                shellrs_aw::Event::Info(text) => (text, Tone::Muted),
-                                shellrs_aw::Event::Warning(text) => (text, Tone::Warning),
-                                shellrs_aw::Event::Error(text) => (text, Tone::Danger),
-                            };
-                            emit(
-                                t!("flashing.native.log.device", port = label, text = text)
-                                    .to_string(),
-                                tone,
+                            forward_aw_event(
+                                &ports,
+                                &port,
+                                event,
+                                &mut percentages,
+                                &mut last_emit,
+                                &tx,
+                            );
+                        },
+                    );
+                    let failures: Vec<String> = results
+                        .into_iter()
+                        .filter_map(|(port, result)| {
+                            result
+                                .err()
+                                .map(|error| format!("{}: {error}", port_label(&port)))
+                        })
+                        .collect();
+                    if failures.is_empty() {
+                        Ok(())
+                    } else {
+                        Err(failures.join("; "))
+                    }
+                })(),
+                NativeWork::BurnRaw {
+                    raw_image,
+                    ports,
+                    post_action,
+                } => (|| -> Result<(), String> {
+                    let _lease = super::process::ConsoleLease::acquire()?;
+                    super::tool_conflict::check()?;
+                    let firmware = shellrs_aw::Firmware::open_for_flash(&path)?;
+                    let live = shellrs_aw::scan()?;
+                    if !ports.iter().all(|port| live.contains(port)) {
+                        return Err(t!("flashing.native.changed").to_string());
+                    }
+                    emit(
+                        t!(
+                            "flashing.native.log.raw_start",
+                            devices = ports.len(),
+                            path = raw_image.display()
+                        )
+                        .to_string(),
+                        Tone::Normal,
+                    );
+                    let options = shellrs_aw::RawOptions {
+                        logic_offset: None,
+                        command_mode: false,
+                        post_action,
+                    };
+                    let mut percentages = vec![None; ports.len()];
+                    let mut last_emit: Vec<Option<Instant>> = vec![None; ports.len()];
+                    let results = shellrs_aw::run_raw_many(
+                        ports.clone(),
+                        &firmware,
+                        &raw_image,
+                        &options,
+                        &cancel_worker,
+                        &mut |port, event| {
+                            forward_aw_event(
+                                &ports,
+                                &port,
+                                event,
+                                &mut percentages,
+                                &mut last_emit,
+                                &tx,
                             );
                         },
                     );
@@ -978,7 +1490,10 @@ impl FlashingPanel {
                 NativeWorkEvent::Done(result) => {
                     self.native_task = None;
                     self.native_cancel = None;
-                    let burning = matches!(self.native_work.take(), Some(NativeWork::Burn(_)));
+                    let burning = matches!(
+                        self.native_work.take(),
+                        Some(NativeWork::Burn(_) | NativeWork::BurnRaw { .. })
+                    );
                     if burning {
                         self.last_duration = self.burn_started.take().map(|start| start.elapsed());
                         self.last_result = Some(result.is_ok());
@@ -1016,10 +1531,9 @@ impl FlashingPanel {
 
     fn native_toolbar(&self, cx: &App) -> impl IntoElement {
         let busy = self.native_task.is_some() || self.native_scan.is_some();
-        let unavailable =
-            !self.can_configure() || !self.source.ready() || self.source_reload_pending;
         let adb_ready = self.can_reboot();
         let device_count = self.fel_devices.len();
+        let detected = !busy && device_count > 0;
         let status = if busy {
             t!("flashing.native.running")
         } else if device_count > 0 {
@@ -1030,88 +1544,213 @@ impl FlashingPanel {
         h_flex()
             .flex_shrink_0()
             .items_center()
+            .justify_between()
             .flex_wrap()
-            .gap_3()
-            .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("flashing.native.title")),
-            )
-            .child(
-                div()
-                    .id("flashing-native-status")
-                    .test_support()
-                    .aria_label(status.clone())
-                    .text_xs()
-                    .text_color(if !busy && device_count > 0 {
-                        cx.theme().success
-                    } else {
-                        cx.theme().muted_foreground
-                    })
-                    .child(status),
-            )
-            .when(busy, |row| {
-                row.child(
-                    self.command_button(
-                        "flashing-native-stop",
-                        t!("flashing.native.stop"),
-                        FlashingCommand::Stop,
-                        false,
-                    )
-                    .small()
-                    .danger(),
-                )
-            })
+            .gap_2()
             .child(
                 h_flex()
-                    .ml_auto()
+                    .flex_1()
                     .min_w_0()
-                    .gap_1p5()
+                    .h_6()
+                    .px_2p5()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(if busy {
+                        cx.theme().info.opacity(0.35)
+                    } else if detected {
+                        cx.theme().success.opacity(0.45)
+                    } else {
+                        cx.theme().border
+                    })
+                    .bg(if busy {
+                        cx.theme().info.opacity(0.08)
+                    } else if detected {
+                        cx.theme().success.opacity(0.08)
+                    } else {
+                        cx.theme().group_box
+                    })
+                    .items_center()
+                    .gap_2()
+                    .child(if busy {
+                        Spinner::new().xsmall().into_any_element()
+                    } else {
+                        div()
+                            .size_1p5()
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(if detected {
+                                cx.theme().success
+                            } else {
+                                cx.theme().muted_foreground.opacity(0.6)
+                            })
+                            .into_any_element()
+                    })
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_xs()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("flashing.native.title")),
+                    )
+                    .child(div().h_3().w(px(1.)).flex_shrink_0().bg(cx.theme().border))
+                    .child(
+                        div()
+                            .id("flashing-native-status")
+                            .test_support()
+                            .aria_label(status.clone())
+                            .min_w_0()
+                            .truncate()
+                            .text_xs()
+                            .text_color(if detected {
+                                cx.theme().success
+                            } else if busy {
+                                cx.theme().foreground
+                            } else {
+                                cx.theme().muted_foreground
+                            })
+                            .child(status),
+                    ),
+            )
+            .child(
+                Toolbar::new("flashing-native-header-toolbar")
+                    .small()
                     .flex_wrap()
-                    .child(
-                        self.command_button(
-                            "flashing-native-inspect",
-                            t!("flashing.native.inspect"),
-                            FlashingCommand::InspectFirmwareOffline,
-                            unavailable,
+                    .min_h_0()
+                    .p_0()
+                    .gap_1p5()
+                    .when(busy, |bar| {
+                        bar.content(
+                            self.command_button(
+                                "flashing-native-stop",
+                                t!("flashing.native.stop"),
+                                FlashingCommand::Stop,
+                                false,
+                            )
+                            .small()
+                            .danger()
+                            .icon(CatalogIcon::Square),
                         )
-                        .xsmall()
-                        .outline(),
-                    )
-                    .child(
-                        self.command_button(
-                            "flashing-native-extract",
-                            t!("flashing.native.extract"),
-                            FlashingCommand::ExtractFirmware,
-                            unavailable,
+                    })
+                    .when(!self.auto_flash && !busy, |bar| {
+                        bar.content(
+                            self.command_button(
+                                "flashing-native-start",
+                                t!("flashing.native.start_burn"),
+                                FlashingCommand::StartNativeFlash,
+                                !self.can_manual_native_flash(),
+                            )
+                            .small()
+                            .primary()
+                            .icon(CatalogIcon::Play)
+                            .tooltip(t!("flashing.native.start_burn_tooltip")),
                         )
-                        .xsmall()
-                        .outline(),
+                    })
+                    .when(
+                        !busy && (self.detected_ports.len() > 1 || (!self.auto_flash && device_count > 0)),
+                        |bar| {
+                            let ports = self.detected_ports.clone();
+                            let excluded = self.excluded_ports.clone();
+                            let total = ports.len().max(device_count);
+                            let selected = if ports.is_empty() {
+                                total
+                            } else {
+                                ports
+                                    .iter()
+                                    .filter(|p| !excluded.contains(&port_label(p)))
+                                    .count()
+                            };
+                            let dispatch = self.dispatch.clone();
+                            bar.content(
+                                Button::new("flashing-native-ports")
+                                    .small()
+                                    .outline()
+                                    .icon(CatalogIcon::Cpu)
+                                    .label(t!(
+                                        "flashing.native.ports",
+                                        selected = selected,
+                                        total = total
+                                    ))
+                                    .dropdown_menu(move |mut menu, _, _| {
+                                        for port in &ports {
+                                            let label = port_label(port);
+                                            let checked = !excluded.contains(&label);
+                                            let target = label.clone();
+                                            let dispatch = dispatch.clone();
+                                            menu = menu.item(
+                                                PopupMenuItem::new(label)
+                                                    .checked(checked)
+                                                    .on_click(move |_, window, cx| {
+                                                        dispatch.dispatch_action(
+                                                            &FlashingAction(
+                                                                FlashingCommand::ToggleTargetPort(
+                                                                    target.clone(),
+                                                                ),
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                        if !ports.is_empty() {
+                                            let dispatch_all = dispatch.clone();
+                                            menu = menu.separator().item(
+                                                PopupMenuItem::new(t!("flashing.native.ports_all"))
+                                                    .on_click(move |_, window, cx| {
+                                                        dispatch_all.dispatch_action(
+                                                            &FlashingAction(
+                                                                FlashingCommand::SelectAllTargetPorts,
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                            );
+                                        }
+                                        let dispatch_refresh = dispatch.clone();
+                                        menu.item(
+                                            PopupMenuItem::new(t!("android.refresh"))
+                                                .icon(CatalogIcon::RefreshCw)
+                                                .on_click(move |_, window, cx| {
+                                                    dispatch_refresh.dispatch_action(
+                                                        &FlashingAction(
+                                                            FlashingCommand::RefreshNativePorts,
+                                                        ),
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                        )
+                                    }),
+                            )
+                        },
                     )
-                    .child(
-                        self.command_button(
-                            "flashing-native-compare",
-                            t!("flashing.native.compare"),
-                            FlashingCommand::CompareFirmware,
-                            unavailable,
-                        )
-                        .xsmall()
-                        .outline(),
-                    )
-                    .child(
+                    .content(
                         self.command_button(
                             "flashing-native-adb",
                             t!("flashing.native.adb"),
                             FlashingCommand::StartViaAdb,
                             !adb_ready,
                         )
-                        .xsmall()
+                        .small()
                         .outline()
                         .icon(CatalogIcon::Zap)
                         .tooltip(t!("flashing.native.adb_tooltip")),
                     )
-                    .child(self.reset_layout_button()),
+                    .content(
+                        self.command_button(
+                            "flashing-native-key",
+                            t!("flashing.key.button"),
+                            FlashingCommand::OpenKeyManager,
+                            false,
+                        )
+                        .small()
+                        .outline()
+                        .icon(CatalogIcon::KeyRound)
+                        .tooltip(t!("flashing.key.button_tooltip")),
+                    )
+                    .content(div().h_3p5().w(px(1.)).mx_0p5().bg(cx.theme().border))
+                    .content(self.reset_layout_button().small()),
             )
     }
 
@@ -1529,6 +2168,7 @@ impl FlashingPanel {
     fn firmware_ready(&mut self, info: FirmwareInfo, cx: &mut Context<Self>) {
         self.reset_native_auto();
         self.partitions = info.partitions;
+        self.firmware_encrypted = info.encrypted;
         self.partition_error = None;
         self.conflicting_tools.clear();
         self.source_retry_at = None;
@@ -1610,7 +2250,7 @@ impl FlashingPanel {
         self.native_task = None;
         self.native_work = None;
         self.native_scan = None;
-        self.native_scan_plan = None;
+        self.native_scan_intent = None;
         self.source_probe = None;
         self.source_reload_pending = false;
         self.source_retry_at = None;
@@ -1629,7 +2269,7 @@ impl FlashingPanel {
             return;
         }
         if self.native_scan.take().is_some() {
-            self.native_scan_plan = None;
+            self.native_scan_intent = None;
             self.native_attempted
                 .extend(self.fel_devices.iter().cloned());
             self.phase = Phase::Stopped;
@@ -2359,6 +2999,9 @@ impl FlashingPanel {
         if self.native_auto_ready() {
             return t!("flashing.native.review");
         }
+        if !self.phoenix && !self.auto_flash && self.phase == Phase::Ready {
+            return t!("flashing.native.manual_hint");
+        }
         if !self.phoenix
             && matches!(
                 self.phase,
@@ -2442,18 +3085,20 @@ impl FlashingPanel {
             })
     }
 
-    fn firmware_actions(&self, recent_firmwares: Vec<PathBuf>) -> impl IntoElement {
+    fn firmware_actions(&self, recent_firmwares: Vec<PathBuf>, cx: &App) -> impl IntoElement {
         let adb_ready = self.can_reboot();
         let busy = self.running();
         let configurable = self.can_configure();
         let can_pick_firmware = (!self.phoenix || self.tool_dir.is_some()) && configurable;
+        let native_tools_unavailable =
+            !configurable || !self.source.ready() || self.source_reload_pending;
         let current_firmware = self.firmware.clone();
         let recent_dispatch = self.dispatch.clone();
         h_flex()
-            .gap_2()
+            .gap_3()
             .flex_wrap()
             .items_center()
-            .justify_between()
+            .when(self.phoenix, |row| row.justify_between())
             .child(
                 h_flex()
                     .gap_2()
@@ -2539,6 +3184,207 @@ impl FlashingPanel {
                         )
                     }),
             )
+            .when(!self.phoenix, |row| {
+                let divider = || div().h_3p5().w(px(1.)).mx_0p5().bg(cx.theme().border);
+                row.child(
+                    Toolbar::new("flashing-firmware-tools")
+                        .small()
+                        .flex_wrap()
+                        .min_h_8()
+                        .px_1()
+                        .py_0p5()
+                        .gap_0p5()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(cx.theme().border)
+                        .bg(cx.theme().background)
+                        .content(
+                            self.command_button(
+                                "flashing-native-inspect",
+                                t!("flashing.native.inspect"),
+                                FlashingCommand::InspectFirmwareOffline,
+                                native_tools_unavailable,
+                            )
+                            .small()
+                            .ghost()
+                            .rounded(ButtonRounded::Small)
+                            .icon(CatalogIcon::FileSearch)
+                            .tooltip(t!("flashing.native.inspect_tooltip")),
+                        )
+                        .content(divider())
+                        .content(
+                            self.command_button(
+                                "flashing-native-extract",
+                                t!("flashing.native.extract"),
+                                FlashingCommand::ExtractFirmware,
+                                native_tools_unavailable,
+                            )
+                            .small()
+                            .ghost()
+                            .rounded(ButtonRounded::Small)
+                            .icon(CatalogIcon::PackageOpen)
+                            .tooltip(t!("flashing.native.extract_tooltip")),
+                        )
+                        .content(divider())
+                        .content(
+                            self.command_button(
+                                "flashing-native-compare",
+                                t!("flashing.native.compare"),
+                                FlashingCommand::CompareFirmware,
+                                native_tools_unavailable,
+                            )
+                            .small()
+                            .ghost()
+                            .rounded(ButtonRounded::Small)
+                            .icon(CatalogIcon::FileDiff)
+                            .tooltip(t!("flashing.native.compare_tooltip")),
+                        )
+                        .content(divider())
+                        .content({
+                            let dispatch = self.dispatch.clone();
+                            let parts: Vec<String> =
+                                self.partitions.iter().map(|p| p.name.clone()).collect();
+                            Button::new("flashing-native-more-tools")
+                                .small()
+                                .ghost()
+                                .rounded(ButtonRounded::Small)
+                                .icon(CatalogIcon::Wrench)
+                                .label(t!("flashing.native.more_tools"))
+                                .disabled(native_tools_unavailable)
+                                .tooltip(t!("flashing.native.more_tools_tooltip"))
+                                .dropdown_menu(move |mut menu, window, cx| {
+                                    let d_raw = dispatch.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(t!("flashing.native.raw_flash"))
+                                            .icon(CatalogIcon::HardDrive)
+                                            .on_click(move |_, window, cx| {
+                                                d_raw.dispatch_action(
+                                                    &FlashingAction(
+                                                        FlashingCommand::FlashRawImage,
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                    );
+                                    let d_conv = dispatch.clone();
+                                    menu = menu.submenu_with_icon(
+                                        Some(Icon::new(CatalogIcon::Layers)),
+                                        t!("flashing.native.convert_menu"),
+                                        window,
+                                        cx,
+                                        move |mut sub, _, _| {
+                                            for (label_key, target) in [
+                                                (
+                                                    "flashing.native.convert.emmc",
+                                                    shellrs_aw::ConvertTarget::Emmc,
+                                                ),
+                                                (
+                                                    "flashing.native.convert.ufs",
+                                                    shellrs_aw::ConvertTarget::Ufs,
+                                                ),
+                                                (
+                                                    "flashing.native.convert.spinor16",
+                                                    shellrs_aw::ConvertTarget::SpiNor {
+                                                        size_mb: 16,
+                                                    },
+                                                ),
+                                                (
+                                                    "flashing.native.convert.spinor32",
+                                                    shellrs_aw::ConvertTarget::SpiNor {
+                                                        size_mb: 32,
+                                                    },
+                                                ),
+                                            ] {
+                                                let d = d_conv.clone();
+                                                sub = sub.item(
+                                                    PopupMenuItem::new(t!(label_key)).on_click(
+                                                        move |_, window, cx| {
+                                                            d.dispatch_action(
+                                                                &FlashingAction(
+                                                                    FlashingCommand::ConvertFirmware(
+                                                                        target,
+                                                                    ),
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        },
+                                                    ),
+                                                );
+                                            }
+                                            sub
+                                        },
+                                    );
+                                    if !parts.is_empty() {
+                                        let parts_ext = parts.clone();
+                                        let d_ext = dispatch.clone();
+                                        menu = menu.separator().submenu_with_icon(
+                                            Some(Icon::new(CatalogIcon::PackageOpen)),
+                                            t!("flashing.native.extract_partition_menu"),
+                                            window,
+                                            cx,
+                                            move |mut sub, _, _| {
+                                                sub = sub.scrollable(true);
+                                                for name in &parts_ext {
+                                                    let target = name.clone();
+                                                    let d = d_ext.clone();
+                                                    sub = sub.item(
+                                                        PopupMenuItem::new(name.clone()).on_click(
+                                                            move |_, window, cx| {
+                                                                d.dispatch_action(
+                                                                    &FlashingAction(
+                                                                        FlashingCommand::ExtractSinglePartition(
+                                                                            target.clone(),
+                                                                        ),
+                                                                    ),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    );
+                                                }
+                                                sub
+                                            },
+                                        );
+                                        let parts_rep = parts.clone();
+                                        let d_rep = dispatch.clone();
+                                        menu = menu.submenu_with_icon(
+                                            Some(Icon::new(CatalogIcon::FilePenLine)),
+                                            t!("flashing.native.replace_repack_menu"),
+                                            window,
+                                            cx,
+                                            move |mut sub, _, _| {
+                                                sub = sub.scrollable(true);
+                                                for name in &parts_rep {
+                                                    let target = name.clone();
+                                                    let d = d_rep.clone();
+                                                    sub = sub.item(
+                                                        PopupMenuItem::new(name.clone()).on_click(
+                                                            move |_, window, cx| {
+                                                                d.dispatch_action(
+                                                                    &FlashingAction(
+                                                                        FlashingCommand::ReplacePartitionAndRepack(
+                                                                            target.clone(),
+                                                                        ),
+                                                                    ),
+                                                                    window,
+                                                                    cx,
+                                                                );
+                                                            },
+                                                        ),
+                                                    );
+                                                }
+                                                sub
+                                            },
+                                        );
+                                    }
+                                    menu
+                                })
+                        }),
+                )
+            })
             .when(self.phoenix, |row| {
                 row.child(
                     h_flex()
@@ -2683,10 +3529,90 @@ impl FlashingPanel {
             .border_color(cx.theme().border)
             .bg(cx.theme().group_box)
             .child(
-                div()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(t!("flashing.mode.label")),
+                h_flex()
+                    .items_center()
+                    .justify_between()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("flashing.mode.label")),
+                    )
+                    .when(!self.phoenix, |row| {
+                        let d_auto = self.dispatch.clone();
+                        let d_verify = self.dispatch.clone();
+                        let d_post = self.dispatch.clone();
+                        let current_post = self.post_action;
+                        row.child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_3()
+                                .child(
+                                    Checkbox::new("flashing-auto-flash")
+                                        .small()
+                                        .label(t!("flashing.options.auto_flash"))
+                                        .checked(self.auto_flash)
+                                        .disabled(!configurable)
+                                        .tooltip(t!("flashing.options.auto_flash_tooltip"))
+                                        .on_click(move |_, window, cx| {
+                                            d_auto.dispatch_action(
+                                                &FlashingAction(FlashingCommand::ToggleAutoFlash),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Checkbox::new("flashing-verify")
+                                        .small()
+                                        .label(t!("flashing.options.verify"))
+                                        .checked(self.verify)
+                                        .disabled(!configurable)
+                                        .tooltip(t!("flashing.options.verify_tooltip"))
+                                        .on_click(move |_, window, cx| {
+                                            d_verify.dispatch_action(
+                                                &FlashingAction(FlashingCommand::ToggleVerify),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                )
+                                .child(
+                                    Button::new("flashing-post-action")
+                                        .xsmall()
+                                        .outline()
+                                        .disabled(!configurable)
+                                        .label(t!(
+                                            "flashing.options.post_action_label",
+                                            action = post_action_label(current_post)
+                                        ))
+                                        .dropdown_menu(move |mut menu, _, _| {
+                                            for action in FlashPostAction::ALL {
+                                                let d = d_post.clone();
+                                                menu = menu.item(
+                                                    PopupMenuItem::new(post_action_label(action))
+                                                        .checked(action == current_post)
+                                                        .on_click(move |_, window, cx| {
+                                                            d.dispatch_action(
+                                                                &FlashingAction(
+                                                                    FlashingCommand::SetPostAction(
+                                                                        action,
+                                                                    ),
+                                                                ),
+                                                                window,
+                                                                cx,
+                                                            );
+                                                        }),
+                                                );
+                                            }
+                                            menu
+                                        }),
+                                ),
+                        )
+                    }),
             )
             .child(
                 h_flex()
@@ -2748,7 +3674,40 @@ impl FlashingPanel {
                                             count = self.partitions.len()
                                         )),
                                 )
-                            }),
+                            })
+                            .when_some(
+                                self.progress.single_device_partition_counts(),
+                                |row, (done, total)| {
+                                    let complete = done >= total;
+                                    let label = t!(
+                                        "flashing.partition.done_count",
+                                        done = done.min(total),
+                                        total = total
+                                    );
+                                    row.child(
+                                        div()
+                                            .id("flashing-partition-done-count")
+                                            .test_support()
+                                            .aria_label(label.clone())
+                                            .px_2()
+                                            .py_0p5()
+                                            .rounded_full()
+                                            .bg(if complete {
+                                                cx.theme().success.opacity(0.14)
+                                            } else {
+                                                cx.theme().primary.opacity(0.14)
+                                            })
+                                            .text_xs()
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if complete {
+                                                cx.theme().success
+                                            } else {
+                                                cx.theme().primary
+                                            })
+                                            .child(label),
+                                    )
+                                },
+                            ),
                     )
                     .when(!self.partitions.is_empty(), |row| {
                         row.child(
@@ -2816,7 +3775,65 @@ impl FlashingPanel {
                                     .min_h(px(44.))
                                     .gap_2p5()
                                     .children(chunk.iter().map(|part| {
-                                        h_flex()
+                                        let status = self.progress.partition_status(&part.name);
+                                        let (border_color, bg_color) = match status {
+                                            Some(PartitionStatus::Writing) => (
+                                                cx.theme().primary.opacity(0.65),
+                                                cx.theme().primary.opacity(0.08),
+                                            ),
+                                            Some(PartitionStatus::Verifying) => (
+                                                cx.theme().info.opacity(0.65),
+                                                cx.theme().info.opacity(0.08),
+                                            ),
+                                            Some(PartitionStatus::Done) => (
+                                                cx.theme().success.opacity(0.45),
+                                                cx.theme().success.opacity(0.06),
+                                            ),
+                                            Some(PartitionStatus::Failed) => (
+                                                cx.theme().danger.opacity(0.55),
+                                                cx.theme().danger.opacity(0.08),
+                                            ),
+                                            None => (cx.theme().border, cx.theme().background),
+                                        };
+                                        let aria = partition_tile_aria(&part.name, status);
+                                        let badge = match status {
+                                            Some(PartitionStatus::Writing) => (
+                                                t!("flashing.partition.badge.writing"),
+                                                cx.theme().primary.opacity(0.14),
+                                                cx.theme().primary,
+                                                false,
+                                            ),
+                                            Some(PartitionStatus::Verifying) => (
+                                                t!("flashing.partition.badge.verifying"),
+                                                cx.theme().info.opacity(0.14),
+                                                cx.theme().info,
+                                                false,
+                                            ),
+                                            Some(PartitionStatus::Failed) => (
+                                                t!("flashing.partition.badge.failed"),
+                                                cx.theme().danger.opacity(0.14),
+                                                cx.theme().danger,
+                                                false,
+                                            ),
+                                            Some(PartitionStatus::Done) | None => (
+                                                SharedString::from(format!("#{:02}", part.index)),
+                                                cx.theme().muted,
+                                                cx.theme().muted_foreground,
+                                                true,
+                                            ),
+                                        };
+                                        let tile_dispatch = self.dispatch.clone();
+                                        let part_name_for_menu = part.name.clone();
+                                        let allow_part_menu =
+                                            !self.phoenix && configurable && self.source.ready();
+                                        let size_text = part.size.map(format_bytes);
+                                        let tile = h_flex()
+                                            .id((
+                                                "flashing-overview-partition",
+                                                u64::from(part.index),
+                                            ))
+                                            .test_support()
+                                            .aria_label(aria)
                                             .flex_1()
                                             .min_w_0()
                                             .gap_2()
@@ -2826,28 +3843,123 @@ impl FlashingPanel {
                                             .py_2()
                                             .rounded_md()
                                             .border_1()
-                                            .border_color(cx.theme().border)
-                                            .bg(cx.theme().background)
+                                            .border_color(border_color)
+                                            .bg(bg_color)
                                             .child(
-                                                div()
-                                                    .truncate()
-                                                    .text_base()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(part.name.clone()),
-                                            )
-                                            .child(
-                                                div()
-                                                    .px_2()
-                                                    .py_0p5()
-                                                    .rounded_sm()
-                                                    .bg(cx.theme().muted)
-                                                    .font_family(
-                                                        cx.theme().mono_font_family.clone(),
+                                                h_flex()
+                                                    .min_w_0()
+                                                    .flex_1()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when_some(
+                                                        partition_status_icon(status, cx),
+                                                        |row, icon| row.child(icon),
                                                     )
-                                                    .text_xs()
-                                                    .text_color(cx.theme().muted_foreground)
-                                                    .child(format!("#{:02}", part.index)),
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .text_base()
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .child(part.name.clone()),
+                                                    ),
                                             )
+                                            .child(
+                                                h_flex()
+                                                    .flex_shrink_0()
+                                                    .items_center()
+                                                    .gap_1p5()
+                                                    .when(
+                                                        status.is_none() && part.sparse,
+                                                        |row| {
+                                                            row.child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .py_0p5()
+                                                                    .rounded_sm()
+                                                                    .bg(cx.theme().info.opacity(0.12))
+                                                                    .text_xs()
+                                                                    .text_color(cx.theme().info)
+                                                                    .child("sparse"),
+                                                            )
+                                                        },
+                                                    )
+                                                    .when_some(
+                                                        size_text.filter(|_| status.is_none()),
+                                                        |row, size| {
+                                                            row.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        cx.theme().muted_foreground,
+                                                                    )
+                                                                    .child(size),
+                                                            )
+                                                        },
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .px_2()
+                                                            .py_0p5()
+                                                            .rounded_sm()
+                                                            .bg(badge.1)
+                                                            .when(badge.3, |el| {
+                                                                el.font_family(
+                                                                    cx.theme()
+                                                                        .mono_font_family
+                                                                        .clone(),
+                                                                )
+                                                            })
+                                                            .text_xs()
+                                                            .text_color(badge.2)
+                                                            .child(badge.0),
+                                                    ),
+                                            );
+                                        if allow_part_menu {
+                                            tile.context_menu(move |menu, _, _| {
+                                                let d_ext = tile_dispatch.clone();
+                                                let n_ext = part_name_for_menu.clone();
+                                                let d_rep = tile_dispatch.clone();
+                                                let n_rep = part_name_for_menu.clone();
+                                                menu.item(
+                                                    PopupMenuItem::new(t!(
+                                                        "flashing.native.extract_partition_action"
+                                                    ))
+                                                    .icon(CatalogIcon::PackageOpen)
+                                                    .on_click(move |_, window, cx| {
+                                                        d_ext.dispatch_action(
+                                                            &FlashingAction(
+                                                                FlashingCommand::ExtractSinglePartition(
+                                                                    n_ext.clone(),
+                                                                ),
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .item(
+                                                    PopupMenuItem::new(t!(
+                                                        "flashing.native.replace_repack_action"
+                                                    ))
+                                                    .icon(CatalogIcon::FilePenLine)
+                                                    .on_click(move |_, window, cx| {
+                                                        d_rep.dispatch_action(
+                                                            &FlashingAction(
+                                                                FlashingCommand::ReplacePartitionAndRepack(
+                                                                    n_rep.clone(),
+                                                                ),
+                                                            ),
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                            })
+                                            .into_any_element()
+                                        } else {
+                                            tile.into_any_element()
+                                        }
                                     }))
                                     .children((0..padding).map(|_| div().flex_1().min_w_0()))
                             }))
@@ -3028,6 +4140,71 @@ impl FlashingPanel {
                                         let dispatch = self.dispatch.clone();
                                         let index = partition.index;
                                         let checked = self.selected_partitions.contains(&index);
+                                        let status =
+                                            self.progress.partition_status(&partition.name);
+                                        let (border_color, bg_color) = match status {
+                                            Some(PartitionStatus::Writing) => (
+                                                cx.theme().primary.opacity(0.65),
+                                                cx.theme().primary.opacity(0.10),
+                                            ),
+                                            Some(PartitionStatus::Verifying) => (
+                                                cx.theme().info.opacity(0.65),
+                                                cx.theme().info.opacity(0.10),
+                                            ),
+                                            Some(PartitionStatus::Done) => (
+                                                cx.theme().success.opacity(0.45),
+                                                cx.theme().success.opacity(0.08),
+                                            ),
+                                            Some(PartitionStatus::Failed) => (
+                                                cx.theme().danger.opacity(0.55),
+                                                cx.theme().danger.opacity(0.10),
+                                            ),
+                                            None if checked => (
+                                                cx.theme().primary.opacity(0.65),
+                                                cx.theme().primary.opacity(0.10),
+                                            ),
+                                            None => (cx.theme().border, cx.theme().background),
+                                        };
+                                        let badge = match status {
+                                            Some(PartitionStatus::Writing) => (
+                                                t!("flashing.partition.badge.writing"),
+                                                cx.theme().primary.opacity(0.16),
+                                                cx.theme().primary,
+                                                false,
+                                            ),
+                                            Some(PartitionStatus::Verifying) => (
+                                                t!("flashing.partition.badge.verifying"),
+                                                cx.theme().info.opacity(0.16),
+                                                cx.theme().info,
+                                                false,
+                                            ),
+                                            Some(PartitionStatus::Failed) => (
+                                                t!("flashing.partition.badge.failed"),
+                                                cx.theme().danger.opacity(0.16),
+                                                cx.theme().danger,
+                                                false,
+                                            ),
+                                            Some(PartitionStatus::Done) => (
+                                                SharedString::from(format!("#{:02}", index)),
+                                                cx.theme().success.opacity(0.16),
+                                                cx.theme().success,
+                                                true,
+                                            ),
+                                            None => (
+                                                SharedString::from(format!("#{:02}", index)),
+                                                if checked {
+                                                    cx.theme().primary.opacity(0.16)
+                                                } else {
+                                                    cx.theme().muted
+                                                },
+                                                if checked {
+                                                    cx.theme().primary
+                                                } else {
+                                                    cx.theme().muted_foreground
+                                                },
+                                                true,
+                                            ),
+                                        };
                                         Checkbox::new(SharedString::from(format!(
                                             "flashing-partition-{index}"
                                         )))
@@ -3039,16 +4216,8 @@ impl FlashingPanel {
                                         .py_2()
                                         .rounded_md()
                                         .border_1()
-                                        .border_color(if checked {
-                                            cx.theme().primary.opacity(0.65)
-                                        } else {
-                                            cx.theme().border
-                                        })
-                                        .bg(if checked {
-                                            cx.theme().primary.opacity(0.10)
-                                        } else {
-                                            cx.theme().background
-                                        })
+                                        .border_color(border_color)
+                                        .bg(bg_color)
                                         .when(configurable && !checked, |chip| {
                                             chip.hover(|style| {
                                                 style.border_color(cx.theme().primary.opacity(0.4))
@@ -3074,16 +4243,31 @@ impl FlashingPanel {
                                                 .justify_between()
                                                 .gap_2()
                                                 .child(
-                                                    div()
+                                                    h_flex()
                                                         .flex_1()
                                                         .min_w_0()
-                                                        .truncate()
-                                                        .text_color(if configurable {
-                                                            cx.theme().foreground
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        })
-                                                        .child(partition.name.clone()),
+                                                        .items_center()
+                                                        .gap_1p5()
+                                                        .when_some(
+                                                            partition_status_icon(status, cx),
+                                                            |row, icon| row.child(icon),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .flex_1()
+                                                                .min_w_0()
+                                                                .truncate()
+                                                                .text_color(
+                                                                    if configurable
+                                                                        || status.is_some()
+                                                                    {
+                                                                        cx.theme().foreground
+                                                                    } else {
+                                                                        cx.theme().muted_foreground
+                                                                    },
+                                                                )
+                                                                .child(partition.name.clone()),
+                                                        ),
                                                 )
                                                 .child(
                                                     div()
@@ -3091,21 +4275,15 @@ impl FlashingPanel {
                                                         .px_2()
                                                         .py_0p5()
                                                         .rounded_sm()
-                                                        .bg(if checked {
-                                                            cx.theme().primary.opacity(0.16)
-                                                        } else {
-                                                            cx.theme().muted
+                                                        .bg(badge.1)
+                                                        .when(badge.3, |el| {
+                                                            el.font_family(
+                                                                cx.theme().mono_font_family.clone(),
+                                                            )
                                                         })
-                                                        .font_family(
-                                                            cx.theme().mono_font_family.clone(),
-                                                        )
                                                         .text_xs()
-                                                        .text_color(if checked {
-                                                            cx.theme().primary
-                                                        } else {
-                                                            cx.theme().muted_foreground
-                                                        })
-                                                        .child(format!("#{:02}", index)),
+                                                        .text_color(badge.2)
+                                                        .child(badge.0),
                                                 ),
                                         )
                                     }))
@@ -3179,6 +4357,27 @@ impl FlashingPanel {
                             .text_color(cx.theme().muted_foreground)
                             .child(self.phase_hint()),
                     )
+                    .when_some(
+                        self.progress
+                            .single_device()
+                            .and_then(|d| d.storage_summary.clone()),
+                        |row, summary| {
+                            row.child(
+                                div()
+                                    .id("flashing-device-info")
+                                    .test_support()
+                                    .aria_label(summary.clone())
+                                    .ml_auto()
+                                    .px_2()
+                                    .py_0p5()
+                                    .rounded_full()
+                                    .bg(cx.theme().muted)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(summary),
+                            )
+                        },
+                    )
                     .child(
                         div()
                             .ml_auto()
@@ -3245,29 +4444,78 @@ impl FlashingPanel {
                             .value(percent.map_or(0., f32::from)),
                     ),
                 )
-                .children(
-                    self.progress
-                        .devices()
-                        .map(|(device, state)| self.device_info(*device, state, cx)),
-                )
+                .children(self.progress.devices().map(|(device, state)| {
+                    let stage_info = device_stage_text(state);
+                    let transfer = format_transfer_metrics(state);
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .flex_wrap()
+                        .gap_2()
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .flex_wrap()
+                                .gap_2()
+                                .child(self.device_info(*device, state, cx))
+                                .when_some(transfer, |row, metrics| {
+                                    row.child(
+                                        div()
+                                            .id("flashing-transfer-metrics")
+                                            .test_support()
+                                            .aria_label(metrics.clone())
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(metrics),
+                                    )
+                                }),
+                        )
+                        .when_some(stage_info, |row, (text, tone)| {
+                            row.child(
+                                div()
+                                    .id("flashing-progress-stage")
+                                    .test_support()
+                                    .aria_label(text.clone())
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_xs()
+                                    .font_weight(if matches!(tone, Tone::Normal | Tone::Danger) {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(match tone {
+                                        Tone::Danger => cx.theme().danger,
+                                        Tone::Normal => cx.theme().foreground,
+                                        _ => cx.theme().muted_foreground,
+                                    })
+                                    .child(text),
+                            )
+                        })
+                }))
             })
             .when_some(
                 self.progress
                     .stage()
-                    .filter(|_| device_count <= 1)
+                    .filter(|_| device_count == 0)
                     .map(str::to_string),
                 |card, stage| {
+                    let text = t!("flashing.stage", stage = stage);
                     card.child(
                         div()
+                            .id("flashing-progress-stage")
+                            .test_support()
+                            .aria_label(text.clone())
                             .text_xs()
                             .text_color(cx.theme().muted_foreground)
-                            .child(t!("flashing.stage", stage = stage)),
+                            .child(text),
                     )
                 },
             )
             .when(device_count > 1, |card| {
                 card.child(v_flex().gap_1p5().children(self.progress.devices().map(
                     |(device, state)| {
+                        let stage_info = device_stage_text(state);
                         h_flex()
                             .id(("flashing-device-progress", u64::from(*device)))
                             .test_support()
@@ -3304,11 +4552,15 @@ impl FlashingPanel {
                             .child(self.device_info(*device, state, cx))
                             .child(
                                 div()
-                                    .max_w_40()
+                                    .max_w_48()
                                     .truncate()
                                     .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .children(state.stage.clone()),
+                                    .text_color(match stage_info.as_ref().map(|(_, tone)| *tone) {
+                                        Some(Tone::Danger) => cx.theme().danger,
+                                        Some(Tone::Normal) => cx.theme().foreground,
+                                        _ => cx.theme().muted_foreground,
+                                    })
+                                    .children(stage_info.map(|(text, _)| text)),
                             )
                     },
                 )))
@@ -3882,6 +5134,18 @@ impl Render for FlashingPanel {
                                 .outline()
                                 .icon(CatalogIcon::FolderRoot),
                             )
+                            .child(
+                                self.command_button(
+                                    "flashing-native-key",
+                                    t!("flashing.key.button"),
+                                    FlashingCommand::OpenKeyManager,
+                                    false,
+                                )
+                                .xsmall()
+                                .outline()
+                                .icon(CatalogIcon::KeyRound)
+                                .tooltip(t!("flashing.key.button_tooltip")),
+                            )
                             .child(self.reset_layout_button()),
                     ),
             ))
@@ -3964,15 +5228,57 @@ impl Render for FlashingPanel {
                                                         .justify_between()
                                                         .gap_3()
                                                         .child(
-                                                            div()
-                                                                .id("flashing-firmware-label")
-                                                                .test_support()
-                                                                .text_xl()
-                                                                .font_weight(FontWeight::SEMIBOLD)
+                                                            h_flex()
+                                                                .items_center()
+                                                                .flex_wrap()
+                                                                .gap_2()
                                                                 .child(
-                                                                    firmware_name.unwrap_or_else(
-                                                                        || t!("flashing.firmware"),
-                                                                    ),
+                                                                    div()
+                                                                        .id("flashing-firmware-label")
+                                                                        .test_support()
+                                                                        .text_xl()
+                                                                        .font_weight(
+                                                                            FontWeight::SEMIBOLD,
+                                                                        )
+                                                                        .child(
+                                                                            firmware_name
+                                                                                .unwrap_or_else(
+                                                                                    || {
+                                                                                        t!(
+                                                                                            "flashing.firmware"
+                                                                                        )
+                                                                                    },
+                                                                                ),
+                                                                        ),
+                                                                )
+                                                                .when(
+                                                                    !self.phoenix
+                                                                        && self.firmware_encrypted,
+                                                                    |row| {
+                                                                        let label = t!(
+                                                                            "flashing.native.encrypted_badge"
+                                                                        );
+                                                                        row.child(
+                                                                            div()
+                                                                                .id("flashing-firmware-encrypted")
+                                                                                .test_support()
+                                                                                .aria_label(
+                                                                                    label.clone(),
+                                                                                )
+                                                                                .px_2()
+                                                                                .py_0p5()
+                                                                                .rounded_full()
+                                                                                .bg(cx
+                                                                                    .theme()
+                                                                                    .info
+                                                                                    .opacity(0.14))
+                                                                                .text_xs()
+                                                                                .text_color(
+                                                                                    cx.theme().info,
+                                                                                )
+                                                                                .child(label),
+                                                                        )
+                                                                    },
                                                                 ),
                                                         )
                                                         .when_some(created, |row, created| {
@@ -4075,7 +5381,7 @@ impl Render for FlashingPanel {
                                                     },
                                                 )
                                                 .child(div().h(px(1.)).bg(cx.theme().border))
-                                                .child(self.firmware_actions(recent_firmwares)),
+                                                .child(self.firmware_actions(recent_firmwares, cx)),
                                         )
                                         .child(
                                             div().flex_shrink_0().child(self.mode_card(cx)),
@@ -4103,6 +5409,252 @@ impl Render for FlashingPanel {
                         ),
                 ),
             )
+    }
+}
+
+fn forward_aw_event(
+    ports: &[shellrs_aw::Port],
+    port: &shellrs_aw::Port,
+    event: shellrs_aw::Event,
+    percentages: &mut [Option<u8>],
+    last_emit: &mut [Option<Instant>],
+    tx: &std::sync::mpsc::Sender<NativeWorkEvent>,
+) {
+    let Some(index) = ports.iter().position(|target| target == port) else {
+        return;
+    };
+    let device = index as u32 + 1;
+    let label = port_label(port);
+    let (text, tone) = match event {
+        shellrs_aw::Event::Stage(stage) => {
+            let text = native_stage(stage).to_string();
+            if stage == shellrs_aw::Stage::Verify {
+                let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::DeviceVerifying {
+                    device,
+                }));
+            } else if matches!(
+                stage,
+                shellrs_aw::Stage::WriteBoot | shellrs_aw::Stage::Reboot | shellrs_aw::Stage::Done
+            ) {
+                let _ = tx.send(NativeWorkEvent::Progress(
+                    ParsedLine::DevicePartitionsDone { device },
+                ));
+            }
+            let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::DeviceStage {
+                device,
+                stage: text.clone(),
+            }));
+            (text, Tone::Muted)
+        }
+        shellrs_aw::Event::DeviceInfo {
+            storage,
+            secure,
+            capacity,
+        } => {
+            let summary = format!("{storage} · {secure} · {}", format_bytes(capacity));
+            let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::DeviceInfo {
+                device,
+                summary,
+            }));
+            return;
+        }
+        shellrs_aw::Event::PartitionPlan(names) => {
+            let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::DevicePartitionPlan {
+                device,
+                total: names.len(),
+            }));
+            return;
+        }
+        shellrs_aw::Event::Partition(name) => {
+            let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::DevicePartition {
+                device,
+                partition: name.clone(),
+            }));
+            (name, Tone::Normal)
+        }
+        shellrs_aw::Event::Progress { written, total } => {
+            let percent = (written.saturating_mul(100) / total.max(1)).min(99) as u8;
+            let now = Instant::now();
+            let due = last_emit[index].is_none_or(|prev| {
+                now.saturating_duration_since(prev) >= Duration::from_millis(150)
+            });
+            if percentages[index] != Some(percent) || due || written >= total {
+                percentages[index] = Some(percent);
+                last_emit[index] = Some(now);
+                let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::ProgressBytes {
+                    device,
+                    written,
+                    total,
+                }));
+            }
+            return;
+        }
+        shellrs_aw::Event::Finished(success) => {
+            if success {
+                let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::Progress {
+                    device,
+                    percent: 100,
+                }));
+            }
+            let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::DeviceFinished {
+                device,
+                success,
+            }));
+            return;
+        }
+        shellrs_aw::Event::Info(text) => (text, Tone::Muted),
+        shellrs_aw::Event::Warning(text) => (text, Tone::Warning),
+        shellrs_aw::Event::Error(text) => (text, Tone::Danger),
+    };
+    let _ = tx.send(NativeWorkEvent::Log(
+        t!("flashing.native.log.device", port = label, text = text).to_string(),
+        tone,
+    ));
+}
+
+fn post_action_label(action: FlashPostAction) -> SharedString {
+    match action {
+        FlashPostAction::Reboot => t!("flashing.options.post_action.reboot"),
+        FlashPostAction::PowerOff => t!("flashing.options.post_action.poweroff"),
+        FlashPostAction::KeepInFes => t!("flashing.options.post_action.keep_in_fes"),
+    }
+}
+
+fn format_transfer_metrics(state: &DeviceProgress) -> Option<SharedString> {
+    if state.total_bytes == 0 || state.finished {
+        return None;
+    }
+    let mut parts = vec![
+        t!(
+            "flashing.transfer.metrics",
+            written = format_bytes(state.written_bytes),
+            total = format_bytes(state.total_bytes)
+        )
+        .to_string(),
+    ];
+    if let Some(speed) = state.speed_bps.filter(|&bps| bps > 0) {
+        parts.push(t!("flashing.transfer.speed", speed = format_bytes(speed)).to_string());
+    }
+    if let Some(eta) = state.eta() {
+        let secs = eta.as_secs();
+        parts.push(
+            t!(
+                "flashing.transfer.eta",
+                time = format!("{:02}:{:02}", secs / 60, secs % 60)
+            )
+            .to_string(),
+        );
+    }
+    Some(SharedString::from(parts.join(" · ")))
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let safe: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || "._-".contains(ch) {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if safe.is_empty() || safe == "." || safe == ".." {
+        "partition".into()
+    } else {
+        safe
+    }
+}
+
+fn unique_output_file(dir: &std::path::Path, stem: &str, ext: &str) -> PathBuf {
+    for suffix in 0usize..1000 {
+        let name = if suffix == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}_{}.{ext}", suffix + 1)
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{stem}.{ext}"))
+}
+
+fn device_stage_text(state: &DeviceProgress) -> Option<(SharedString, Tone)> {
+    if state.finished {
+        if !state.success
+            && let Some(part) = &state.failed_partition
+        {
+            return Some((
+                t!("flashing.partition.failed_at", partition = part),
+                Tone::Danger,
+            ));
+        }
+        return None;
+    }
+    if let Some(part) = &state.current_partition {
+        let current = state.completed_partitions.len() + 1;
+        let total = state.planned_partitions;
+        let text = match (state.verifying_partition, total > 0) {
+            (true, true) => t!(
+                "flashing.partition.verifying_of",
+                partition = part,
+                current = current.min(total),
+                total = total
+            ),
+            (true, false) => t!("flashing.partition.verifying", partition = part),
+            (false, true) => t!(
+                "flashing.partition.writing_of",
+                partition = part,
+                current = current.min(total),
+                total = total
+            ),
+            (false, false) => t!("flashing.partition.writing", partition = part),
+        };
+        return Some((text, Tone::Normal));
+    }
+    state
+        .stage
+        .as_deref()
+        .map(|stage| (t!("flashing.stage", stage = stage), Tone::Muted))
+}
+
+fn partition_status_icon(status: Option<PartitionStatus>, cx: &App) -> Option<AnyElement> {
+    match status? {
+        PartitionStatus::Writing | PartitionStatus::Verifying => {
+            Some(Spinner::new().xsmall().into_any_element())
+        }
+        PartitionStatus::Done => Some(
+            Icon::new(CatalogIcon::CircleCheck)
+                .xsmall()
+                .text_color(cx.theme().success)
+                .into_any_element(),
+        ),
+        PartitionStatus::Failed => Some(
+            Icon::new(CatalogIcon::CircleAlert)
+                .xsmall()
+                .text_color(cx.theme().danger)
+                .into_any_element(),
+        ),
+    }
+}
+
+fn partition_tile_aria(name: &str, status: Option<PartitionStatus>) -> SharedString {
+    match status {
+        Some(PartitionStatus::Writing) => {
+            format!("{name} · {}", t!("flashing.partition.badge.writing")).into()
+        }
+        Some(PartitionStatus::Verifying) => {
+            format!("{name} · {}", t!("flashing.partition.badge.verifying")).into()
+        }
+        Some(PartitionStatus::Done) => {
+            format!("{name} · {}", t!("flashing.device.state.success")).into()
+        }
+        Some(PartitionStatus::Failed) => {
+            format!("{name} · {}", t!("flashing.partition.badge.failed")).into()
+        }
+        None => SharedString::from(name.to_owned()),
     }
 }
 
@@ -4546,8 +6098,10 @@ mod tests {
                     partitions: vec![super::FirmwarePartition {
                         index: 1,
                         name: "ROOTFS".into(),
+                        ..Default::default()
                     }],
                     capabilities: super::FirmwareCapabilities::default(),
+                    encrypted: false,
                 },
                 cx,
             );
@@ -4617,8 +6171,10 @@ mod tests {
                     partitions: vec![super::FirmwarePartition {
                         index: 3,
                         name: "ROOTFS".into(),
+                        ..Default::default()
                     }],
                     capabilities: super::FirmwareCapabilities::default(),
+                    encrypted: false,
                 }))
                 .unwrap();
             panel.inspection_receiver = Some(receiver);
@@ -4735,6 +6291,7 @@ mod tests {
                         super::FirmwareInfo {
                             partitions: vec![],
                             capabilities: super::FirmwareCapabilities::default(),
+                            encrypted: false,
                         },
                         cx,
                     );
@@ -5409,10 +6966,12 @@ mod tests {
                 super::FirmwarePartition {
                     index: 1,
                     name: "BOOT".into(),
+                    ..Default::default()
                 },
                 super::FirmwarePartition {
                     index: 2,
                     name: "ROOTFS".into(),
+                    ..Default::default()
                 },
             ];
             panel.phase = Phase::Ready;
@@ -5564,6 +7123,7 @@ mod tests {
                 super::FirmwareInfo {
                     partitions: vec![],
                     capabilities: super::FirmwareCapabilities::default(),
+                    encrypted: false,
                 },
                 cx,
             );
@@ -5671,17 +7231,21 @@ mod tests {
                         super::FirmwarePartition {
                             index: 0,
                             name: "boot".into(),
+                            ..Default::default()
                         },
                         super::FirmwarePartition {
                             index: 1,
                             name: "rootfs".into(),
+                            ..Default::default()
                         },
                         super::FirmwarePartition {
                             index: 2,
                             name: "env".into(),
+                            ..Default::default()
                         },
                     ],
                     capabilities: super::FirmwareCapabilities::default(),
+                    encrypted: false,
                 },
                 cx,
             );
@@ -5729,13 +7293,16 @@ mod tests {
                         super::FirmwarePartition {
                             index: 0,
                             name: "boot".into(),
+                            ..Default::default()
                         },
                         super::FirmwarePartition {
                             index: 1,
                             name: "rootfs".into(),
+                            ..Default::default()
                         },
                     ],
                     capabilities: super::FirmwareCapabilities::default(),
+                    encrypted: false,
                 },
                 cx,
             );
@@ -5766,14 +7333,17 @@ mod tests {
                 super::FirmwarePartition {
                     index: 0,
                     name: "boot0".into(),
+                    ..Default::default()
                 },
                 super::FirmwarePartition {
                     index: 1,
                     name: "uboot".into(),
+                    ..Default::default()
                 },
                 super::FirmwarePartition {
                     index: 5,
                     name: "ROOTFS".into(),
+                    ..Default::default()
                 },
             ];
             panel.phase = Phase::Ready;
@@ -5820,6 +7390,7 @@ mod tests {
                 .map(|index| super::FirmwarePartition {
                     index,
                     name: format!("PART_{index:02}"),
+                    ..Default::default()
                 })
                 .collect();
             panel.phase = Phase::Ready;
@@ -5992,5 +7563,216 @@ mod tests {
         assert!(changed.contains("111111111111"));
         assert!(changed.contains("222222222222"));
         assert!(!changed.contains("Some("));
+    }
+
+    #[gpui_kit::test]
+    fn progress_card_and_partition_overview_reflect_live_partition_status(cx: &mut TestAppContext) {
+        use super::ParsedLine;
+        use gpui_kit::{component::Root, px, size, test::TestWindowExt as _};
+
+        cx.update(gpui_kit::component::init);
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.partition_mode = false;
+            panel.partitions = vec![
+                super::FirmwarePartition {
+                    index: 0,
+                    name: "boot".into(),
+                    size: Some(32 * 1024 * 1024),
+                    sparse: false,
+                },
+                super::FirmwarePartition {
+                    index: 1,
+                    name: "super".into(),
+                    size: Some(1024 * 1024 * 1024),
+                    sparse: true,
+                },
+                super::FirmwarePartition {
+                    index: 2,
+                    name: "recovery".into(),
+                    size: Some(64 * 1024 * 1024),
+                    sparse: false,
+                },
+            ];
+            panel.phase = Phase::Burning;
+            panel.progress.apply_at(
+                ParsedLine::DevicePartitionPlan {
+                    device: 1,
+                    total: 3,
+                },
+                Instant::now(),
+            );
+            panel.progress.apply_at(
+                ParsedLine::DevicePartition {
+                    device: 1,
+                    partition: "boot".into(),
+                },
+                Instant::now(),
+            );
+            panel.progress.apply_at(
+                ParsedLine::DevicePartition {
+                    device: 1,
+                    partition: "super".into(),
+                },
+                Instant::now(),
+            );
+            panel
+                .progress
+                .apply_at(ParsedLine::DeviceVerifying { device: 1 }, Instant::now());
+            panel.progress.apply_at(
+                ParsedLine::Progress {
+                    device: 1,
+                    percent: 58,
+                },
+                Instant::now(),
+            );
+            cx.notify();
+        });
+
+        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+            Root::new(panel.clone(), window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("flashing-progress-stage").label(),
+                Some("正在校验 super (2/3)")
+            );
+            assert_eq!(
+                window.find("flashing-partition-done-count").label(),
+                Some("已完成 1/3")
+            );
+            assert_eq!(
+                window.find(("flashing-overview-partition", 0u64)).label(),
+                Some("boot · 烧录成功")
+            );
+            assert_eq!(
+                window.find(("flashing-overview-partition", 1u64)).label(),
+                Some("super · 校验中")
+            );
+            assert_eq!(
+                window.find(("flashing-overview-partition", 2u64)).label(),
+                Some("recovery")
+            );
+        })
+        .unwrap();
+
+        panel.update(cx, |panel, cx| {
+            panel.progress.apply_at(
+                ParsedLine::DeviceFinished {
+                    device: 1,
+                    success: false,
+                },
+                Instant::now(),
+            );
+            panel.phase = Phase::Ready;
+            panel.last_result = Some(false);
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("flashing-progress-stage").label(),
+                Some("失败分区：super")
+            );
+            assert_eq!(
+                window.find(("flashing-overview-partition", 1u64)).label(),
+                Some("super · 失败")
+            );
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn native_options_transfer_metrics_and_manual_start_work(cx: &mut TestAppContext) {
+        use super::{FlashPostAction, ParsedLine};
+        use gpui_kit::{component::Root, px, size, test::TestWindowExt as _};
+
+        cx.update(gpui_kit::component::init);
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
+
+        panel.update(cx, |panel, cx| {
+            assert!(panel.verify);
+            assert!(panel.auto_flash);
+            assert_eq!(panel.post_action, FlashPostAction::Reboot);
+
+            panel.command(super::FlashingCommand::ToggleVerify, cx);
+            panel.command(
+                super::FlashingCommand::SetPostAction(FlashPostAction::PowerOff),
+                cx,
+            );
+            panel.command(super::FlashingCommand::ToggleAutoFlash, cx);
+            assert!(!panel.verify);
+            assert!(!panel.auto_flash);
+            assert_eq!(panel.post_action, FlashPostAction::PowerOff);
+        });
+        settings.read_with(cx, |store, _| {
+            assert_eq!(store.settings().flashing_verify, Some(false));
+            assert_eq!(store.settings().flashing_auto_flash, Some(false));
+            assert_eq!(
+                store.settings().flashing_post_action,
+                FlashPostAction::PowerOff
+            );
+        });
+
+        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+            Root::new(panel.clone(), window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.find("flashing-native-start").visible());
+            assert!(window.find("flashing-auto-flash").visible());
+            assert!(window.find("flashing-verify").visible());
+            assert!(window.find("flashing-post-action").visible());
+            assert!(window.find("flashing-native-more-tools").visible());
+        })
+        .unwrap();
+
+        let t0 = Instant::now();
+        panel.update(cx, |panel, cx| {
+            panel.phase = Phase::Burning;
+            panel.progress.apply_at(
+                ParsedLine::DeviceInfo {
+                    device: 1,
+                    summary: "eMMC · Normal · 14.56 GB".into(),
+                },
+                t0,
+            );
+            panel.progress.apply_at(
+                ParsedLine::ProgressBytes {
+                    device: 1,
+                    written: 10 * 1024 * 1024,
+                    total: 100 * 1024 * 1024,
+                },
+                t0,
+            );
+            panel.progress.apply_at(
+                ParsedLine::ProgressBytes {
+                    device: 1,
+                    written: 30 * 1024 * 1024,
+                    total: 100 * 1024 * 1024,
+                },
+                t0 + Duration::from_secs(2),
+            );
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("flashing-device-info").label(),
+                Some("eMMC · Normal · 14.56 GB")
+            );
+            let metrics = window
+                .find("flashing-transfer-metrics")
+                .label()
+                .unwrap_or_default()
+                .to_string();
+            assert!(metrics.contains("30.0 MB / 100.0 MB"), "{metrics}");
+            assert!(metrics.contains("MB/s"), "{metrics}");
+            assert!(metrics.contains("约剩"), "{metrics}");
+        })
+        .unwrap();
     }
 }

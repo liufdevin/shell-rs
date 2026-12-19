@@ -175,38 +175,53 @@ pub(super) fn inspect_firmware(
     std::thread::spawn(move || {
         let _completion = RunCompletion(finished);
         let result = match tool_dir {
-            Some(directory) => read_partitions(&directory, &firmware, &stop),
+            Some(directory) => {
+                read_partitions(&directory, &firmware, &stop).map(|partitions| (partitions, false))
+            }
             None => native_partitions(&firmware),
         }
-        .map(|partitions| FirmwareInfo {
+        .map(|(partitions, encrypted)| FirmwareInfo {
             partitions,
             capabilities: read_capabilities(&firmware),
+            encrypted,
         });
         let _ = sender.send(result);
     });
     (run, receiver)
 }
 
-fn native_partitions(path: &Path) -> Result<Vec<FirmwarePartition>, String> {
+fn native_partitions(path: &Path) -> Result<(Vec<FirmwarePartition>, bool), String> {
     let image = shellrs_aw::Firmware::open(path)?;
     let issues = image.verify();
     if !issues.is_empty() {
         return Err(issues.join("; "));
     }
-    Ok(image
+    let encrypted = image.is_encrypted();
+    let partitions = image
         .partitions()?
         .into_iter()
         .filter(|part| part.entry.is_some())
-        .map(|part| FirmwarePartition {
-            index: part.index,
-            name: part.name,
+        .map(|part| {
+            let sparse = part.entry.as_ref().is_some_and(|entry| entry.sparse);
+            let size = part
+                .expanded_size
+                .or_else(|| part.entry.as_ref().map(|entry| entry.original))
+                .or((part.size > 0).then_some(part.size));
+            FirmwarePartition {
+                index: part.index,
+                name: part.name,
+                size,
+                sparse,
+            }
         })
-        .collect())
+        .collect();
+    Ok((partitions, encrypted))
 }
 
 pub(super) struct FirmwareInfo {
     pub partitions: Vec<FirmwarePartition>,
     pub capabilities: FirmwareCapabilities,
+    pub encrypted: bool,
 }
 
 fn read_partitions(

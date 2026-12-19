@@ -5,10 +5,12 @@ use std::{
 
 pub(super) const MAX_DEVICES: u32 = 8;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FirmwarePartition {
     pub index: u32,
     pub name: String,
+    pub size: Option<u64>,
+    pub sparse: bool,
 }
 
 pub(super) fn parse_partitions(output: &str) -> Result<Vec<FirmwarePartition>, String> {
@@ -36,6 +38,8 @@ pub(super) fn parse_partitions(output: &str) -> Result<Vec<FirmwarePartition>, S
         partitions.push(FirmwarePartition {
             index,
             name: name.to_string(),
+            size: None,
+            sparse: false,
         });
     }
     Ok(partitions)
@@ -70,11 +74,56 @@ impl EraseMode {
     }
 }
 
+/// Action taken on the device after native AW flashing completes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashPostAction {
+    #[default]
+    Reboot,
+    PowerOff,
+    KeepInFes,
+}
+
+impl FlashPostAction {
+    pub const ALL: [FlashPostAction; 3] = [
+        FlashPostAction::Reboot,
+        FlashPostAction::PowerOff,
+        FlashPostAction::KeepInFes,
+    ];
+
+    pub fn to_aw(self) -> shellrs_aw::PostAction {
+        match self {
+            Self::Reboot => shellrs_aw::PostAction::Reboot,
+            Self::PowerOff => shellrs_aw::PostAction::PowerOff,
+            Self::KeepInFes => shellrs_aw::PostAction::KeepInFes,
+        }
+    }
+}
+
+/// Status of an individual partition during a flashing run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PartitionStatus {
+    Writing,
+    Verifying,
+    Done,
+    Failed,
+}
+
 /// One device's progress in the current run.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct DeviceProgress {
     pub percent: u8,
+    pub written_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: Option<u64>,
+    pub transfer_started_at: Option<Instant>,
+    pub storage_summary: Option<String>,
     pub stage: Option<String>,
+    pub current_partition: Option<String>,
+    pub verifying_partition: bool,
+    pub completed_partitions: Vec<String>,
+    pub failed_partition: Option<String>,
+    pub planned_partitions: usize,
     pub finished: bool,
     pub success: bool,
     pub interrupted: bool,
@@ -90,6 +139,56 @@ impl DeviceProgress {
                 .saturating_duration_since(started)
         })
     }
+
+    pub fn eta(&self) -> Option<Duration> {
+        if self.finished || self.total_bytes == 0 || self.written_bytes >= self.total_bytes {
+            return None;
+        }
+        let speed = self.speed_bps.filter(|&bps| bps > 0)?;
+        let remaining = self.total_bytes.saturating_sub(self.written_bytes);
+        Some(Duration::from_secs(remaining.div_ceil(speed)))
+    }
+
+    pub fn partition_status(&self, name: &str) -> Option<PartitionStatus> {
+        if self
+            .failed_partition
+            .as_deref()
+            .is_some_and(|part| part.eq_ignore_ascii_case(name))
+        {
+            return Some(PartitionStatus::Failed);
+        }
+        if self
+            .current_partition
+            .as_deref()
+            .is_some_and(|part| part.eq_ignore_ascii_case(name))
+        {
+            return Some(if self.verifying_partition {
+                PartitionStatus::Verifying
+            } else {
+                PartitionStatus::Writing
+            });
+        }
+        if self
+            .completed_partitions
+            .iter()
+            .any(|part| part.eq_ignore_ascii_case(name))
+        {
+            return Some(PartitionStatus::Done);
+        }
+        None
+    }
+
+    fn complete_current_partition(&mut self) {
+        if let Some(previous) = self.current_partition.take()
+            && !self
+                .completed_partitions
+                .iter()
+                .any(|part| part.eq_ignore_ascii_case(&previous))
+        {
+            self.completed_partitions.push(previous);
+        }
+        self.verifying_partition = false;
+    }
 }
 
 /// What one line of PhoenixConsole's output means to the page.
@@ -98,13 +197,51 @@ pub enum ParsedLine {
     Listening,
     NoDeviceTimeout,
     DeviceDetected,
-    DeviceStarted { device: u32 },
-    Progress { device: u32, percent: u8 },
+    DeviceStarted {
+        device: u32,
+    },
+    Progress {
+        device: u32,
+        percent: u8,
+    },
+    ProgressBytes {
+        device: u32,
+        written: u64,
+        total: u64,
+    },
+    DeviceInfo {
+        device: u32,
+        summary: String,
+    },
     Stage(String),
-    DeviceStage { device: u32, stage: String },
-    DeviceMissing { device: u32 },
-    DeviceFinished { device: u32, success: bool },
-    RunFinished { success: bool },
+    DeviceStage {
+        device: u32,
+        stage: String,
+    },
+    DevicePartitionPlan {
+        device: u32,
+        total: usize,
+    },
+    DevicePartition {
+        device: u32,
+        partition: String,
+    },
+    DeviceVerifying {
+        device: u32,
+    },
+    DevicePartitionsDone {
+        device: u32,
+    },
+    DeviceMissing {
+        device: u32,
+    },
+    DeviceFinished {
+        device: u32,
+        success: bool,
+    },
+    RunFinished {
+        success: bool,
+    },
     Other,
 }
 
@@ -224,8 +361,14 @@ impl FlashProgress {
         match parsed {
             ParsedLine::DeviceStarted { device } => *device <= MAX_DEVICES,
             ParsedLine::Progress { device, .. }
+            | ParsedLine::ProgressBytes { device, .. }
+            | ParsedLine::DeviceInfo { device, .. }
             | ParsedLine::DeviceFinished { device, .. }
-            | ParsedLine::DeviceStage { device, .. } => {
+            | ParsedLine::DeviceStage { device, .. }
+            | ParsedLine::DevicePartitionPlan { device, .. }
+            | ParsedLine::DevicePartition { device, .. }
+            | ParsedLine::DeviceVerifying { device }
+            | ParsedLine::DevicePartitionsDone { device } => {
                 *device <= MAX_DEVICES
                     && self.devices.get(device).is_none_or(|state| !state.finished)
             }
@@ -257,6 +400,29 @@ impl FlashProgress {
                     entry.percent = entry.percent.max(percent.min(100));
                 }
             }
+            ParsedLine::ProgressBytes {
+                device,
+                written,
+                total,
+            } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    let started = *entry.transfer_started_at.get_or_insert(at);
+                    entry.written_bytes = entry.written_bytes.max(written);
+                    entry.total_bytes = total;
+                    if let Some(pct) = written.saturating_mul(100).checked_div(total) {
+                        entry.percent = entry.percent.max(pct.min(99) as u8);
+                    }
+                    let elapsed = at.saturating_duration_since(started).as_secs_f64();
+                    if elapsed >= 0.25 && entry.written_bytes > 0 {
+                        entry.speed_bps = Some((entry.written_bytes as f64 / elapsed) as u64);
+                    }
+                }
+            }
+            ParsedLine::DeviceInfo { device, summary } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    entry.storage_summary = Some(summary);
+                }
+            }
             ParsedLine::Stage(stage) => {
                 self.stage = Some(stage.clone());
                 if self
@@ -275,13 +441,48 @@ impl FlashProgress {
                     entry.stage = Some(stage);
                 }
             }
+            ParsedLine::DevicePartitionPlan { device, total } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    entry.planned_partitions = total;
+                }
+            }
+            ParsedLine::DevicePartition { device, partition } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    if entry
+                        .current_partition
+                        .as_deref()
+                        .is_none_or(|current| !current.eq_ignore_ascii_case(&partition))
+                    {
+                        entry.complete_current_partition();
+                    }
+                    entry.current_partition = Some(partition.clone());
+                    entry.verifying_partition = false;
+                    entry.stage = Some(partition);
+                }
+            }
+            ParsedLine::DeviceVerifying { device } => {
+                if let Some(entry) = self.active_entry(device, at)
+                    && entry.current_partition.is_some()
+                {
+                    entry.verifying_partition = true;
+                }
+            }
+            ParsedLine::DevicePartitionsDone { device } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    entry.complete_current_partition();
+                }
+            }
             ParsedLine::DeviceFinished { device, success } => {
                 if let Some(entry) = self.active_entry(device, at) {
                     entry.finished = true;
                     entry.success = success;
                     entry.finished_at = Some(at);
                     if success {
+                        entry.complete_current_partition();
                         entry.percent = 100;
+                    } else {
+                        entry.failed_partition = entry.current_partition.take();
+                        entry.verifying_partition = false;
                     }
                 }
             }
@@ -324,6 +525,8 @@ impl FlashProgress {
             state.finished = true;
             state.success = false;
             state.interrupted = true;
+            state.current_partition = None;
+            state.verifying_partition = false;
             state.finished_at = Some(at);
         }
     }
@@ -332,12 +535,31 @@ impl FlashProgress {
         self.devices.iter()
     }
 
+    pub fn single_device(&self) -> Option<&DeviceProgress> {
+        (self.devices.len() == 1)
+            .then(|| self.devices.values().next())
+            .flatten()
+    }
+
+    pub fn partition_status(&self, name: &str) -> Option<PartitionStatus> {
+        self.single_device()
+            .and_then(|device| device.partition_status(name))
+    }
+
+    pub fn single_device_partition_counts(&self) -> Option<(usize, usize)> {
+        self.single_device()
+            .filter(|device| device.planned_partitions > 0)
+            .map(|device| (device.completed_partitions.len(), device.planned_partitions))
+    }
+
     pub fn is_empty(&self) -> bool {
         self.devices.is_empty()
     }
 
     pub fn stage(&self) -> Option<&str> {
-        self.stage.as_deref()
+        self.single_device()
+            .and_then(|device| device.stage.as_deref())
+            .or(self.stage.as_deref())
     }
 
     pub fn completion(&self, _exit_code: Option<i32>, timed_out: bool) -> Completion {
@@ -721,5 +943,76 @@ mod tests {
         progress.apply(parse_line("device [8] progress = 12%"));
         assert_eq!(progress.devices().count(), 8);
         assert!(!progress.devices.contains_key(&8));
+    }
+
+    #[test]
+    fn per_partition_progress_tracks_writing_verifying_done_and_failure() {
+        use super::PartitionStatus;
+        let mut progress = FlashProgress::default();
+        progress.apply(ParsedLine::DeviceStage {
+            device: 1,
+            stage: "正在初始化 DRAM".into(),
+        });
+        assert_eq!(progress.stage(), Some("正在初始化 DRAM"));
+        assert_eq!(progress.partition_status("boot"), None);
+
+        progress.apply(ParsedLine::DevicePartitionPlan {
+            device: 1,
+            total: 2,
+        });
+        progress.apply(ParsedLine::DevicePartition {
+            device: 1,
+            partition: "boot".into(),
+        });
+        assert_eq!(
+            progress.partition_status("BOOT"),
+            Some(PartitionStatus::Writing)
+        );
+        assert_eq!(progress.single_device_partition_counts(), Some((0, 2)));
+
+        progress.apply(ParsedLine::DeviceVerifying { device: 1 });
+        assert_eq!(
+            progress.partition_status("boot"),
+            Some(PartitionStatus::Verifying)
+        );
+
+        progress.apply(ParsedLine::DevicePartition {
+            device: 1,
+            partition: "super".into(),
+        });
+        assert_eq!(
+            progress.partition_status("boot"),
+            Some(PartitionStatus::Done)
+        );
+        assert_eq!(
+            progress.partition_status("super"),
+            Some(PartitionStatus::Writing)
+        );
+        assert_eq!(progress.single_device_partition_counts(), Some((1, 2)));
+
+        progress.apply(ParsedLine::DevicePartitionsDone { device: 1 });
+        assert_eq!(
+            progress.partition_status("super"),
+            Some(PartitionStatus::Done)
+        );
+        assert_eq!(progress.single_device_partition_counts(), Some((2, 2)));
+
+        let mut failed = FlashProgress::default();
+        failed.apply(ParsedLine::DevicePartitionPlan {
+            device: 1,
+            total: 2,
+        });
+        failed.apply(ParsedLine::DevicePartition {
+            device: 1,
+            partition: "boot".into(),
+        });
+        failed.apply(ParsedLine::DeviceFinished {
+            device: 1,
+            success: false,
+        });
+        assert_eq!(
+            failed.partition_status("boot"),
+            Some(PartitionStatus::Failed)
+        );
     }
 }

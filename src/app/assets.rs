@@ -111,7 +111,9 @@ icon_assets!(
         Wifi,
         Cloud,
         Database,
-        Wrench
+        Wrench,
+        PackageOpen,
+        FileDiff
     ]
 );
 

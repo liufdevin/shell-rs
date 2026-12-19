@@ -4,6 +4,8 @@ mod console;
 mod device_monitor;
 mod driver;
 mod firmware;
+mod key_dialog;
+mod key_store;
 mod mark;
 mod model;
 mod panel;
@@ -15,9 +17,15 @@ mod tool_conflict;
 use std::sync::Arc;
 
 pub use driver::{DriverCheck, DriverReport};
+pub use key_dialog::open_key_manager_dialog;
+pub use key_store::{
+    KeyChannel, KeyProbeReport, KeyService, KeyStatus, KeyTarget, KeyWriteResult, KeyWriteSource,
+    SerialHostHint, SharedKeyService, SshHostCandidate, SystemKeyService, TargetSpec,
+    is_write_unlocked, verify_and_unlock_write,
+};
 pub(crate) use mark::FlashingMark;
-pub use model::EraseMode;
 use model::{Completion, FlashProgress, ParsedLine, Phase, parse_line};
+pub use model::{EraseMode, FlashPostAction};
 pub use panel::{FlashingCommand, FlashingPanel, FlashingPanelEvent};
 pub use process::AdbDeviceCandidate;
 use process::{Run, RunEvent, start_wait, tool_dir};

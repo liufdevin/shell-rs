@@ -1,8 +1,14 @@
+mod crypto;
 mod flash;
 mod image;
+pub mod secure_storage;
 mod sparse;
 #[cfg(windows)]
 mod usb;
 
-pub use flash::{Event, Mode, Options, Port, PostAction, Stage, run, run_many, scan};
-pub use image::{Entry, Firmware, Partition, PartitionChange};
+pub use flash::{
+    Event, Mode, Options, Port, PostAction, RawOptions, Stage, run, run_many, run_raw_many, scan,
+};
+pub use image::{
+    ConvertSummary, ConvertTarget, Entry, Firmware, Partition, PartitionChange, RepackSummary,
+};

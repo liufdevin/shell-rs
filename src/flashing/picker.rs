@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use gpui_kit::{App, Task};
+use gpui_kit::{App, SharedString, Task};
 
 use crate::i18n::t;
 
@@ -11,8 +11,8 @@ pub(super) fn choose_firmware(
     #[cfg(all(windows, not(test)))]
     {
         let title = t!("flashing.choose").to_string();
-        let filter = t!("flashing.image_filter").to_string();
-        cx.spawn(async move |_| pick_image(&title, &filter, initial.as_deref()))
+        let filter = format!("{}\0*.img\0\0", t!("flashing.image_filter"));
+        cx.spawn(async move |_| pick_image(&title, &filter, "img", initial.as_deref()))
     }
     #[cfg(any(not(windows), test))]
     {
@@ -22,6 +22,40 @@ pub(super) fn choose_firmware(
             directories: false,
             multiple: false,
             prompt: Some(t!("flashing.choose")),
+        });
+        cx.spawn(async move |_| {
+            picked
+                .await
+                .map_err(|error| error.to_string())?
+                .map(|paths| paths.and_then(|paths| paths.into_iter().next()))
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+pub(super) fn choose_any_image(
+    title: SharedString,
+    initial: Option<PathBuf>,
+    cx: &mut App,
+) -> Task<Result<Option<PathBuf>, String>> {
+    #[cfg(all(windows, not(test)))]
+    {
+        let title = title.to_string();
+        let filter = format!(
+            "{}\0*.img;*.bin;*.fex;*.raw\0{}\0*.*\0\0",
+            t!("flashing.raw_image_filter"),
+            t!("flashing.all_files_filter")
+        );
+        cx.spawn(async move |_| pick_image(&title, &filter, "img", initial.as_deref()))
+    }
+    #[cfg(any(not(windows), test))]
+    {
+        let _ = initial;
+        let picked = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(title),
         });
         cx.spawn(async move |_| {
             picked
@@ -190,6 +224,7 @@ mod filename_scroll_fix {
 fn pick_image(
     title: &str,
     filter: &str,
+    default_ext: &str,
     initial: Option<&std::path::Path>,
 ) -> Result<Option<PathBuf>, String> {
     use std::ffi::OsString;
@@ -203,8 +238,8 @@ fn pick_image(
     };
 
     let title: Vec<_> = title.encode_utf16().chain([0]).collect();
-    let filter: Vec<_> = format!("{filter}\0*.img\0\0").encode_utf16().collect();
-    let extension: Vec<_> = "img\0".encode_utf16().collect();
+    let filter: Vec<_> = filter.encode_utf16().collect();
+    let extension: Vec<_> = format!("{default_ext}\0").encode_utf16().collect();
     let initial_dir: Option<Vec<u16>> =
         initial_directory(initial).map(|dir| dir.as_os_str().encode_wide().chain([0]).collect());
     let initial_name: Option<Vec<u16>> =

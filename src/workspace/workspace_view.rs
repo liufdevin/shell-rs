@@ -224,6 +224,8 @@ pub struct Workspace {
     /// Native USB port discovery. Production uses the real driver; tests
     /// stay offline unless they inject a scanner.
     flashing_scanner: Option<crate::flashing::NativeScanner>,
+    ssh_connector: Option<crate::ssh::SshConnector>,
+    flashing_key_service: Option<crate::flashing::SharedKeyService>,
     pub(super) rk_flashing_tab: Option<Entity<crate::rk_flashing::RkFlashingPanel>>,
     serial_assistant_tab: Option<Entity<SerialAssistantPanel>>,
     serial_command_editor: Option<Entity<SerialCommandEditorPanel>>,
@@ -366,6 +368,7 @@ impl Workspace {
             CommandHistory::shared(crate::app::data_dir().join("command-history.json"));
         this.sync_command_candidates(cx);
         this.flashing_scanner = Some(crate::flashing::system_scanner());
+        this.ssh_connector = Some(connector.clone());
         this.ssh_dir = dirs::home_dir().map(|home| home.join(".ssh"));
         this.administrator_launcher = Some(Arc::new(
             super::local_terminal_window::SystemAdministratorTerminalLauncher,
@@ -993,6 +996,8 @@ impl Workspace {
             settings_tab: None,
             flashing_tab: None,
             flashing_scanner: None,
+            ssh_connector: None,
+            flashing_key_service: None,
             rk_flashing_tab: None,
             serial_assistant_tab: None,
             serial_command_editor: None,
@@ -1400,6 +1405,11 @@ impl Workspace {
 
     pub fn updater(&self) -> &Entity<Updater> {
         &self.updater
+    }
+
+    /// Inject a custom key management backend for UI integration tests.
+    pub fn set_flashing_key_service(&mut self, service: crate::flashing::SharedKeyService) {
+        self.flashing_key_service = Some(service);
     }
 
     pub fn sync(&self) -> &Entity<SyncService> {
@@ -2632,6 +2642,46 @@ impl Workspace {
                                     )
                             });
                         }
+                    }
+                    FlashingPanelEvent::OpenKeyManager => {
+                        let (ssh_hosts, serial_hints) = {
+                            let store = this.store.read(cx);
+                            let mut ssh_hosts = Vec::new();
+                            let mut serial_hints = Vec::new();
+                            for host in store.hosts() {
+                                if host.is_ssh()
+                                    && let Some(login) = store.login(host.id)
+                                {
+                                    ssh_hosts.push(crate::flashing::SshHostCandidate {
+                                        id: host.id,
+                                        name: host.name.to_string(),
+                                        endpoint: host.endpoint(),
+                                        login,
+                                    });
+                                } else if let crate::host::Protocol::Serial(settings) =
+                                    &host.protocol
+                                {
+                                    serial_hints.push(crate::flashing::SerialHostHint {
+                                        name: host.name.to_string(),
+                                        device: host.address.to_string(),
+                                        baud: settings.baud,
+                                    });
+                                }
+                            }
+                            (ssh_hosts, serial_hints)
+                        };
+                        let service = this.flashing_key_service.clone().unwrap_or_else(|| {
+                            Arc::new(crate::flashing::SystemKeyService::new(
+                                this.ssh_connector.clone(),
+                            ))
+                        });
+                        crate::flashing::open_key_manager_dialog(
+                            service,
+                            ssh_hosts,
+                            serial_hints,
+                            window,
+                            cx,
+                        );
                     }
                 }
                 cx.notify();

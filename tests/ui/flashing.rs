@@ -307,6 +307,7 @@ fn firmware_toolbar_keeps_actions_inside_the_panel(cx: &mut TestAppContext) {
             let panel = window.find("flashing").bounds();
             for action in [
                 "flashing-native-adb",
+                "flashing-native-key",
                 "flashing-native-inspect",
                 "flashing-native-extract",
                 "flashing-native-compare",
@@ -717,4 +718,296 @@ async fn native_mode_supports_full_erase_udisk_zero_size_adb_and_repeated_extrac
     })
     .await;
     assert_eq!(std::fs::read(&second_out).unwrap(), b"ROOTFS_IMG");
+}
+
+#[gpui_kit::test]
+async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_once_per_session(
+    cx: &mut TestAppContext,
+) {
+    use shellrs::flashing::{
+        KeyChannel, KeyProbeReport, KeyService, KeyStatus, KeyTarget, KeyWriteResult,
+        KeyWriteSource, SerialHostHint, SshHostCandidate, TargetSpec,
+    };
+    use std::sync::{Arc, Mutex};
+
+    struct FakeKeyService {
+        stored_key: Mutex<Option<String>>,
+        last_platform: Mutex<Option<String>>,
+    }
+
+    impl KeyService for FakeKeyService {
+        fn discover(
+            &self,
+            channel: KeyChannel,
+            ssh_hosts: &[SshHostCandidate],
+            _serial_hints: &[SerialHostHint],
+        ) -> Result<Vec<KeyTarget>, String> {
+            match channel {
+                KeyChannel::Adb => Ok(vec![
+                    KeyTarget {
+                        id: "adb:rk-01".into(),
+                        channel: KeyChannel::Adb,
+                        label: "RK3588 (rk-01)".into(),
+                        detail: "USB ADB · rk3588".into(),
+                        allwinner_hint: Some(false),
+                        spec: TargetSpec::Adb {
+                            serial: "rk-01".into(),
+                        },
+                    },
+                    KeyTarget {
+                        id: "adb:aw-01".into(),
+                        channel: KeyChannel::Adb,
+                        label: "Custom Board (aw-01)".into(),
+                        detail: "USB ADB · sun50iw10p1".into(),
+                        allwinner_hint: Some(true),
+                        spec: TargetSpec::Adb {
+                            serial: "aw-01".into(),
+                        },
+                    },
+                ]),
+                KeyChannel::Serial => Ok(vec![KeyTarget {
+                    id: "serial:COM3".into(),
+                    channel: KeyChannel::Serial,
+                    label: "COM3".into(),
+                    detail: "串口 · 115200 bps".into(),
+                    allwinner_hint: None,
+                    spec: TargetSpec::Serial {
+                        port: "COM3".into(),
+                        baud: 115_200,
+                    },
+                }]),
+                KeyChannel::Ssh => Ok(ssh_hosts
+                    .iter()
+                    .map(|h| KeyTarget {
+                        id: format!("ssh:{}", h.id.0),
+                        channel: KeyChannel::Ssh,
+                        label: format!("{} ({})", h.name, h.endpoint),
+                        detail: "SSH 主机".into(),
+                        allwinner_hint: None,
+                        spec: TargetSpec::Ssh {
+                            host_id: h.id,
+                            login: Box::new(h.login.clone()),
+                        },
+                    })
+                    .collect()),
+            }
+        }
+
+        fn probe(&self, target: &KeyTarget) -> Result<KeyProbeReport, String> {
+            if target.id == "adb:rk-01" {
+                return Ok(KeyProbeReport {
+                    target_label: target.label.clone(),
+                    channel: target.channel,
+                    is_allwinner: false,
+                    model: Some("RK3588".into()),
+                    hardware: Some("rk30board".into()),
+                    board_platform: Some("rk3588".into()),
+                    compatible: Some("rockchip,rk3588".into()),
+                    sys_info: shellrs_aw::secure_storage::SunxiSysInfo::default(),
+                    emmc_device: None,
+                    emmc_layout_ok: false,
+                    emmc_error: Some("目标设备不是全志平台，已禁止秘钥写入。".into()),
+                    existing_items: Vec::new(),
+                    key_status: KeyStatus::Unavailable("非全志设备".into()),
+                });
+            }
+            let current = self.stored_key.lock().unwrap().clone();
+            let status = match current {
+                Some(key) if shellrs_aw::secure_storage::is_invalid_key_placeholder(&key) => {
+                    KeyStatus::Invalid {
+                        value: key,
+                        slot_index: 1,
+                        write_protected: false,
+                    }
+                }
+                Some(key) => KeyStatus::Present {
+                    key,
+                    slot_index: 1,
+                    write_protected: false,
+                },
+                None => KeyStatus::Absent,
+            };
+            Ok(KeyProbeReport {
+                target_label: target.label.clone(),
+                channel: target.channel,
+                is_allwinner: true,
+                model: Some("Custom Board".into()),
+                hardware: Some("sun50iw10p1".into()),
+                board_platform: Some("ceres".into()),
+                compatible: Some("allwinner,sun50i-a133".into()),
+                sys_info: shellrs_aw::secure_storage::parse_sys_info(
+                    "sunxi_platform : sun50iw10\nsunxi_chipid : 0102030405060708a1b2c3d411223344\n",
+                ),
+                emmc_device: Some("/dev/block/mmcblk0".into()),
+                emmc_layout_ok: true,
+                emmc_error: None,
+                existing_items: if matches!(
+                    status,
+                    KeyStatus::Present { .. } | KeyStatus::Invalid { .. }
+                ) {
+                    vec!["szbaijie_key".into()]
+                } else {
+                    Vec::new()
+                },
+                key_status: status,
+            })
+        }
+
+        fn write(
+            &self,
+            target: &KeyTarget,
+            source: &KeyWriteSource,
+        ) -> Result<KeyWriteResult, String> {
+            let key = match source {
+                KeyWriteSource::Manual(k) => k.clone(),
+                KeyWriteSource::AutoFetch { platform_override } => {
+                    *self.last_platform.lock().unwrap() = platform_override.clone();
+                    "k".repeat(136)
+                }
+            };
+            *self.stored_key.lock().unwrap() = Some(key.clone());
+            let report = self.probe(target)?;
+            Ok(KeyWriteResult {
+                written_key: key,
+                report,
+            })
+        }
+    }
+
+    let (handle, workspace) = open_workspace(cx);
+    enable_flashing(cx, &workspace);
+    let fake_service = Arc::new(FakeKeyService {
+        stored_key: Mutex::new(Some("faile".into())),
+        last_platform: Mutex::new(None),
+    });
+    workspace.update(cx, |workspace, _| {
+        workspace.set_flashing_key_service(fake_service.clone());
+    });
+
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenFlashing), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-native-key", cx);
+    });
+
+    // Wait for ADB target discovery; Allwinner board should be auto-preferred.
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-target-adb:aw-01").is_some()
+    })
+    .await;
+
+    // Reading/probing works without entering any password!
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("flashing-key-password").is_some());
+        window.click("flashing-key-probe", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-report").is_some()
+    })
+    .await;
+
+    // Switching to Serial and SSH channels works cleanly.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-channel-serial", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-target-serial:COM3").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-channel-ssh", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-target-ssh:1").is_some()
+    })
+    .await;
+
+    // Back to ADB: check non-Allwinner device blocks writing after unlock.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-channel-adb", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-target-adb:rk-01").is_some()
+    })
+    .await;
+
+    // Wrong password stays locked.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-password", cx);
+        window.input("wrongpass", cx);
+        window.click("flashing-key-unlock", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("flashing-key-password-error").is_some());
+        assert!(window.try_find("flashing-key-write").is_none());
+    });
+
+    // Correct password unlocks writing for the session.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-password", cx);
+        window.input("160818szbaijie", cx);
+        window.click("flashing-key-unlock", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("flashing-key-write").is_some());
+    });
+
+    // Non-Allwinner device must keep write button disabled even when unlocked.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-target-adb:rk-01", cx);
+        window.click("flashing-key-probe", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-report").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("flashing-key-write").disabled(), Some(true));
+    });
+
+    // Select Allwinner device with "faile" stored and sun50iw10 (no auto platform):
+    // must show invalid-key warning and require explicit/custom platform before writing.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-target-adb:aw-01", cx);
+        window.click("flashing-key-probe", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-invalid").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("flashing-key-value").is_none());
+        // Platform was not auto-detected ("sun50iw10"), so write stays disabled until specified.
+        assert_eq!(window.find("flashing-key-write").disabled(), Some(true));
+        window.click("flashing-key-preset-a133", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_ne!(window.find("flashing-key-write").disabled(), Some(true));
+        window.click("flashing-key-write", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-value").is_some()
+    })
+    .await;
+    assert_eq!(
+        fake_service.last_platform.lock().unwrap().as_deref(),
+        Some("a133")
+    );
+    assert_eq!(
+        fake_service.stored_key.lock().unwrap().as_deref(),
+        Some("k".repeat(136).as_str())
+    );
+
+    // Close and reopen dialog: write remains unlocked for the rest of the session.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-close", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-native-key", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("flashing-key-password").is_none());
+        assert!(window.try_find("flashing-key-write").is_some());
+    });
 }
