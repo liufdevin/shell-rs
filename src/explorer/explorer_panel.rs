@@ -172,7 +172,10 @@ impl ExplorerPanel {
         };
         let sidebar = matches!(
             route,
-            SftpRoute::Terminal(_) | SftpRoute::NetworkSidebar | SftpRoute::ExternalSidebar(_)
+            SftpRoute::Terminal(_)
+                | SftpRoute::BoardSidebar(_)
+                | SftpRoute::NetworkSidebar
+                | SftpRoute::ExternalSidebar(_)
         );
         let home = if sidebar {
             local_provider.downloads()
@@ -208,7 +211,10 @@ impl ExplorerPanel {
             pane.set_archiving(
                 matches!(
                     route,
-                    SftpRoute::Login | SftpRoute::NetworkSidebar | SftpRoute::Terminal(_)
+                    SftpRoute::Login
+                        | SftpRoute::BoardSidebar(_)
+                        | SftpRoute::NetworkSidebar
+                        | SftpRoute::Terminal(_)
                 ),
                 cx,
             );
@@ -530,6 +536,9 @@ impl ExplorerPanel {
     pub fn is_transferring(&self) -> bool {
         self.queue.unfinished_count() > 0
     }
+    pub(crate) fn current_transfer(&self) -> Option<&super::QueueEntry> {
+        self.queue.head()
+    }
     fn follow_pane_layout(&mut self, cx: &mut Context<Self>) {
         let layout = SftpPaneLayout::current(cx);
         if layout == self.pane_layout {
@@ -719,6 +728,9 @@ impl ExplorerPanel {
                 let complete = progress.phase() == TransferPhase::Completed;
                 let direction = progress.direction();
                 self.queue.on_progress(progress);
+                if self.is_sidebar() {
+                    cx.emit(ExplorerPanelEvent::StatusChanged(self.id));
+                }
                 // A question outlives nothing: once the batch stops or ends,
                 // one on screen goes, and one not shown yet never will be.
                 let running = self
@@ -1034,7 +1046,7 @@ impl ExplorerPanel {
                     .iter()
                     .map(|name| remote.child_path_of(name))
                     .collect();
-                let target = self.local.read(cx).path();
+                let target = self.default_download_directory(cx);
                 self.open_download(paths, target, window, cx);
             }
             ExplorerCommand::DownloadPaths { paths, target } => {
@@ -1506,9 +1518,12 @@ impl Render for ExplorerPanel {
         };
         // The queue always has its place, shown only with something in it,
         // so the panes keep their split when it comes and goes.
-        v_flex()
-            .id(("explorer", sid.0))
-            .test_support()
+        let panel = v_flex().id(("explorer", sid.0)).test_support();
+        #[cfg(windows)]
+        let panel = panel
+            .capture_key_down(cx.listener(Self::cancel_file_drag))
+            .on_mouse_up_out(MouseButton::Left, cx.listener(Self::drop_outside));
+        panel
             .track_focus(&self.focus_handle)
             .size_full()
             .min_w_0()

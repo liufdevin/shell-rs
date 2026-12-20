@@ -50,8 +50,18 @@ impl ExplorerPanel {
         };
         self.open_transfer(TransferDirection::Upload, sources, target, job, window, cx);
     }
-    /// 下载: confirm the remote items and choose the local directory, which
-    /// starts as the local pane's.
+    /// Commands without an explicit destination use the sidebar preference
+    /// or the local pane. A drop always supplies its own directory.
+    pub(super) fn default_download_directory(&self, cx: &App) -> String {
+        if self.is_sidebar()
+            && let Some(directory) = self.settings.read(cx).settings().sidebar_download_directory
+        {
+            return directory.to_string_lossy().into_owned();
+        }
+        self.local().read(cx).path()
+    }
+
+    /// 下载: confirm the remote items and choose the local directory.
     pub(super) fn open_download(
         &mut self,
         paths: Vec<String>,
@@ -63,16 +73,6 @@ impl ExplorerPanel {
             return;
         }
         let sources = self.transfer_sources(true, paths.iter().cloned(), cx);
-        let target = if self.is_sidebar() {
-            self.settings
-                .read(cx)
-                .settings()
-                .sidebar_download_directory
-                .map(|directory| directory.to_string_lossy().into_owned())
-                .unwrap_or(target)
-        } else {
-            target
-        };
         let job = move |target| TransferJob::Download {
             paths: paths.clone(),
             target,

@@ -506,6 +506,24 @@ pub fn open_workspace_with_protocols(
     telnet: Arc<FixedTelnetTerminalTransportProvider>,
     serial: Arc<FixedSerialTerminalTransportProvider>,
 ) -> (WindowHandle<Root>, Entity<Workspace>) {
+    open_workspace_with_file_transfers(
+        cx,
+        store,
+        factory,
+        telnet,
+        serial,
+        Arc::new(FakeSftpProvider::default()),
+    )
+}
+
+pub fn open_workspace_with_file_transfers(
+    cx: &mut TestAppContext,
+    store: HostStore,
+    factory: Arc<dyn TerminalTransportFactory>,
+    telnet: Arc<FixedTelnetTerminalTransportProvider>,
+    serial: Arc<FixedSerialTerminalTransportProvider>,
+    files: Arc<FakeSftpProvider>,
+) -> (WindowHandle<Root>, Entity<Workspace>) {
     init_app(cx);
     // Dialogs still, as in every fixture: see `open_workspace_with_tester`.
     cx.update(|cx| cx.set_reduce_motion(true));
@@ -521,7 +539,7 @@ pub fn open_workspace_with_protocols(
                 telnet.clone(),
                 serial.clone(),
                 fake_local_terminals(),
-                Arc::new(FakeSftpProvider::default()),
+                files,
                 Arc::new(FakeLocalDirectory::default()),
                 Arc::new(FakeConnectionTester::default()),
                 Arc::new(FakeForwardProvider::default()),

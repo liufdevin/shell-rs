@@ -326,6 +326,14 @@ impl Workspace {
         };
         let follow = !panel.read(cx).follows();
         panel.update(cx, |panel, cx| panel.set_follow(follow, cx));
+        if self
+            .terminals
+            .get(&terminal)
+            .is_some_and(|panel| panel.read(cx).host().is_serial())
+        {
+            self.refresh_board_directory(terminal);
+            return;
+        }
         if follow {
             // Learns the host's name if it is not known yet. A question
             // already asked on this connection is not asked again.
@@ -359,6 +367,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self
+            .terminals
+            .get(&terminal)
+            .is_some_and(|panel| panel.read(cx).host().is_serial())
+        {
+            self.refresh_board_directory(terminal);
+            return;
+        }
         let Some(panel) = self.file_sidebar(terminal).cloned() else {
             return;
         };

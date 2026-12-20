@@ -2,6 +2,21 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, SocketAddrV6};
 
 use anyhow::{Result, ensure};
 
+pub fn local_addresses() -> Vec<IpAddr> {
+    let mut addresses: Vec<_> = crate::interface::interfaces()
+        .iter()
+        .flat_map(|interface| &interface.addresses)
+        .map(|(address, _)| normalize_ip(*address))
+        .filter(|address| match address {
+            IpAddr::V4(address) => address.is_private() || address.is_link_local(),
+            IpAddr::V6(address) => address.is_unique_local(),
+        })
+        .collect();
+    addresses.sort_unstable();
+    addresses.dedup();
+    addresses
+}
+
 pub(super) fn normalize_ip(address: IpAddr) -> IpAddr {
     match address {
         IpAddr::V6(address) => address

@@ -1,6 +1,6 @@
 use std::io::{Read, Seek, SeekFrom};
 
-const MAGIC: u32 = 0xed26_ff3a;
+pub(crate) const MAGIC: u32 = 0xed26_ff3a;
 const RAW: u16 = 0xcac1;
 const FILL: u16 = 0xcac2;
 const DONT_CARE: u16 = 0xcac3;

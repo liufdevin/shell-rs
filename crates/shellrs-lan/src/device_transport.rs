@@ -14,6 +14,18 @@ use crate::{
     AuditAction, AuditEntry, Core, Device, DeviceEvent, DeviceInput, DeviceSize, RemoteRequest,
 };
 
+/// The transport ended after opening a terminal, without a close or failure
+/// from the other computer. A remote diagnostic can never create this type.
+#[derive(Debug)]
+pub struct StreamInterrupted;
+
+impl std::fmt::Display for StreamInterrupted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("device_connection_lost")
+    }
+}
+impl std::error::Error for StreamInterrupted {}
+
 pub(super) struct OpenRequest {
     pub peer: String,
     pub device: String,
@@ -364,7 +376,12 @@ fn stream_request(
                 if started {
                     for _ in 0..16 {
                         match commands.try_recv() {
-                            Ok(command) => { tokio::time::timeout(Duration::from_secs(1), channel.data(crate::devices::input_frame(&command)?.as_slice())).await??; }
+                            Ok(command) => {
+                                let frame = crate::devices::input_frame(&command)?;
+                                if !matches!(tokio::time::timeout(Duration::from_secs(1), channel.data(frame.as_slice())).await, Ok(Ok(()))) {
+                                    return Err(StreamInterrupted.into());
+                                }
+                            }
                             Err(mpsc::TryRecvError::Empty) => break,
                             Err(mpsc::TryRecvError::Disconnected) => bail!("device_stream_cancelled"),
                         }
@@ -400,6 +417,9 @@ fn stream_request(
                 }
             }
             if let Some(failure) = failure { bail!("{failure}"); }
+            if started && exit.is_none() && shell_exit.is_none() {
+                return Err(StreamInterrupted.into());
+            }
             ensure!(exit == Some(0), "device_connection_lost");
             events(shell_exit.unwrap_or(DeviceEvent::Closed))?;
             Ok(())

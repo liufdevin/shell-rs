@@ -1,4 +1,5 @@
 mod adapter;
+mod collaboration;
 mod device_adapter;
 mod device_page;
 pub mod firewall;
@@ -27,14 +28,17 @@ use crate::host::HostStore;
 use crate::i18n::t;
 
 pub(crate) use error_text as describe_error;
-pub use page::LanPage;
-pub(crate) use page::LanSection;
+pub use page::{LanPage, LanTab};
 pub(crate) use prompt::show_pair_request;
 pub(crate) use prompt::show_power_help;
 pub(crate) use terminal::DeviceTerminalFactory;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LanCommand {
+    ShowTab(LanTab),
+    CopyAddress(IpAddr),
+    BackToComputers,
+    SetUp(Secret),
     ShowPowerHelp,
     SavePassword(Secret),
     Enable,
@@ -44,6 +48,10 @@ pub enum LanCommand {
     ConfigureFirewall,
     RemoveFirewall,
     Discover,
+    Pin(String, bool),
+    SendFiles(String, Vec<PathBuf>),
+    AnswerFile(u64, bool),
+    CancelFiles,
     Inspect(String),
     RequestPair,
     PasswordPair(Secret),
@@ -97,9 +105,8 @@ pub enum LanEvent {
 }
 
 enum Completion {
-    Loaded(Arc<Core>, Option<Network>, Option<String>),
+    Loaded(Arc<Core>, Option<Network>, Option<String>, Vec<IpAddr>),
     Done,
-    Discovered(Vec<Device>),
     Inspected(Device),
     Waiting(Device),
     Paired(Device),
@@ -108,6 +115,16 @@ enum Completion {
 }
 
 pub struct LanService {
+    tab: LanTab,
+    addresses: Vec<IpAddr>,
+    discovered: bool,
+    discovery_task: Option<Task<()>>,
+    next_discovery: u64,
+    online: BTreeSet<String>,
+    file_task: Option<Task<()>>,
+    file_cancel: Arc<AtomicBool>,
+    file_prompt: Option<u64>,
+    choosing_folder: bool,
     firewall_backend: Arc<dyn firewall::FirewallBackend>,
     firewall_state: firewall::FirewallState,
     firewall_task: Option<Task<()>>,
@@ -150,6 +167,16 @@ impl EventEmitter<LanEvent> for LanService {}
 impl LanService {
     pub fn new(cx: &mut Context<Self>) -> Self {
         let mut service = Self {
+            tab: LanTab::Connect,
+            addresses: Vec::new(),
+            discovered: false,
+            discovery_task: None,
+            next_discovery: 0,
+            online: BTreeSet::new(),
+            file_task: None,
+            file_cancel: Arc::default(),
+            file_prompt: None,
+            choosing_folder: false,
             firewall_backend: Arc::new(firewall::SystemFirewall),
             firewall_state: firewall::FirewallState::Unchecked,
             firewall_task: None,
@@ -205,6 +232,7 @@ impl LanService {
     pub fn attach_core(&mut self, core: Arc<Core>, cx: &mut Context<Self>) {
         self.known_grants = core.grants().into_iter().map(|grant| grant.id).collect();
         self.core = Some(core);
+        self.addresses = shellrs_lan::local_addresses();
         self.status = t!("lan.ready").to_string();
         cx.notify();
     }
@@ -216,6 +244,15 @@ impl LanService {
     }
     pub fn has_password(&self) -> bool {
         self.core.as_ref().is_some_and(|core| core.has_password())
+    }
+    pub fn tab(&self) -> LanTab {
+        self.tab
+    }
+    pub fn addresses(&self) -> &[IpAddr] {
+        &self.addresses
+    }
+    pub fn discovered(&self) -> bool {
+        self.discovered
     }
     pub fn local_hosts(&self) -> Vec<SharedHost> {
         self.core
@@ -312,7 +349,12 @@ impl LanService {
             } else {
                 None
             };
-            Ok(Completion::Loaded(core, network, error))
+            Ok(Completion::Loaded(
+                core,
+                network,
+                error,
+                shellrs_lan::local_addresses(),
+            ))
         });
     }
 
@@ -331,7 +373,8 @@ impl LanService {
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
                 match result {
-                    Ok(Completion::Loaded(core, network, error)) => {
+                    Ok(Completion::Loaded(core, network, error, addresses)) => {
+                        this.addresses = addresses;
                         this.known_grants =
                             core.grants().into_iter().map(|grant| grant.id).collect();
                         this.core = Some(core);
@@ -342,7 +385,6 @@ impl LanService {
                             return;
                         }
                     }
-                    Ok(Completion::Discovered(devices)) => this.devices = devices,
                     Ok(Completion::Inspected(device)) => this.candidate = Some(device),
                     Ok(Completion::Waiting(device)) => this.waiting = Some(device),
                     Ok(Completion::Hosts(peer, response)) => {
@@ -357,6 +399,9 @@ impl LanService {
                     }
                     Ok(Completion::Paired(device)) => {
                         this.waiting = None;
+                        this.candidate = None;
+                        this.online.insert(device.id.clone());
+                        this.devices.retain(|found| found.id != device.id);
                         this.status = t!("lan.paired").to_string();
                         cx.emit(LanEvent::PairSucceeded {
                             name: device.name,
@@ -402,6 +447,29 @@ impl LanService {
     }
 
     pub fn dispatch(&mut self, command: LanCommand, cx: &mut Context<Self>) {
+        match command {
+            LanCommand::ShowTab(tab) => {
+                self.tab = tab;
+                cx.notify();
+                return;
+            }
+            LanCommand::CopyAddress(address) => {
+                if self.addresses.contains(&address) {
+                    cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(address.to_string()));
+                    self.status = t!("lan.address_copied").to_string();
+                    cx.notify();
+                }
+                return;
+            }
+            LanCommand::BackToComputers => {
+                self.waiting = None;
+                self.candidate = None;
+                self.status = t!("lan.ready").to_string();
+                cx.notify();
+                return;
+            }
+            _ => {}
+        }
         let firewall_operation = match command {
             LanCommand::CheckFirewall => Some(firewall::FirewallOperation::Check),
             LanCommand::ConfigureFirewall => Some(firewall::FirewallOperation::Configure),
@@ -523,9 +591,16 @@ impl LanService {
             _ => {}
         }
         if matches!(command, LanCommand::Disable) {
+            if self.busy {
+                return;
+            }
             self.cancel.store(true, Ordering::Release);
             self.catalog_cancel.store(true, Ordering::Release);
             self.waiting = None;
+            self.candidate = None;
+            self.file_cancel.store(true, Ordering::Release);
+            self.reset_presence();
+            self.clear_resources();
             let network = self.network.take();
             self.job(cx, move || {
                 drop(network);
@@ -554,9 +629,10 @@ impl LanService {
                 });
             }
             LanCommand::RefreshDevices(peer) => {
-                if self.busy {
+                if self.busy || self.running {
                     return;
                 }
+                self.clear_resources();
                 self.catalog_cancel = Arc::new(AtomicBool::new(false));
                 let cancel = self.catalog_cancel.clone();
                 self.job(cx, move || {
@@ -565,28 +641,38 @@ impl LanService {
                     Ok(Completion::DeviceList(peer, response.devices))
                 });
             }
-            LanCommand::Enable => {
+            LanCommand::Enable | LanCommand::SetUp(_) => {
                 if self.busy {
                     return;
                 }
-                if !core.has_password() {
+                let initial = match command {
+                    LanCommand::SetUp(secret) if !core.has_password() => Some(secret),
+                    LanCommand::SetUp(_) => return,
+                    _ => None,
+                };
+                if !core.has_password() && initial.is_none() {
                     self.status = t!("lan.password_required").to_string();
                     cx.notify();
                     return;
                 }
                 self.busy = true;
+                self.status = t!("lan.working").to_string();
                 self.task = Some(cx.spawn(async move |this, cx| {
                     let result = cx
                         .background_spawn(async move {
+                            if let Some(secret) = initial {
+                                core.set_password(secret.expose())?;
+                            }
                             let network = start_network(core.clone())?;
                             core.remember_enabled(true)?;
-                            Ok::<_, anyhow::Error>(network)
+                            Ok::<_, anyhow::Error>((network, shellrs_lan::local_addresses()))
                         })
                         .await;
                     let _ = this.update(cx, |this, cx| {
                         this.busy = false;
                         match result {
-                            Ok(network) => {
+                            Ok((network, addresses)) => {
+                                this.addresses = addresses;
                                 this.network = Some(network);
                                 this.status = t!("lan.ready").to_string();
                             }
@@ -601,23 +687,28 @@ impl LanService {
                 core.set_password(password.expose())?;
                 Ok(Completion::Done)
             }),
-            LanCommand::Discover => self.job(cx, move || {
-                anyhow::ensure!(core.is_active(), "LAN cooperation unavailable");
-                Ok(Completion::Discovered(
-                    shellrs_lan::discover()?
-                        .into_iter()
-                        .filter(|device| {
-                            device.id != core.id() && !core.is_blocked(device.endpoint.ip())
-                        })
-                        .collect(),
-                ))
-            }),
-            LanCommand::Inspect(endpoint) => self.job(cx, move || {
-                Ok(Completion::Inspected(
-                    core.inspect(shellrs_lan::parse_endpoint(&endpoint)?)?,
-                ))
-            }),
+            LanCommand::Discover => self.discover(true, cx),
+            LanCommand::Pin(peer, pinned) => {
+                self.access_job(cx, move || core.set_pinned(&peer, pinned))
+            }
+            LanCommand::SendFiles(peer, paths) => self.send_files(core, peer, paths, cx),
+            LanCommand::CancelFiles => self.file_cancel.store(true, Ordering::Release),
+            LanCommand::AnswerFile(token, accept) => self.answer_file(core, token, accept, cx),
+            LanCommand::Inspect(endpoint) => {
+                if !self.enabled() || self.busy || self.waiting.is_some() {
+                    return;
+                }
+                self.candidate = None;
+                self.job(cx, move || {
+                    Ok(Completion::Inspected(
+                        core.inspect(shellrs_lan::parse_endpoint(endpoint.trim())?)?,
+                    ))
+                });
+            }
             LanCommand::RequestPair => {
+                if !self.enabled() || self.busy || self.waiting.is_some() {
+                    return;
+                }
                 let Some(device) = self.candidate.clone() else {
                     return;
                 };
@@ -627,6 +718,9 @@ impl LanService {
                 });
             }
             LanCommand::PasswordPair(password) => {
+                if !self.enabled() || self.busy || self.waiting.is_some() {
+                    return;
+                }
                 let Some(device) = self.candidate.clone() else {
                     return;
                 };
@@ -665,6 +759,12 @@ impl LanService {
                 Ok(Completion::Done)
             }),
             LanCommand::Forget(id) => {
+                if self.busy {
+                    return;
+                }
+                if self.peer.as_ref() == Some(&id) || self.device_peer.as_ref() == Some(&id) {
+                    self.clear_resources();
+                }
                 self.cancel.store(true, Ordering::Release);
                 self.catalog_cancel.store(true, Ordering::Release);
                 self.job(cx, move || {
@@ -677,9 +777,10 @@ impl LanService {
                 Ok(Completion::Done)
             }),
             LanCommand::RefreshHosts(peer) => {
-                if self.busy {
+                if self.busy || self.running {
                     return;
                 }
+                self.clear_resources();
                 self.catalog_cancel = Arc::new(AtomicBool::new(false));
                 let cancel = self.catalog_cancel.clone();
                 self.job(cx, move || {
@@ -698,7 +799,10 @@ impl LanService {
             | LanCommand::Execute(_)
             | LanCommand::Cancel
             | LanCommand::CancelWake => {}
-            LanCommand::ShowPowerHelp => {}
+            LanCommand::ShowPowerHelp
+            | LanCommand::ShowTab(_)
+            | LanCommand::CopyAddress(_)
+            | LanCommand::BackToComputers => {}
             LanCommand::ShareDevice(..)
             | LanCommand::EnableDeviceAccess(..)
             | LanCommand::GrantDevice { .. }
@@ -711,6 +815,17 @@ impl LanService {
             | LanCommand::ManageDevicePermissions(_)
             | LanCommand::ApproveDevices(..) => {}
         }
+    }
+
+    fn clear_resources(&mut self) {
+        self.peer = None;
+        self.host = None;
+        self.remote.clear();
+        self.can_execute = false;
+        self.device_peer = None;
+        self.remote_devices.clear();
+        self.output.clear();
+        self.exit_code = None;
     }
 
     fn execute(&mut self, core: Arc<Core>, command: String, cx: &mut Context<Self>) {
@@ -774,6 +889,7 @@ impl LanService {
 
     fn poll(&mut self, cx: &mut Context<Self>) {
         self.ticks += 1;
+        self.discover(false, cx);
         let mut changed = self.drain();
         if let Some(core) = &self.core {
             let inhibited = core.is_sleep_inhibited();
@@ -839,6 +955,9 @@ impl LanService {
                     match result {
                         Ok(()) => {
                             this.waiting = None;
+                            this.candidate = None;
+                            this.online.insert(expected.0.clone());
+                            this.devices.retain(|found| found.id != expected.0);
                             this.status = t!("lan.paired").to_string();
                             cx.emit(LanEvent::PairSucceeded {
                                 name,
@@ -904,6 +1023,7 @@ impl LanService {
 
 impl Drop for LanService {
     fn drop(&mut self) {
+        self.file_cancel.store(true, Ordering::Release);
         self.cancel.store(true, Ordering::Release);
         self.catalog_cancel.store(true, Ordering::Release);
     }
@@ -944,7 +1064,24 @@ fn test_bind_address(
 pub(super) fn error_text(error: &anyhow::Error) -> String {
     tracing::warn!(error = %format!("{error:#}"), "LAN operation failed");
     let text = error.to_string();
-    if text.contains("wake_info_unavailable") {
+    if text.contains("invalid_file_offer") {
+        t!("lan.files.invalid").to_string()
+    } else if text.contains("file_refused") {
+        t!("lan.files.refused").to_string()
+    } else if text.contains("file_exists") {
+        t!("lan.files.exists").to_string()
+    } else if text.contains("file_offer_expired") {
+        t!("lan.files.expired").to_string()
+    } else if text.contains("file_cancelled") {
+        t!("lan.files.cancelled").to_string()
+    } else if text.contains("file_busy") {
+        t!("lan.files.busy").to_string()
+    } else if text.contains("file_transfer_failed")
+        || text.contains("file_save_failed")
+        || text.contains("invalid_file_destination")
+    {
+        t!("lan.files.failed").to_string()
+    } else if text.contains("wake_info_unavailable") {
         t!("lan.wake.no_info").to_string()
     } else if text.contains("wake_network_unavailable") {
         t!("lan.wake.no_network").to_string()

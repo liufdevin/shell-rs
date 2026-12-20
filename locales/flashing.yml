@@ -83,6 +83,42 @@ flashing.native.log.cancelled:
 flashing.native.changed:
   zh-CN: 固件、分区或设备已变化，已取消本次烧录。
   en: Firmware, partitions or devices changed. This flash was cancelled.
+flashing.compatibility.target:
+  zh-CN: 固件目标 SoC 为 %{soc}。烧录前将核对 FEL 标识，请另行确认板型。
+  en: Firmware targets SoC %{soc}. The FEL ID will be checked before flashing. Check the board model separately.
+flashing.compatibility.unknown:
+  zh-CN: 无法从固件设备树识别 SoC。请核对板型后手动确认。
+  en: No recognized SoC in the firmware device tree. Check the board model and confirm manually.
+flashing.compatibility.auto_blocked:
+  zh-CN: 无法识别固件目标 SoC，已阻止自动烧录。请关闭自动烧录后核对板型。
+  en: Unknown firmware SoC. Auto flash is blocked. Turn it off and check the board model.
+flashing.compatibility.manual:
+  zh-CN: 已核对所选板型，本次允许烧录无法识别 SoC 的设备或固件
+  en: I checked the selected boards. Allow unknown SoCs for this run.
+flashing.compatibility.same_soc:
+  zh-CN: 固件与 FEL 的 SoC 标识均为 %{soc}，未核对具体板型。
+  en: Firmware and FEL both report SoC %{soc}. The board model was not checked.
+flashing.compatibility.mismatch:
+  zh-CN: 固件目标 SoC 为 %{firmware}，FEL 报告 %{device}。已阻止写入，请更换固件。
+  en: Firmware targets SoC %{firmware}, but FEL reports %{device}. Write blocked. Choose a different image.
+flashing.compatibility.confirmed:
+  zh-CN: 无法核对 SoC，按本次人工确认继续。
+  en: The SoC could not be checked. Proceeding with manual confirmation for this run.
+flashing.compatibility.blocked:
+  zh-CN: 无法核对 SoC，已阻止写入。请关闭自动烧录，核对板型并勾选本次确认后重试。
+  en: Cannot check the SoC. Write blocked. Turn off auto flash, check the board model and confirm before retrying.
+flashing.batch.csv:
+  zh-CN: 导出本批 CSV…
+  en: Export batch as CSV…
+flashing.batch.json:
+  zh-CN: 导出本批 JSON…
+  en: Export batch as JSON…
+flashing.batch.saved:
+  zh-CN: 本批烧录结果已保存到 %{path}。
+  en: Batch results saved to %{path}.
+flashing.batch.failed:
+  zh-CN: 无法导出本批烧录结果。%{error}
+  en: Could not export batch results. %{error}
 flashing.native.too_many:
   zh-CN: 一次最多烧录 8 台设备，请拔下多余设备后重试。
   en: Up to eight boards can be flashed at once. Disconnect extra devices and retry.
@@ -140,6 +176,54 @@ flashing.native.log.burn_ok:
 flashing.native.log.burn_failed:
   zh-CN: 烧录失败：%{error}
   en: "Flashing failed: %{error}"
+flashing.native.log.batch_summary:
+  zh-CN: "本批结束：成功 %{success} 台，失败 %{failed} 台，耗时 %{time}。"
+  en: "Batch complete: %{success} succeeded, %{failed} failed in %{time}."
+flashing.retry:
+  zh-CN: 重试
+  en: Retry
+flashing.stats.batch:
+  zh-CN: "本次：成功 %{success} · 失败 %{failed} · 平均 %{time}"
+  en: "This run: %{success} succeeded · %{failed} failed · avg %{time}"
+flashing.stats.session:
+  zh-CN: "本页累计：%{batches} 批 · 成功 %{success} · 失败 %{failed} · 平均 %{time}"
+  en: "This tab: %{batches} batches · %{success} succeeded · %{failed} failed · avg %{time}"
+flashing.history.button:
+  zh-CN: "历史 (%{count})"
+  en: "History (%{count})"
+flashing.history.title:
+  zh-CN: 烧录历史
+  en: Flash history
+flashing.history.count:
+  zh-CN: "%{count} 条记录"
+  en: "%{count} records"
+flashing.history.retain:
+  zh-CN: 保留历史
+  en: Keep history
+flashing.history.clear:
+  zh-CN: 清空
+  en: Clear
+flashing.history.empty:
+  zh-CN: 暂无烧录记录
+  en: No flash records yet
+flashing.history.device:
+  zh-CN: "设备 %{number}"
+  en: "Device %{number}"
+flashing.history.outcome.success:
+  zh-CN: 成功
+  en: Succeeded
+flashing.history.outcome.failed:
+  zh-CN: 失败
+  en: Failed
+flashing.history.outcome.cancelled:
+  zh-CN: 已取消
+  en: Cancelled
+flashing.history.outcome.interrupted:
+  zh-CN: 已中断
+  en: Interrupted
+flashing.native.raw_short:
+  zh-CN: 裸镜像
+  en: Raw image
 flashing.native.log.failed:
   zh-CN: 任务失败：%{error}
   en: "Task failed: %{error}"
@@ -303,14 +387,14 @@ flashing.options.auto_flash:
   zh-CN: 自动烧录
   en: Auto flash
 flashing.options.auto_flash_tooltip:
-  zh-CN: 检测到 FEL/FES 设备时自动开始烧录；关闭后需手动点击「开始烧录」
-  en: Flash automatically when a FEL/FES device connects; turn off to start manually
+  zh-CN: 仅在固件与 FEL 的 SoC 标识一致时自动开始烧录
+  en: Flash automatically only when the firmware and FEL SoC IDs match
 flashing.options.verify:
   zh-CN: 写后校验
   en: Verify writes
 flashing.options.verify_tooltip:
-  zh-CN: 写入每个分区后校验 CRC 完整性；关闭可加快调试烧录
-  en: Verify CRC after writing each partition; disable for faster debug flashes
+  zh-CN: 写入后比对设备和镜像的校验和。裸镜像按段校验。
+  en: Compare device and image checksums after writing. Raw images are verified in sections.
 flashing.options.post_action_label:
   zh-CN: 完成后：%{action}
   en: "After flash: %{action}"
@@ -350,6 +434,24 @@ flashing.native.raw_flash:
 flashing.native.raw_flash_title:
   zh-CN: 选择要直刷的裸镜像文件
   en: Choose raw disk image to flash
+flashing.native.raw_confirm:
+  zh-CN: 擦除 %{count} 台设备并写入裸镜像？
+  en: Erase all selected devices (%{count}) and write the raw image?
+flashing.native.raw_description:
+  zh-CN: "将清除所列设备的全部数据。保留数据和分区选择无效。请核对板型和裸镜像。仅检查引导固件的 SoC，确认后即使无法识别也会继续，明确不符时仍会阻止写入。\n\n%{path}（%{size}）\n%{verification}\n\n%{ports}"
+  en: "All data on these devices will be lost. Keep data and partition selections do not apply. Check the board and raw image. Only the boot firmware SoC is checked. Confirming allows unknown IDs. A mismatch still blocks writing.\n\n%{path} (%{size})\n%{verification}\n\n%{ports}"
+flashing.native.raw_verified:
+  zh-CN: 写入后将分段校验
+  en: Writes will be verified in sections
+flashing.native.raw_unverified:
+  zh-CN: 已关闭写后校验
+  en: Write verification is off
+flashing.native.raw_commit:
+  zh-CN: 擦除并写入
+  en: Erase and write
+flashing.native.raw_invalid:
+  zh-CN: 裸镜像读取失败，请选择未压缩的磁盘镜像。%{error}
+  en: Could not read the raw image. Choose an uncompressed disk image. %{error}
 flashing.native.convert_menu:
   zh-CN: 转为烧录器镜像
   en: Convert to raw image
@@ -662,6 +764,18 @@ flashing.meta.partitions:
 flashing.meta.status:
   zh-CN: 固件状态
   en: Firmware status
+flashing.meta.sha256:
+  zh-CN: SHA-256
+  en: SHA-256
+flashing.meta.hashing:
+  zh-CN: 后台计算中…
+  en: Calculating…
+flashing.meta.invalid:
+  zh-CN: 读取失败
+  en: Read failed
+flashing.meta.verifying:
+  zh-CN: 正在核对固件，完成后开始写入。
+  en: Checking firmware before writing.
 flashing.meta.ready:
   zh-CN: 已就绪
   en: Ready
@@ -923,6 +1037,12 @@ flashing.key.not_writable:
 flashing.key.overwrite_warning:
   zh-CN: 当前设备已烧录秘钥，再次写入将覆盖原值并重新回读校验。
   en: A key is already present; writing will overwrite it and verify by read-back.
+flashing.key.overwrite_title:
+  zh-CN: "覆盖 %{target} 上的现有秘钥？"
+  en: "Overwrite the existing key on %{target}?"
+flashing.key.overwrite_confirm:
+  zh-CN: 原秘钥会被永久替换，无法恢复。写入后会重新回读校验。
+  en: The existing key will be replaced permanently. ShellLF will verify the new key by reading it back.
 flashing.key.ready_to_write:
   zh-CN: 设备校验通过，可直接写入 eMMC 6 MiB Secure Storage。
   en: Device verified. Ready to write to eMMC 6 MiB Secure Storage.

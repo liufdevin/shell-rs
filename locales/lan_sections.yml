@@ -22,17 +22,17 @@ lan.section.activity:
   zh-CN: 活动与日志
   en: Activity and logs
 lan.section.pairing_help:
-  zh-CN: 先发现或输入对方 IP 查看设备身份，再使用密码配对或请求对方确认。双方都需开启局域网协作。
-  en: Discover a computer or enter its IP to inspect its identity, then pair by password or request approval. Both computers need LAN collaboration enabled.
+  zh-CN: 输入对方地址，核对指纹后用密码配对或请求确认。
+  en: Enter an address, verify its fingerprint, then pair by password or approval.
 lan.section.paired_help:
-  zh-CN: 这些电脑已授权本机访问。选择查看设备或主机后，即可打开对应终端或 ADB 工具；对方能访问本机的权限在「访问授权」中管理。
-  en: These computers have authorized this computer. View their devices or hosts to open a terminal or ADB tools. Manage their access to this computer under Access permissions.
+  zh-CN: 这些电脑允许本机使用它们的共享资源。
+  en: These computers allow you to use their shared resources.
 lan.section.permissions_help:
-  zh-CN: 管理其他电脑对本机的访问，和「已配对的设备」中的访问方向不同。撤销权限会停止相关设备连接。
-  en: Manage other computers’ access to this computer, the opposite direction to Paired devices. Revoking permissions ends affected device connections.
+  zh-CN: 管理其他电脑能使用本机的哪些设备。
+  en: Control which local devices other computers can use.
 lan.section.blacklist_help:
-  zh-CN: 被拉黑的 IP 无法发起配对，也不会再弹出申请。解除后允许重新申请，但不会自动恢复已撤销的权限。
-  en: Blocked IPs cannot request pairing and will not trigger prompts. Unblocking allows new requests but does not restore revoked permissions.
+  zh-CN: 被拉黑的地址不能发起配对。解除后需重新配对，不会恢复旧权限。
+  en: Blocked addresses cannot request pairing. Unblocking requires pairing again and does not restore old access.
 lan.section.remote_command:
   zh-CN: SSH 单次命令
   en: One-off SSH command
@@ -40,11 +40,11 @@ lan.empty.shared_hosts:
   zh-CN: 暂无可共享的 SSH 主机，请先在左侧保存主机。
   en: No SSH hosts to share. Save a host in the sidebar first.
 lan.empty.discovered:
-  zh-CN: 暂未发现设备。对方需开启「允许在局域网内被发现」，也可以直接输入 IP 连接。
-  en: No devices discovered yet. Enable discovery on the other computer, or connect directly by IP.
+  zh-CN: 未发现电脑。请确认对方已开启协作和“允许被发现”，或直接输入地址。
+  en: No computers found. Check discovery on the other computer, or enter its address.
 lan.empty.paired:
-  zh-CN: 尚未配对其他电脑，请前往「发现与配对」添加。
-  en: No paired computers. Add one under Discovery and pairing.
+  zh-CN: 还没有配对。在下方输入地址或搜索局域网。
+  en: No paired computers yet. Enter an address or search below.
 lan.empty.authorizations:
   zh-CN: 暂未授权其他电脑访问本机。
   en: No other computers have been authorized to access this computer.
@@ -58,11 +58,90 @@ lan.empty.audit:
   zh-CN: 暂无操作记录
   en: No operations recorded yet
 lan.pair_success.incoming:
-  zh-CN: "已授权「%{name}」访问本机。可在「访问授权」中调整或随时撤销权限。"
-  en: "“%{name}” is authorized to access this computer. Adjust or revoke access under Access permissions."
+  zh-CN: "已允许「%{name}」访问本机，可在“访问授权”中调整。"
+  en: "“%{name}” can now access this computer. Adjust access under Access."
 lan.pair_success.title:
   zh-CN: 配对成功
   en: Pairing successful
 lan.pair_success.outgoing:
-  zh-CN: "已与「%{name}」配对。可在「已配对的设备」中查看和使用对方共享的资源。"
-  en: "Paired with “%{name}”. View and use its shared resources under Paired devices."
+  zh-CN: "已与「%{name}」配对，可在“连接电脑”中查看共享资源。"
+  en: "Paired with “%{name}”. View its shared resources under Computers."
+
+lan.online:
+  zh-CN: 在线
+  en: Online
+lan.offline:
+  zh-CN: 离线或未授权
+  en: Offline or unauthorized
+lan.unverified:
+  zh-CN: 待检查
+  en: Not checked
+lan.discovering:
+  zh-CN: 正在查找电脑…
+  en: Looking for computers…
+lan.pin:
+  zh-CN: 置顶
+  en: Pin
+lan.unpin:
+  zh-CN: 取消置顶
+  en: Unpin
+lan.files.hint:
+  zh-CN: 将文件拖到已配对的电脑上，对方确认后开始传输。
+  en: Drop files on a paired computer. Transfers start after approval.
+lan.files.send:
+  zh-CN: 发送文件…
+  en: Send files…
+lan.files.choose:
+  zh-CN: 选择文件
+  en: Choose files
+lan.files.cancel:
+  zh-CN: 取消发送
+  en: Cancel transfer
+lan.files.title:
+  zh-CN: 接收文件？
+  en: Receive file?
+lan.files.detail:
+  zh-CN: "「%{sender}」（%{ip}）想发送「%{name}」（%{size} 字节）。"
+  en: "“%{sender}” (%{ip}) wants to send “%{name}” (%{size} bytes)."
+lan.files.consent:
+  zh-CN: 仅接收可信文件。选择保存目录后开始接收，不覆盖同名文件。
+  en: Only accept files you trust. Choose a folder to receive this file. Existing files are never replaced.
+lan.files.accept:
+  zh-CN: 选择保存目录…
+  en: Choose folder…
+lan.files.sending:
+  zh-CN: "正在发送「%{name}」（%{index}/%{count}），等待对方确认并保存。"
+  en: "Sending “%{name}” (%{index}/%{count}). Waiting for the recipient to accept and save it."
+lan.files.sent:
+  zh-CN: "对方已保存全部文件（%{count}）。"
+  en: "The recipient saved all files (%{count})."
+lan.files.invalid:
+  zh-CN: 请选择不超过 2 GiB、名称有效的普通文件。
+  en: Choose a regular file with a valid name, up to 2 GiB.
+lan.files.refused:
+  zh-CN: 对方拒绝接收，已停止发送。
+  en: The recipient declined. Sending stopped.
+lan.files.exists:
+  zh-CN: 保存目录已有同名文件，请改名或选择其他目录。
+  en: This file already exists. Rename it or choose another folder.
+lan.files.expired:
+  zh-CN: 接收请求已过期，请重新发送。
+  en: The request expired. Send the file again.
+lan.files.cancelled:
+  zh-CN: 文件传输已取消。
+  en: File transfer cancelled.
+lan.files.busy:
+  zh-CN: 对方正在接收文件，请稍后重试。
+  en: The recipient is busy. Try again later.
+lan.files.failed:
+  zh-CN: 文件传输未完成，请检查连接、对方版本和保存目录权限。
+  en: Transfer incomplete. Check the connection, app versions and folder permissions.
+lan.reconnecting:
+  zh-CN: 连接中断，正在尝试重连。重连前的输入不会发送。
+  en: Connection lost. Reconnecting. Input is ignored until connected.
+lan.reconnected:
+  zh-CN: 已重新连接，请确认终端状态后再继续。
+  en: Reconnected. Check the terminal state before continuing.
+lan.files.received:
+  zh-CN: "已保存「%{name}」。"
+  en: "Saved “%{name}”."

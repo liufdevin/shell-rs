@@ -58,6 +58,7 @@ pub struct AppSettings {
     pub flashing_recent_limit: Option<usize>,
     pub flashing_recent_firmwares: Vec<PathBuf>,
     pub flashing_selected_partitions: Vec<String>,
+    pub flashing_history: crate::flashing::FlashHistory,
     pub flashing_log_width: Option<f32>,
     pub rk_flashing_enabled: bool,
     pub rk_flashing_tool_directory: Option<PathBuf>,
@@ -935,6 +936,12 @@ impl AppSettings {
             !trimmed.is_empty() && seen_partitions.insert(trimmed.to_string())
         });
         self.flashing_selected_partitions.truncate(256);
+        if !self.flashing_history.enabled {
+            self.flashing_history.records.clear();
+        }
+        self.flashing_history
+            .records
+            .truncate(crate::flashing::HISTORY_LIMIT);
         self.flashing_log_width = self
             .flashing_log_width
             .filter(|width| width.is_finite() && *width >= 260. && *width <= 760.);

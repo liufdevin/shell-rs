@@ -204,6 +204,7 @@ pub struct Workspace {
     /// Each remote terminal's 文件, once shown: on the terminal's own
     /// connection, and gone with the terminal.
     pub(super) file_sidebars: HashMap<RemoteTerminalId, ExplorerId>,
+    pub(super) serial_boards: HashMap<RemoteTerminalId, super::serial_upload::SerialBoard>,
     pub(super) pending_terminal_uploads: HashMap<RemoteTerminalId, usize>,
     /// 目录跟随: what each terminal's current connection was found to be.
     pub(super) directory_follow: HashMap<RemoteTerminalId, super::follow::FollowState>,
@@ -984,6 +985,7 @@ impl Workspace {
             terminals,
             explorers: HashMap::new(),
             file_sidebars: HashMap::new(),
+            serial_boards: HashMap::new(),
             directory_follow: HashMap::new(),
             pending_terminal_uploads: HashMap::new(),
             local_terminals,
@@ -1247,9 +1249,16 @@ impl Workspace {
         &mut self,
         terminal: RemoteTerminalId,
         login: HostLogin,
+        boot: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_sidebar(terminal).is_some() {
+            return;
+        }
+        let verified = boot
+            .as_ref()
+            .map(|boot| super::serial_upload::Route::Ssh(Box::new(login.clone()), boot.clone()));
         let draft = crate::host::HostDraft::new(
             &login.host,
             &login.host,
@@ -1261,11 +1270,14 @@ impl Workspace {
         self.install_serial_file_route(
             terminal,
             draft,
-            SftpRoute::NetworkSidebar,
+            boot.map_or(SftpRoute::NetworkSidebar, SftpRoute::BoardSidebar),
             Some(login),
             window,
             cx,
         );
+        if let Some(route) = verified {
+            self.track_board_files(terminal, route, cx);
+        }
     }
 
     pub(super) fn install_serial_adb_files(
@@ -1275,6 +1287,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.file_sidebar(terminal).is_some() {
+            return;
+        }
         if let Some(panel) = self.terminals.get(&terminal) {
             panel
                 .read(cx)
@@ -1294,14 +1309,15 @@ impl Workspace {
         self.install_serial_file_route(
             terminal,
             draft,
-            SftpRoute::ExternalSidebar(Arc::new(connection)),
+            SftpRoute::ExternalSidebar(Arc::new(connection.clone())),
             None,
             window,
             cx,
         );
+        self.track_board_files(terminal, super::serial_upload::Route::Adb(connection), cx);
     }
 
-    fn install_serial_file_route(
+    pub(super) fn install_serial_file_route(
         &mut self,
         terminal: RemoteTerminalId,
         draft: crate::host::HostDraft,
@@ -1335,7 +1351,7 @@ impl Workspace {
 
     /// End a terminal's 文件 with the terminal. Its `Closed` does the rest,
     /// as for an SFTP tab: its editors, its place in the registers.
-    fn close_file_sidebar(
+    pub(super) fn close_file_sidebar(
         &mut self,
         terminal: RemoteTerminalId,
         window: &mut Window,
@@ -2590,6 +2606,9 @@ impl Workspace {
                             this.set_active_tab(None, window, cx);
                         }
                     }
+                    FlashingPanelEvent::ConfirmRaw => {
+                        FlashingPanel::confirm_raw_flash(panel_entity, window, cx);
+                    }
                     FlashingPanelEvent::PickAdbDevice(devices) => {
                         if !window.has_active_dialog(cx) {
                             use gpui_kit::component::button::Button;
@@ -2944,7 +2963,7 @@ impl Workspace {
     pub(super) fn flashing_needs_confirmation(&self, cx: &mut App) -> bool {
         self.flashing_tab.as_ref().is_some_and(|panel| {
             panel.update(cx, |panel, cx| {
-                if panel.poll_native_work() {
+                if panel.poll_native_work(cx) {
                     cx.notify();
                 }
                 panel.is_burning() || panel.is_rebooting()
@@ -4594,6 +4613,7 @@ fn new_terminal_panel(
                     .update(cx, |tools, cx| tools.forget_log_terminal(*terminal_id, cx));
                 this.close_file_sidebar(*terminal_id, window, cx);
                 this.directory_follow.remove(terminal_id);
+                this.serial_boards.remove(terminal_id);
                 this.sync_broadcast(cx);
                 this.sync_compose(window, cx);
                 if this.active_tab == Some(CenterTab::Terminal(*terminal_id)) {
@@ -4610,6 +4630,7 @@ fn new_terminal_panel(
                 cx.notify();
             }
             TerminalPanelEvent::Connected(terminal_id, host_id) => {
+                this.watch_serial_board(*terminal_id, window, cx);
                 this.pending_command_terminals.remove(terminal_id);
                 this.count_connection(*host_id, false, cx);
                 this.store
@@ -4776,7 +4797,11 @@ fn new_explorer_panel(
     window: &mut Window,
     cx: &mut Context<Workspace>,
 ) -> (Entity<ExplorerPanel>, Subscription) {
-    let service_login = matches!(route, SftpRoute::NetworkSidebar).then(|| login.clone());
+    let service_login = matches!(
+        route,
+        SftpRoute::NetworkSidebar | SftpRoute::BoardSidebar(_)
+    )
+    .then(|| login.clone());
     let panel = cx.new(|cx| {
         ExplorerPanel::new(
             id,
@@ -4819,6 +4844,7 @@ fn new_explorer_panel(
                 this.forget_unused_temporary_host(*host_id, window, cx);
             }
             ExplorerPanelEvent::StateChanged(id, host_id) => {
+                this.board_files_state_changed(*id, cx);
                 if let Some(panel) = this.explorers.get(id)
                     && panel.read(cx).connection_state() == ConnectionState::Connected
                     && panel.read(cx).host().address != "adb"
@@ -4852,7 +4878,8 @@ fn new_explorer_panel(
                 cx.defer_in(window, move |this, window, cx| this.fallback_serial_network(id, window, cx));
             },
             ExplorerPanelEvent::StatusChanged(id) => {
-                if this.active_tab == Some(CenterTab::Explorer(*id)) {
+                if this.active_tab == Some(CenterTab::Explorer(*id))
+                    || this.sidebar_terminal(*id).is_some_and(|terminal| this.active_tab == Some(CenterTab::Terminal(terminal))) {
                     cx.notify();
                 }
             }
@@ -5346,7 +5373,8 @@ impl Workspace {
             } else {
                 None
             };
-        let status = status.with_system_info(system_info, cx);
+        let board = self.board_status(cx);
+        let status = status.with_system_info(system_info, board, cx);
         let sidebar = self.sidebar_showing(cx);
         let active_host = self.tab_in_window(window).and_then(|tab| match tab {
             CenterTab::Terminal(id) => self
@@ -5540,7 +5568,11 @@ impl Workspace {
             .on_action(cx.listener(Self::on_toggle_tool))
             .on_action(cx.listener(Self::on_show_tool))
             .on_action(cx.listener(Self::on_auto_serial_files))
+            .on_action(cx.listener(Self::on_select_board_channel))
+            .on_action(cx.listener(Self::on_cancel_board_probe))
+            .on_action(cx.listener(Self::on_cancel_serial_transfer))
             .on_action(cx.listener(Self::on_upload_serial_file))
+            .on_action(cx.listener(Self::on_deploy_serial_program))
             .on_action(cx.listener(Self::on_download_serial_file))
             .on_action(cx.listener(Self::on_serial_file_download))
             .on_action(cx.listener(Self::on_choose_adb_device))

@@ -67,6 +67,39 @@ impl TerminalTransport for DeviceTerminalFactory {
         commands: mpsc::Receiver<TerminalTransportCommand>,
         events: async_channel::Sender<TerminalTransportEvent>,
     ) -> Result<()> {
+        let mut size = initial_size;
+        let mut reconnecting = false;
+        loop {
+            match self.run_connection(&mut size, &commands, &events, reconnecting) {
+                Err(error)
+                    if error.is::<shellrs_lan::StreamInterrupted>()
+                        && self.core.is_active()
+                        && self.core.has_peer(&self.peer) =>
+                {
+                    reconnecting = true;
+                    let text = crate::i18n::t!("lan.reconnecting");
+                    if !send_event(
+                        &events,
+                        TerminalTransportEvent::Output(format!("\r\n{text}\r\n").into_bytes()),
+                    ) {
+                        return Ok(());
+                    }
+                }
+                other => return other,
+            }
+        }
+    }
+}
+
+impl DeviceTerminalFactory {
+    fn run_connection(
+        &self,
+        current_size: &mut TerminalSize,
+        commands: &mpsc::Receiver<TerminalTransportCommand>,
+        events: &async_channel::Sender<TerminalTransportEvent>,
+        reconnecting: bool,
+    ) -> Result<()> {
+        let initial_size = *current_size;
         let size = DeviceSize::new(
             initial_size.columns().clamp(1, 1000) as u16,
             initial_size.rows().clamp(1, 1000) as u16,
@@ -75,6 +108,8 @@ impl TerminalTransport for DeviceTerminalFactory {
         let cancelled = Arc::new(AtomicBool::new(false));
         let exchange: Arc<std::sync::Mutex<Option<ActiveSerialExchange>>> =
             Arc::new(std::sync::Mutex::new(None));
+        let ready = Arc::new(AtomicBool::new(!reconnecting));
+        let worker_ready = ready.clone();
         let worker_cancelled = cancelled.clone();
         let worker_events = events.clone();
         let worker_exchange = exchange.clone();
@@ -84,6 +119,9 @@ impl TerminalTransport for DeviceTerminalFactory {
         let worker = std::thread::Builder::new()
             .name("shelllf-lan-terminal".into())
             .spawn(move || {
+                if reconnecting {
+                    core.wait_for_peer(&peer, &worker_cancelled)?;
+                }
                 let mut forward = |event| {
                     if let DeviceEvent::Output(bytes) = &event
                         && let Some(exchange) = worker_exchange
@@ -94,7 +132,21 @@ impl TerminalTransport for DeviceTerminalFactory {
                         exchange.receive(bytes, Instant::now());
                     }
                     let event = match event {
-                        DeviceEvent::Started => TerminalTransportEvent::Started,
+                        DeviceEvent::Started => {
+                            if reconnecting {
+                                let text = crate::i18n::t!("lan.reconnected");
+                                if !send_event(
+                                    &worker_events,
+                                    TerminalTransportEvent::Output(
+                                        format!("\r\n{text}\r\n").into_bytes(),
+                                    ),
+                                ) {
+                                    return Err(io::ErrorKind::BrokenPipe.into());
+                                }
+                            }
+                            worker_ready.store(true, Ordering::Release);
+                            TerminalTransportEvent::Started
+                        }
                         DeviceEvent::Output(bytes) => TerminalTransportEvent::Output(bytes),
                         DeviceEvent::Closed => {
                             if let Some(exchange) = worker_exchange
@@ -167,6 +219,32 @@ impl TerminalTransport for DeviceTerminalFactory {
                     active.poll(Instant::now());
                 }
                 match commands.recv_timeout(Duration::from_millis(20)) {
+                    Ok(TerminalTransportCommand::Shutdown)
+                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        shutdown = true;
+                        break;
+                    }
+                    Ok(TerminalTransportCommand::Resize(size)) => {
+                        *current_size = size;
+                        let size = DeviceSize::new(
+                            size.columns().clamp(1, 1000) as u16,
+                            size.rows().clamp(1, 1000) as u16,
+                        )?;
+                        ensure!(
+                            input.try_send(DeviceInput::Resize(size)).is_ok(),
+                            "device_input_backpressure"
+                        );
+                    }
+                    // Never carry keystrokes, break signals or command groups into
+                    // a new shell. Requests with reply channels fail on drop.
+                    Ok(command) if !ready.load(Ordering::Acquire) => {
+                        if let TerminalTransportCommand::CommandGroupWrite { id, .. } = command {
+                            send_event(
+                                events,
+                                TerminalTransportEvent::CommandGroupWritten { id, success: false },
+                            );
+                        }
+                    }
                     Ok(TerminalTransportCommand::SerialExchange(request)) => {
                         if !matches!(&self.target, TerminalTarget::Device(device) if device.kind == DeviceKind::Serial)
                         {
@@ -228,18 +306,8 @@ impl TerminalTransport for DeviceTerminalFactory {
                             input.try_send(DeviceInput::Write(bytes.to_vec())).is_ok()
                         };
                         send_event(
-                            &events,
+                            events,
                             TerminalTransportEvent::CommandGroupWritten { id, success },
-                        );
-                    }
-                    Ok(TerminalTransportCommand::Resize(size)) => {
-                        let size = DeviceSize::new(
-                            size.columns().clamp(1, 1000) as u16,
-                            size.rows().clamp(1, 1000) as u16,
-                        )?;
-                        ensure!(
-                            input.try_send(DeviceInput::Resize(size)).is_ok(),
-                            "device_input_backpressure"
                         );
                     }
                     Ok(TerminalTransportCommand::SendBreak) if matches!(&self.target, TerminalTarget::Device(device) if device.kind == DeviceKind::Serial) =>
@@ -255,18 +323,6 @@ impl TerminalTransport for DeviceTerminalFactory {
                             input.try_send(DeviceInput::Break).is_ok(),
                             "device_input_backpressure"
                         );
-                    }
-                    Ok(TerminalTransportCommand::Shutdown)
-                    | Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        if let Some(active) = exchange
-                            .lock()
-                            .unwrap_or_else(|error| error.into_inner())
-                            .as_mut()
-                        {
-                            active.disconnected();
-                        }
-                        shutdown = true;
-                        break;
                     }
                     Ok(
                         TerminalTransportCommand::Exec(request)
@@ -298,6 +354,11 @@ impl TerminalTransport for DeviceTerminalFactory {
             .map_err(|_| anyhow::anyhow!("device_connection_lost"))?;
         if shutdown {
             return Ok(());
+        }
+        if let Err(error) = &finished
+            && error.is::<shellrs_lan::StreamInterrupted>()
+        {
+            return finished;
         }
         result.and(finished).map_err(|error| {
             let error = if matches!(&self.target, TerminalTarget::Ssh(_))

@@ -173,6 +173,9 @@ pub struct FilePane {
     pub(super) current: bool,
     path_select: Entity<SelectState<PathChoices>>,
     selection: Selection,
+    /// Only the active GPUI drag owns the remote paths after drag start.
+    #[cfg(windows)]
+    pub(super) outgoing: std::rc::Weak<Vec<String>>,
     menu_hit: Rc<RefCell<Option<MenuHit>>>,
     /// Where the list and its rows are, and the selection rectangle.
     marquee: ListMarquee,
@@ -288,6 +291,8 @@ impl FilePane {
             current: side == PaneSide::Remote,
             path_select,
             selection: Selection::default(),
+            #[cfg(windows)]
+            outgoing: Default::default(),
             menu_hit: Rc::default(),
             marquee: ListMarquee::default(),
             history: NavigationHistory::default(),
@@ -471,6 +476,10 @@ impl FilePane {
         cx: &mut Context<Self>,
     ) {
         self.connection = connection;
+        #[cfg(windows)]
+        if connection != ConnectionState::Connected {
+            self.outgoing = Default::default();
+        }
         self.transfer_enabled = transfer;
         self.sync_listing(cx);
         cx.notify();
@@ -1382,9 +1391,9 @@ impl Render for FilePane {
                 })
                 .when(self.transfer_enabled, |this| {
                     if remote {
-                        offer_drop::<PathBuf>(this)
+                        offer_drop::<PathBuf>(this, sid)
                     } else {
-                        offer_drop::<String>(this)
+                        offer_drop::<String>(this, sid)
                     }
                 })
                 .map(|this| {

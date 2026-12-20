@@ -1120,3 +1120,157 @@ fn ipv6_multicast_discovers_an_isolated_node_and_honors_hidden_mode() {
         "accepted"
     );
 }
+
+#[test]
+fn collaboration_pins_and_restores_only_confirmed_identities() {
+    let (dir, a, _, _) = fixture("A");
+    let (_b_dir, b, _, _) = fixture("B");
+    let (_c_dir, c, _, _) = fixture("C");
+    let _local = running(&a);
+    let other = running(&b);
+    let third = running(&c);
+    let saved = a.inspect(other.tcp_address).unwrap();
+    a.pair_password(saved.clone(), "correct horse battery")
+        .unwrap();
+    let mut replies = vec![saved.clone(), a.inspect(third.tcp_address).unwrap()];
+    let presence = a.refresh_presence(replies.clone()).unwrap();
+    assert!(presence.online.contains(b.id()));
+    assert_eq!(presence.nearby, [replies[1].clone()]);
+    a.pair_password(replies[1].clone(), "correct horse battery")
+        .unwrap();
+    let last = a.peers().pop().unwrap();
+    a.set_pinned(&last.id, true).unwrap();
+    assert_eq!(a.peers()[0], last);
+    assert!(
+        Core::load_client(dir.path(), "A")
+            .unwrap()
+            .is_pinned(&last.id)
+    );
+    drop(other);
+    replies[0].endpoint = third.tcp_address;
+    assert!(
+        !a.refresh_presence(replies.clone())
+            .unwrap()
+            .online
+            .contains(b.id())
+    );
+    assert_eq!(
+        a.peers()
+            .iter()
+            .find(|device| device.id == b.id())
+            .unwrap()
+            .endpoint,
+        saved.endpoint
+    );
+    let moved = Network::start(b.clone(), std::net::Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    replies[0].endpoint = moved.tcp_address;
+    assert!(a.refresh_presence(replies).unwrap().online.contains(b.id()));
+    assert_eq!(
+        a.peers()
+            .iter()
+            .find(|device| device.id == b.id())
+            .unwrap()
+            .endpoint,
+        moved.tcp_address
+    );
+    b.revoke(a.id()).unwrap();
+    assert!(
+        !a.refresh_presence(Vec::new())
+            .unwrap()
+            .online
+            .contains(b.id())
+    );
+    a.forget(&last.id).unwrap();
+    assert!(!a.is_pinned(&last.id));
+    assert!(a.set_pinned(&last.id, true).is_err());
+}
+
+#[test]
+fn collaboration_files_require_consent_and_cannot_overwrite_or_survive_revocation() {
+    let (_a_dir, a, _, _) = fixture("A");
+    let (_b_dir, b, _, _) = fixture("B");
+    let _local = running(&a);
+    let other = running(&b);
+    let path = tempfile::tempdir().unwrap();
+    let folder = tempfile::tempdir().unwrap();
+    let file = path.path().join("文件.bin");
+    let dest = folder.path().join("文件.bin");
+    let bytes = (0..1_100_021).map(|i| i as u8).collect::<Vec<_>>();
+    std::fs::write(&file, &bytes).unwrap();
+    let send = || {
+        let a = a.clone();
+        let target = b.id().to_owned();
+        let file = file.clone();
+        std::thread::spawn(move || a.send_file(&target, &file, &AtomicBool::new(false)))
+    };
+    assert!(send().join().unwrap().is_err());
+    a.pair_password(
+        a.inspect(other.tcp_address).unwrap(),
+        "correct horse battery",
+    )
+    .unwrap();
+    let incoming = || {
+        let worker = send();
+        assert!(eventually(|| !b.file_offers().is_empty()));
+        let offer = b.file_offers().pop().unwrap();
+        assert_eq!(offer.size, bytes.len() as u64);
+        assert_eq!(offer.sender, "A");
+        (worker, offer.token)
+    };
+    let (worker, token) = incoming();
+    assert!(!dest.exists());
+    b.answer_file(token, None).unwrap();
+    assert!(worker.join().unwrap().is_err());
+    assert!(b.answer_file(token, Some(folder.path().into())).is_err());
+    assert_eq!(folder.path().read_dir().unwrap().count(), 0);
+    let (worker, token) = incoming();
+    b.answer_file(token, Some(folder.path().into())).unwrap();
+    worker.join().unwrap().unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(), bytes);
+    assert_eq!(b.take_file_result().unwrap().unwrap(), "文件.bin");
+    std::fs::write(&dest, b"original").unwrap();
+    let (worker, token) = incoming();
+    b.answer_file(token, Some(folder.path().into())).unwrap();
+    assert!(worker.join().unwrap().is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"original");
+    assert_eq!(
+        b.take_file_result().unwrap().unwrap_err().to_string(),
+        "file_exists"
+    );
+    let (worker, token) = incoming();
+    b.revoke(a.id()).unwrap();
+    assert!(b.answer_file(token, Some(folder.path().into())).is_err());
+    assert!(worker.join().unwrap().is_err());
+    assert!(send().join().unwrap().is_err());
+    assert!(b.file_offers().is_empty());
+    assert_eq!(folder.path().read_dir().unwrap().count(), 1);
+}
+
+#[test]
+fn collaboration_recovery_obeys_cancellation_and_rechecks_permissions() {
+    let (_a_dir, a, _, _) = fixture("A");
+    let (_b_dir, b, _, _) = fixture("B");
+    let _local = running(&a);
+    let other = running(&b);
+    a.pair_password(
+        a.inspect(other.tcp_address).unwrap(),
+        "correct horse battery",
+    )
+    .unwrap();
+    let endpoint = other.tcp_address;
+    drop(other);
+    assert!(a.wait_for_peer(b.id(), &AtomicBool::new(true)).is_err());
+    let worker = {
+        let a = a.clone();
+        let peer = b.id().to_owned();
+        std::thread::spawn(move || a.wait_for_peer(&peer, &AtomicBool::new(false)))
+    };
+    std::thread::sleep(Duration::from_millis(1200));
+    let _returned = Network::start(b.clone(), endpoint.ip(), endpoint.port(), 0).unwrap();
+    worker.join().unwrap().unwrap();
+    b.revoke(a.id()).unwrap();
+    let error = a
+        .wait_for_peer(b.id(), &AtomicBool::new(false))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "device_not_authorized");
+}

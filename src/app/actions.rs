@@ -430,7 +430,11 @@ id_actions! {
     GrantSerialDebug((RemoteTerminalId, String, bool));
     SetSerialBackspace(SerialBackspaceChoice);
     AutoSerialFiles(RemoteTerminalId);
+    SelectBoardChannel((RemoteTerminalId, crate::host::MonitorChannel));
+    CancelBoardProbe(RemoteTerminalId);
+    CancelSerialTransfer((RemoteTerminalId, u64));
     UploadSerialFile(RemoteTerminalId);
+    DeploySerialProgram(RemoteTerminalId);
     DownloadSerialFile(RemoteTerminalId);
     StartTerminalRecording(RemoteTerminalId);
     StopTerminalRecording(RemoteTerminalId);

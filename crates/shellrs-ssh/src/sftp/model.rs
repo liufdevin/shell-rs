@@ -454,6 +454,11 @@ impl TransferProgress {
         self.total_bytes = total;
         self
     }
+    /// Measured payload throughput for transports that supply their own meter.
+    pub fn with_bytes_per_second(mut self, rate: u64) -> Self {
+        self.bytes_per_second = rate;
+        self
+    }
     /// The file in flight, for fakes and tests.
     pub fn with_current(
         mut self,

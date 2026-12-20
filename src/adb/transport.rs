@@ -46,6 +46,51 @@ struct Worker {
     checked: Instant,
 }
 
+struct FileMeter {
+    start: Instant,
+    sampled: Instant,
+    size: u64,
+    source: String,
+    destination: String,
+}
+
+impl FileMeter {
+    fn new(size: u64, source: String, destination: String) -> Self {
+        let start = Instant::now();
+        Self {
+            start,
+            sampled: start,
+            size,
+            source,
+            destination,
+        }
+    }
+
+    fn due(&mut self) -> bool {
+        if self.sampled.elapsed() < Duration::from_millis(750) {
+            return false;
+        }
+        self.sampled = Instant::now();
+        true
+    }
+
+    fn report(&self, worker: &Worker, bytes: u64) {
+        if bytes == 0 || bytes > self.size {
+            return;
+        }
+        let rate = (bytes as f64 / self.start.elapsed().as_secs_f64().max(0.001)) as u64;
+        worker.emit(SftpEvent::Progress(
+            TransferProgress::new(TransferPhase::Transferring)
+                .with_direction(worker.direction)
+                .with_bytes(worker.bytes.saturating_add(bytes), worker.total)
+                .with_total(worker.items)
+                .with_current(&self.source, &self.destination, bytes, self.size)
+                .with_bytes_per_second(rate)
+                .with_details(worker.details.clone()),
+        ));
+    }
+}
+
 #[derive(Debug)]
 struct Cancelled;
 impl std::fmt::Display for Cancelled {
@@ -433,7 +478,12 @@ impl Worker {
             &source.to_string_lossy(),
             target.as_str(),
         );
-        self.push_file(source, target, existing.as_ref().map(FileStamp::of))?;
+        self.push_file(
+            source,
+            target,
+            existing.as_ref().map(FileStamp::of),
+            Some(metadata.len()),
+        )?;
         self.bytes = self.bytes.saturating_add(metadata.len());
         self.details.push(TransferDetail::done(target.to_string()));
         self.progress(
@@ -449,6 +499,7 @@ impl Worker {
         source: &Path,
         target: &RemotePath,
         expected: Option<FileStamp>,
+        size: Option<u64>,
     ) -> Result<()> {
         validate_remote_mutation(target)?;
         self.verify()?;
@@ -457,6 +508,14 @@ impl Worker {
             uuid::Uuid::new_v4().simple()
         ))?;
         let connection = self.connection.clone();
+        let mut meter = size.map(|size| {
+            FileMeter::new(
+                size,
+                source.to_string_lossy().into_owned(),
+                target.to_string(),
+            )
+        });
+        let mut sampling: Option<std::sync::mpsc::Receiver<Option<u64>>> = None;
         let result = connection
             .run(
                 &[
@@ -465,7 +524,40 @@ impl Worker {
                     OsStr::new(temporary.as_str()),
                 ],
                 Duration::from_secs(1800),
-                &mut || self.control(),
+                &mut || {
+                    if self.control() {
+                        return true;
+                    }
+                    if let Some(meter) = &mut meter {
+                        if let Some(receiver) = &sampling {
+                            match receiver.try_recv() {
+                                Ok(bytes) => {
+                                    if let Some(bytes) = bytes {
+                                        meter.report(self, bytes);
+                                    }
+                                    sampling = None;
+                                }
+                                Err(std::sync::mpsc::TryRecvError::Disconnected) => sampling = None,
+                                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                            }
+                        }
+                        if sampling.is_none() && meter.due() {
+                            let (sender, receiver) = std::sync::mpsc::channel();
+                            sampling = Some(receiver);
+                            let path = temporary.clone();
+                            let device = connection.clone();
+                            std::thread::spawn(move || {
+                                let size = device
+                                    .metadata(path.as_str(), &mut || false)
+                                    .ok()
+                                    .flatten()
+                                    .map(|meta| meta.size());
+                                let _ = sender.send(size);
+                            });
+                        }
+                    }
+                    false
+                },
             )
             .and_then(|_| {
                 self.verify()?;
@@ -566,7 +658,12 @@ impl Worker {
                 .parent()
                 .ok_or_else(|| anyhow!(t!("adb.invalid_path")))?,
         )?;
-        self.pull_file(source, temporary.path(), None)?;
+        let meter = FileMeter::new(
+            metadata.size(),
+            source.to_string(),
+            target.to_string_lossy().into_owned(),
+        );
+        self.pull_file(source, temporary.path(), None, Some(meter))?;
         let current = std::fs::symlink_metadata(target).ok();
         if current.as_ref().map(FileStamp::local) != existing.as_ref().map(FileStamp::local) {
             bail!(t!("adb.file_changed"));
@@ -589,7 +686,13 @@ impl Worker {
         Ok(())
     }
 
-    fn pull_file(&mut self, source: &RemotePath, target: &Path, limit: Option<u64>) -> Result<()> {
+    fn pull_file(
+        &mut self,
+        source: &RemotePath,
+        target: &Path,
+        limit: Option<u64>,
+        mut meter: Option<FileMeter>,
+    ) -> Result<()> {
         self.verify()?;
         let expected = self.metadata(source)?.as_ref().map(FileStamp::of);
         self.connection.clone().run(
@@ -600,6 +703,12 @@ impl Worker {
             ],
             Duration::from_secs(1800),
             &mut || {
+                if let Some(meter) = &mut meter
+                    && meter.due()
+                    && let Ok(metadata) = target.metadata()
+                {
+                    meter.report(self, metadata.len());
+                }
                 self.control()
                     || limit.is_some_and(|limit| {
                         std::fs::metadata(target).is_ok_and(|metadata| metadata.len() > limit)
@@ -631,7 +740,7 @@ impl Worker {
             }
             let temporary = tempfile::NamedTempFile::new()
                 .map_err(|error| ReadFailure::Failed(error.to_string()))?;
-            this.pull_file(path, temporary.path(), Some(limit))
+            this.pull_file(path, temporary.path(), Some(limit), None)
                 .map_err(|error| match std::fs::metadata(temporary.path()) {
                     Ok(metadata) if metadata.len() > limit => ReadFailure::TooLarge(metadata.len()),
                     _ => ReadFailure::Failed(error.to_string()),
@@ -669,8 +778,13 @@ impl Worker {
                 .map_err(|error| SaveFailure::Failed(error.to_string()))?;
             std::fs::write(temporary.path(), bytes)
                 .map_err(|error| SaveFailure::Failed(error.to_string()))?;
-            this.push_file(temporary.path(), path, current.as_ref().map(FileStamp::of))
-                .map_err(|error| SaveFailure::Failed(error.to_string()))?;
+            this.push_file(
+                temporary.path(),
+                path,
+                current.as_ref().map(FileStamp::of),
+                None,
+            )
+            .map_err(|error| SaveFailure::Failed(error.to_string()))?;
             this.metadata(path)
                 .map_err(|error| SaveFailure::Failed(error.to_string()))?
                 .as_ref()
@@ -688,7 +802,7 @@ impl Worker {
         if metadata.kind() != EntryKind::File {
             return Err(ReadFailure::NotFile);
         }
-        self.pull_file(path, local, None)
+        self.pull_file(path, local, None, None)
             .map_err(|error| ReadFailure::Failed(error.to_string()))?;
         Ok(FileStamp::of(&metadata))
     }
@@ -705,7 +819,7 @@ impl Worker {
         if expected.is_some() && current.as_ref().map(FileStamp::of) != expected {
             return Err(SaveFailure::Changed);
         }
-        self.push_file(local, path, current.as_ref().map(FileStamp::of))
+        self.push_file(local, path, current.as_ref().map(FileStamp::of), None)
             .map_err(|error| SaveFailure::Failed(error.to_string()))?;
         self.metadata(path)
             .map_err(|error| SaveFailure::Failed(error.to_string()))?
@@ -1045,6 +1159,36 @@ mod tests {
         commands.send_blocking(SftpCommand::Shutdown).unwrap();
         worker.join().unwrap().unwrap();
         assert_eq!(fake.rejected.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn running_push_reports_staged_bytes_before_commit() {
+        let fake = Arc::new(FakeAdb::default());
+        fake.hold_push.store(true, Ordering::SeqCst);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("program");
+        std::fs::write(&path, vec![1; 16384]).unwrap();
+        let (commands, events, thread) = start(&fake);
+        commands
+            .send_blocking(SftpCommand::Upload(
+                UploadRequest::new(vec![path], RemotePath::new("/").unwrap()).unwrap(),
+            ))
+            .unwrap();
+        let SftpEvent::Progress(sample) = event(
+            &events,
+            |event| matches!(event,SftpEvent::Progress(progress) if progress.bytes_per_second()>0),
+        ) else {
+            unreachable!()
+        };
+        assert_eq!(sample.current(), "/program");
+        assert_eq!(sample.current_bytes(), 16384);
+        assert_eq!(sample.current_total(), 16384);
+        assert_eq!(sample.succeeded(), 0);
+        assert!(!fake.entries.lock().unwrap().contains_key("/program"));
+        fake.hold_push.store(false, Ordering::SeqCst);
+        assert_eq!(completed(&events).succeeded(), 1);
+        commands.send_blocking(SftpCommand::Shutdown).unwrap();
+        thread.join().unwrap().unwrap();
     }
 
     #[test]

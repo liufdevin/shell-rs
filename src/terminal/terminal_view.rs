@@ -62,6 +62,7 @@ pub const TERMINAL_FIND_KEY_CONTEXT: &str = "TerminalFind";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct TerminalPresentation {
+    serial_progress: Option<String>,
     status: TerminalStatus,
     generation: u64,
     title: Option<String>,
@@ -1241,6 +1242,7 @@ impl TerminalView {
 
     pub(super) fn presentation(&self, cx: &App) -> TerminalPresentation {
         TerminalPresentation {
+            serial_progress: self.serial_progress(cx),
             status: self.status(cx),
             generation: self.generation(cx),
             title: self.title(cx),
@@ -1393,6 +1395,41 @@ impl TerminalView {
         self.serial_service_config.is_some()
     }
 
+    pub(crate) fn serial_input_revision(&self, cx: &App) -> u64 {
+        self.engine.read(cx).input_revision()
+    }
+
+    pub(crate) fn serial_progress(&self, cx: &App) -> Option<String> {
+        self.engine.read(cx).serial_progress()
+    }
+
+    pub(crate) fn cancel_serial_transfer(&self, cx: &App) {
+        self.engine.read(cx).cancel_serial_transfer();
+    }
+
+    pub(crate) fn serial_drop_ready(&self, cx: &App) -> bool {
+        let engine = self.engine.read(cx);
+        engine.serial_query_allowed() && !engine.serial_isp_active()
+    }
+
+    pub(crate) fn serial_board_probe(
+        &self,
+        full: bool,
+        background: bool,
+        cx: &App,
+    ) -> Option<std::sync::mpsc::Receiver<super::ExecResult>> {
+        let engine = self.engine.read(cx);
+        if !self.serial_drop_ready(cx) {
+            return None;
+        }
+        let command = crate::serial::files::board_command(full);
+        if background {
+            engine.monitor(command)
+        } else {
+            engine.exec(command)
+        }
+    }
+
     pub(crate) fn serial_service_channel(&self) -> crate::host::MonitorChannel {
         self.serial_service_override
             .or_else(|| {
@@ -1470,6 +1507,15 @@ impl TerminalView {
             .1
             .status()
             .adb
+    }
+
+    pub(crate) fn serial_service_boot(&self, cx: &App) -> Option<String> {
+        self.serial_services
+            .borrow()
+            .as_ref()
+            .filter(|(on, _)| *on == self.generation(cx))?
+            .1
+            .boot_id()
     }
 
     pub(crate) fn serial_service_ssh(&self, cx: &App) -> Option<crate::host::HostLogin> {

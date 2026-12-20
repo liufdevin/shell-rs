@@ -271,6 +271,12 @@ impl ToolSidebar {
             .update(cx, |monitor, cx| monitor.set_connector(connector, cx));
     }
 
+    pub fn monitor_connector(
+        &self,
+    ) -> Option<std::sync::Arc<dyn crate::monitor::MonitorConnector>> {
+        self.monitor_connector.clone()
+    }
+
     pub fn assistant(&self) -> &Entity<AssistantPanel> {
         &self.assistant
     }
@@ -831,6 +837,10 @@ impl Panel for ToolSidebar {
 
 impl Render for ToolSidebar {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let deploy_terminal = self
+            .remote()
+            .filter(|terminal| terminal.serial && !terminal.shell_only)
+            .map(|terminal| terminal.id);
         let serial_controls = serial_transfer_controls_visible(
             self.remote().is_some_and(|terminal| terminal.serial),
             self.files
@@ -921,9 +931,30 @@ impl Render for ToolSidebar {
                         .child(div().flex_1().min_h_0().child(self.snippets.clone()))
                         .into_any_element(),
                     ToolKind::History => self.history.clone().into_any_element(),
-                    ToolKind::Files if serial_controls => v_flex()
+                    ToolKind::Files if serial_controls || deploy_terminal.is_some() => v_flex()
                         .size_full()
-                        .child(self.serial_files(cx))
+                        .when(serial_controls, |view| view.child(self.serial_files(cx)))
+                        .when_some(deploy_terminal, |view, id| {
+                            let dispatch = self.dispatch.clone();
+                            view.child(
+                                v_flex()
+                                    .px_3()
+                                    .pb_3()
+                                    .when(!serial_controls, |row| row.pt_3())
+                                    .child(
+                                        Button::new("serial-files-deploy")
+                                            .small()
+                                            .label(t!("deploy.open"))
+                                            .on_click(move |_, window, cx| {
+                                                dispatch.dispatch_action(
+                                                    &crate::app::DeploySerialProgram(id),
+                                                    window,
+                                                    cx,
+                                                )
+                                            }),
+                                    ),
+                            )
+                        })
                         .when_some(self.files.clone(), |view, files| {
                             view.child(div().flex_1().min_h_0().child(files))
                         })

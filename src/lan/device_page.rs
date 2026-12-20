@@ -1,6 +1,6 @@
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, StyledExt as _,
-    button::Button, checkbox::Checkbox, h_flex, v_flex,
+    ActiveTheme as _, Disableable as _, Selectable as _, Sizable as _, button::Button,
+    checkbox::Checkbox, h_flex, scroll::ScrollableElement as _, v_flex,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -31,38 +31,50 @@ pub(super) fn local(service: &LanService, cx: &App) -> AnyElement {
         .as_ref()
         .is_some_and(|core| core.device_access_enabled());
     let mut section = v_flex()
-        .gap_3()
+        .gap_2()
         .child(
-            div()
-                .text_sm()
-                .font_medium()
-                .child(t!("lan.devices.local_title")),
+            h_flex()
+                .justify_between()
+                .items_center()
+                .flex_wrap()
+                .gap_2()
+                .child(
+                    div()
+                        .text_sm()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(t!("lan.devices.local_title")),
+                )
+                .child(button(
+                    "lan-refresh-local-devices",
+                    t!("lan.devices.refresh_local"),
+                    LanCommand::RefreshLocalDevices,
+                    core.is_none() || service.busy,
+                )),
         )
         .child(
-            div()
-                .text_sm()
-                .text_color(cx.theme().muted_foreground)
-                .child(t!("lan.devices.help")),
-        )
-        .child(
-            Checkbox::new("lan-device-access")
-                .label(t!("lan.devices.enable"))
-                .checked(enabled)
-                .disabled(core.is_none() || service.busy)
-                .on_click(|enabled, window, cx| {
-                    window.dispatch_action(
-                        Box::new(LanAction(LanCommand::EnableDeviceAccess(*enabled))),
-                        cx,
-                    )
-                }),
-        )
-        .child(button(
-            "lan-refresh-local-devices",
-            t!("lan.devices.refresh_local"),
-            LanCommand::RefreshLocalDevices,
-            core.is_none() || service.busy,
-        ))
-        .child(div().text_sm().child(t!("lan.devices.whitelist")));
+            h_flex()
+                .gap_3()
+                .items_center()
+                .flex_wrap()
+                .child(
+                    Checkbox::new("lan-device-access")
+                        .label(t!("lan.devices.enable"))
+                        .checked(enabled)
+                        .disabled(core.is_none() || service.busy)
+                        .on_click(|enabled, window, cx| {
+                            window.dispatch_action(
+                                Box::new(LanAction(LanCommand::EnableDeviceAccess(*enabled))),
+                                cx,
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t!("lan.devices.enable_help")),
+                ),
+        );
     if devices.is_empty() {
         section = section.child(
             div()
@@ -76,12 +88,12 @@ pub(super) fn local(service: &LanService, cx: &App) -> AnyElement {
         section = section.child(
             Checkbox::new(SharedString::from(format!("lan-device-share-{id}")))
                 .label(format!(
-                    "{} · {} · {} · {}",
+                    "{} · {} · {}",
                     kind_label(device.kind),
                     device.name,
-                    device.address,
-                    device.detail
+                    device.address
                 ))
+                .tooltip(device.detail.clone())
                 .checked(shared.contains(&id))
                 .disabled(service.busy)
                 .on_click(move |shared, window, cx| {
@@ -118,7 +130,7 @@ pub(super) fn permissions(service: &LanService, cx: &App) -> AnyElement {
         .as_ref()
         .map(|core| core.shared_devices())
         .unwrap_or_default();
-    let mut section = v_flex().gap_3();
+    let mut section = v_flex().gap_2();
     let grants = service.grants();
     let selected = service
         .permission_peer
@@ -128,9 +140,19 @@ pub(super) fn permissions(service: &LanService, cx: &App) -> AnyElement {
     section = section.child(
         div()
             .text_sm()
-            .font_medium()
+            .font_weight(FontWeight::MEDIUM)
             .child(t!("lan.devices.permissions")),
     );
+    if grants.is_empty() {
+        return section
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("lan.empty.authorizations")),
+            )
+            .into_any_element();
+    }
     let mut choices = h_flex().gap_2().flex_wrap();
     for grant in &grants {
         let peer = grant.id.clone();
@@ -151,12 +173,33 @@ pub(super) fn permissions(service: &LanService, cx: &App) -> AnyElement {
     section = section.child(choices);
     if let (Some(core), Some(peer)) = (&core, selected) {
         let allowed = core.device_permissions(peer);
-        section = section.child(button(
-            SharedString::from(format!("lan-device-revoke-{peer}")),
-            t!("lan.devices.revoke_control"),
-            LanCommand::RevokeDevices(peer.clone()),
-            false,
-        ));
+        section = section.child(
+            h_flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .flex_wrap()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(t!("lan.devices.granted_count", count = allowed.len())),
+                )
+                .child(button(
+                    SharedString::from(format!("lan-device-revoke-{peer}")),
+                    t!("lan.devices.revoke_control"),
+                    LanCommand::RevokeDevices(peer.clone()),
+                    allowed.is_empty(),
+                )),
+        );
+        if devices.iter().all(|device| !shared.contains(&device.id)) {
+            section = section.child(
+                div()
+                    .text_sm()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("lan.empty.shared_devices")),
+            );
+        }
         for device in devices.iter().filter(|device| shared.contains(&device.id)) {
             let (peer, id) = (peer.clone(), device.id.clone());
             section = section.child(
@@ -186,16 +229,16 @@ pub(super) fn permissions(service: &LanService, cx: &App) -> AnyElement {
             div()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child(t!("lan.devices.permission_help")),
+                .child(t!("lan.devices.permission_help_short")),
         )
         .into_any_element()
 }
 
 pub(super) fn remote(service: &LanService, cx: &App) -> AnyElement {
-    let mut section = v_flex().gap_3().child(
+    let mut section = v_flex().gap_2().child(
         div()
             .text_sm()
-            .font_medium()
+            .font_weight(FontWeight::MEDIUM)
             .child(t!("lan.devices.remote_title")),
     );
     if let Some(peer) = &service.device_peer {
@@ -211,14 +254,32 @@ pub(super) fn remote(service: &LanService, cx: &App) -> AnyElement {
             section = section.child(
                 v_flex()
                     .gap_2()
-                    .py_3()
-                    .border_b_1()
+                    .p_2p5()
+                    .rounded_md()
+                    .border_1()
                     .border_color(cx.theme().border)
-                    .child(div().text_sm().font_medium().child(format!(
-                        "{} · {}",
-                        kind_label(device.kind),
-                        device.name
-                    )))
+                    .bg(cx.theme().background)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(device.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .px_1p5()
+                                    .py_0p5()
+                                    .rounded_sm()
+                                    .bg(cx.theme().muted)
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(kind_label(device.kind)),
+                            ),
+                    )
                     .child(
                         div()
                             .text_xs()
@@ -273,10 +334,10 @@ pub(super) fn remote(service: &LanService, cx: &App) -> AnyElement {
 }
 
 pub(super) fn activity(service: &LanService, cx: &App) -> AnyElement {
-    let mut section = v_flex().gap_3().child(
+    let mut section = v_flex().gap_2().child(
         div()
             .text_sm()
-            .font_medium()
+            .font_weight(FontWeight::MEDIUM)
             .child(t!("lan.devices.active")),
     );
     if let Some(core) = service.core() {
@@ -294,10 +355,16 @@ pub(super) fn activity(service: &LanService, cx: &App) -> AnyElement {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(format!(
+                    .justify_between()
+                    .rounded_md()
+                    .border_1()
+                    .border_color(cx.theme().border)
+                    .px_2p5()
+                    .py_1p5()
+                    .child(div().text_xs().child(format!(
                         "{} · {} · {}",
                         active.peer, active.source, active.device
-                    ))
+                    )))
                     .child(button(
                         SharedString::from(format!("lan-device-disconnect-{}", active.id)),
                         t!("lan.devices.disconnect"),
@@ -307,14 +374,20 @@ pub(super) fn activity(service: &LanService, cx: &App) -> AnyElement {
             );
         }
         section = section
-            .child(div().text_sm().font_medium().child(t!("lan.devices.audit")))
+            .child(
+                div()
+                    .pt_2()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(t!("lan.devices.audit")),
+            )
             .child(
                 div()
                     .text_xs()
                     .text_color(cx.theme().muted_foreground)
-                    .child(t!("lan.devices.audit_help")),
+                    .child(t!("lan.devices.audit_help_short")),
             );
-        let mut entries = v_flex().id("lan-device-audit").role(Role::List).gap_2();
+        let mut entries = v_flex().id("lan-device-audit").role(Role::List).gap_1p5();
         let grants = service.grants();
         let audit = core.audit();
         if audit.is_empty() {
@@ -377,7 +450,7 @@ pub(super) fn activity(service: &LanService, cx: &App) -> AnyElement {
                     .child(text),
             );
         }
-        section = section.child(entries);
+        section = section.child(div().max_h_64().overflow_y_scrollbar().child(entries));
     }
     section.into_any_element()
 }

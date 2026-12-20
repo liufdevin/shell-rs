@@ -25,6 +25,10 @@ use crate::{
 pub enum RemoteRequest {
     Status,
     WakeInfo,
+    OfferFile {
+        name: String,
+        size: u64,
+    },
     Hosts,
     Execute {
         host: String,
@@ -232,7 +236,7 @@ impl Network {
                     if !is_lan(address.ip()) { continue; }
                     let Ok(permit) = connections.clone().try_acquire_owned() else { continue };
                     let handler = PeerHandler { core: server_core.clone(), address, key: None, peer: None, channel: None,
-                        used: false, cancel: Arc::new(AtomicBool::new(false)), device_input: None, input_buffer: Vec::new(), _permit: permit };
+                        used: false, cancel: Arc::new(AtomicBool::new(false)), device_input: None, file_input: None, input_buffer: Vec::new(), _permit: permit };
                     let configuration = configuration.clone();
                     tokio::spawn(async move {
                         if let Ok(Ok(session)) = tokio::time::timeout(Duration::from_secs(5), server::run_stream(configuration, stream, handler)).await {
@@ -257,6 +261,7 @@ impl Network {
 impl Drop for Network {
     fn drop(&mut self) {
         self.core.running.store(false, Ordering::Release);
+        self.core.state.lock().unwrap().transfers.clear();
         self.core.revoke_serial_tabs(None);
         self.core.sleep.reset();
         self.core.invalidate_device_access();
@@ -276,6 +281,7 @@ struct PeerHandler {
     used: bool,
     cancel: Arc<AtomicBool>,
     device_input: Option<tokio::sync::mpsc::Sender<DeviceInput>>,
+    file_input: Option<crate::files::FileInput>,
     input_buffer: Vec<u8>,
     _permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -431,21 +437,40 @@ impl server::Handler for PeerHandler {
             return Ok(());
         }
         session.channel_success(channel)?;
+        let file = if matches!(request, RemoteRequest::OfferFile { .. }) {
+            let (input, incoming) = crate::files::file_channel();
+            self.file_input = Some(input);
+            Some(incoming)
+        } else {
+            None
+        };
         let core = self.core.clone();
         let address = self.address.ip();
         let cancel = self.cancel.clone();
         let handle = session.handle();
         tokio::spawn(async move {
-            let result = serve(
-                core,
-                peer,
-                address,
-                channel,
-                &handle,
-                request,
-                cancel.clone(),
-            )
-            .await;
+            let result =
+                if let (Some(file), RemoteRequest::OfferFile { name, size }) = (file, &request) {
+                    let offer = crate::files::IncomingRequest {
+                        peer,
+                        source: address,
+                        name: name.clone(),
+                        size: *size,
+                        cancel: cancel.clone(),
+                    };
+                    crate::files::receive(core, offer, file, channel, &handle).await
+                } else {
+                    serve(
+                        core,
+                        peer,
+                        address,
+                        channel,
+                        &handle,
+                        request,
+                        cancel.clone(),
+                    )
+                    .await
+                };
             cancel.store(true, Ordering::Release);
             if let Err(error) = result {
                 let reason = error.to_string().chars().take(2048).collect::<String>();
@@ -477,6 +502,13 @@ impl server::Handler for PeerHandler {
         data: &[u8],
         session: &mut server::Session,
     ) -> Result<(), Self::Error> {
+        if let Some(input) = &self.file_input {
+            if !input.send(Some(data)).await {
+                self.cancel.store(true, Ordering::Release);
+                session.close(channel)?;
+            }
+            return Ok(());
+        }
         let Some(sender) = &self.device_input else {
             if !data.is_empty() {
                 self.cancel.store(true, Ordering::Release);
@@ -520,7 +552,11 @@ impl server::Handler for PeerHandler {
         _: ChannelId,
         _: &mut server::Session,
     ) -> Result<(), Self::Error> {
-        if self.device_input.is_some() {
+        if let Some(input) = self.file_input.take() {
+            if !input.send(None).await {
+                self.cancel.store(true, Ordering::Release);
+            }
+        } else if self.device_input.is_some() {
             self.cancel.store(true, Ordering::Release);
         }
         Ok(())
@@ -617,6 +653,7 @@ async fn serve(
                 .map_err(|_| anyhow::anyhow!("disconnected"))?;
         }
         RemoteRequest::OpenDevice { .. }
+        | RemoteRequest::OfferFile { .. }
         | RemoteRequest::OpenAdb { .. }
         | RemoteRequest::OpenHost { .. } => {
             bail!("invalid_device_request")
@@ -1038,9 +1075,37 @@ pub(super) fn request(
     cancel: &AtomicBool,
     output: &mut dyn FnMut(bool, &[u8]) -> io::Result<()>,
 ) -> Result<Response> {
-    runtime()?.block_on(async {
-        let Connection { session, accepted, endpoint, .. } = connect(core, device.endpoint, Some(device.id.clone()), "trusted", None, cancel, paired && matches!(request, RemoteRequest::Hosts | RemoteRequest::Devices | RemoteRequest::Execute { .. })).await?;
-        let result: Result<Response> = async {
+    runtime()?.block_on(request_async(core, device, paired, request, cancel, output))
+}
+
+pub(super) async fn request_async(
+    core: &Core,
+    device: &Device,
+    paired: bool,
+    request: RemoteRequest,
+    cancel: &AtomicBool,
+    output: &mut dyn FnMut(bool, &[u8]) -> io::Result<()>,
+) -> Result<Response> {
+    let Connection {
+        session,
+        accepted,
+        endpoint,
+        ..
+    } = connect(
+        core,
+        device.endpoint,
+        Some(device.id.clone()),
+        "trusted",
+        None,
+        cancel,
+        paired
+            && matches!(
+                request,
+                RemoteRequest::Hosts | RemoteRequest::Devices | RemoteRequest::Execute { .. }
+            ),
+    )
+    .await?;
+    let result: Result<Response> = async {
         ensure!(!cancel.load(Ordering::Acquire) && core.is_active(), "command_cancelled_or_timed_out");
         ensure!(accepted, "device_not_authorized");
         let execute = matches!(&request, RemoteRequest::Execute { .. });
@@ -1081,12 +1146,15 @@ pub(super) fn request(
             Ok(response)
         }
         }.await;
-        let _ = tokio::time::timeout(Duration::from_secs(1), session.disconnect(russh::Disconnect::ByApplication, "complete", "en")).await;
-        if paired && result.is_ok() && endpoint != device.endpoint {
-            core.remember_endpoint(&device.id, device.endpoint, endpoint)?;
-        }
-        result
-    })
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        session.disconnect(russh::Disconnect::ByApplication, "complete", "en"),
+    )
+    .await;
+    if paired && result.is_ok() && endpoint != device.endpoint {
+        core.remember_endpoint(&device.id, device.endpoint, endpoint)?;
+    }
+    result
 }
 
 pub(super) use crate::device_transport::stream_device;

@@ -59,7 +59,7 @@ fn connection_text(state: ConnectionState, name: &str) -> SharedString {
 
 impl RenderOnce for WorkspaceStatus {
     fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
-        self.with_system_info(None, cx)
+        self.with_system_info(None, None, cx)
     }
 }
 
@@ -67,6 +67,7 @@ impl WorkspaceStatus {
     pub(super) fn with_system_info(
         self,
         system_info: Option<crate::monitor::MonitorStatus>,
+        board: Option<AnyElement>,
         cx: &App,
     ) -> impl IntoElement {
         let muted = cx.theme().muted_foreground;
@@ -212,6 +213,9 @@ impl WorkspaceStatus {
             )
             .when_some(address, |bar, address| {
                 bar.left(Separator::vertical()).left(address)
+            })
+            .when_some(board, |bar, board| {
+                bar.left(Separator::vertical()).left(board)
             })
             .when(has_system_info, |bar| bar.left(Separator::vertical()))
             .children(system_info)

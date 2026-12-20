@@ -1,0 +1,5 @@
+_version: 2
+
+explorer.drop.unavailable:
+  zh-CN: 无法确定下载目录。请拖到桌面或文件资源管理器中已打开的文件夹内，或使用“下载…”选择目录。
+  en: Couldn’t determine the download folder. Drop on the desktop or in an open File Explorer folder, or use Download… to choose a folder.

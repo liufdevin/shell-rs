@@ -86,6 +86,7 @@ pub enum SftpRoute {
     /// A connection of its own, logged in for the SFTP tab.
     Login,
     NetworkSidebar,
+    BoardSidebar(String),
     ExternalSidebar(Arc<dyn FileTransportSource>),
     External(Arc<dyn FileTransportSource>),
     /// A channel beside the shell of a remote terminal, on whichever
@@ -117,7 +118,12 @@ impl SshSftpTransportProvider {
 }
 impl SftpTransportProvider for SshSftpTransportProvider {
     fn create(&self, login: &HostLogin, route: SftpRoute) -> Box<dyn SftpTransport> {
+        let mut board_boot = None;
         let route = match route {
+            SftpRoute::BoardSidebar(boot) => {
+                board_boot = Some(boot);
+                engine::SftpRoute::Login(login.clone())
+            }
             SftpRoute::ExternalSidebar(source) | SftpRoute::External(source) => {
                 return source.create();
             }
@@ -127,12 +133,16 @@ impl SftpTransportProvider for SshSftpTransportProvider {
                 opener: Arc::new(channels),
             },
         };
-        Box::new(SshSftpTransport(SftpWorker::new(
+        let mut worker = SftpWorker::new(
             self.connector.clone(),
             route,
             self.resume_dir.clone(),
             self.download_resume_dir.clone(),
-        )))
+        );
+        if let Some(boot) = board_boot {
+            worker = worker.with_board_boot(boot);
+        }
+        Box::new(SshSftpTransport(worker))
     }
 }
 

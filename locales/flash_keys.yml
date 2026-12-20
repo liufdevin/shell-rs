@@ -1,0 +1,143 @@
+_version: 2
+
+flash_keys.present:
+  zh-CN: "已写入"
+  en: "Present"
+flash_keys.protected:
+  zh-CN: "写保护"
+  en: "Protected"
+flash_keys.invalid:
+  zh-CN: "无效占位值"
+  en: "Invalid placeholder"
+flash_keys.absent:
+  zh-CN: "未写入"
+  en: "Absent"
+flash_keys.failed:
+  zh-CN: "读取失败"
+  en: "Read failed"
+flash_keys.read_record:
+  zh-CN: "读取 · %{result}"
+  en: "Read · %{result}"
+flash_keys.batch_record:
+  zh-CN: "批量读取 · %{result}"
+  en: "Batch read · %{result}"
+flash_keys.unchanged:
+  zh-CN: "密钥相同，已跳过写入。"
+  en: "Keys match. No write needed."
+flash_keys.rejected:
+  zh-CN: "写入前检查未通过"
+  en: "Preflight failed"
+flash_keys.written:
+  zh-CN: "已写入并回读验证"
+  en: "Written and verified"
+flash_keys.failed_write:
+  zh-CN: "写入或回读失败"
+  en: "Write or verification failed"
+flash_keys.cancelled:
+  zh-CN: "已取消写入"
+  en: "Write cancelled"
+flash_keys.discovery_failed:
+  zh-CN: "未能列出设备。请检查连接后刷新。"
+  en: "Couldn’t list devices. Check the connection and refresh."
+flash_keys.read_failed:
+  zh-CN: "读取失败。请检查连接、权限和存储状态。"
+  en: "Can’t read the key. Check the connection, permissions and storage."
+flash_keys.changed:
+  zh-CN: "无法确认设备或原密钥与读取时一致。请重新读取。"
+  en: "Couldn’t verify the device and original key. Read the device again."
+flash_keys.invalid_manual:
+  zh-CN: "密钥无效。请检查内容，最多 %{max} 字节。"
+  en: "Enter a valid key of up to %{max} bytes."
+flash_keys.comparing:
+  zh-CN: "正在核对设备和密钥…"
+  en: "Checking device and key…"
+flash_keys.fetch_failed:
+  zh-CN: "未能安全获取密钥。请检查授权服务证书、网络和平台名，或手动输入密钥。"
+  en: "Couldn’t fetch the key securely. Check the server certificate, connection and platform, or enter a key manually."
+flash_keys.conflict:
+  zh-CN: "此密钥已在其他设备上出现，已阻止写入。请核对密钥来源。"
+  en: "This key was seen on another device. Check its origin before writing."
+flash_keys.bytes:
+  zh-CN: "现有密钥（%{len} 字节）"
+  en: "Existing key (%{len} bytes)"
+flash_keys.online:
+  zh-CN: "已按该设备的 UID 和平台 %{platform} 获取密钥。"
+  en: "Fetched using this device’s UID and platform %{platform}."
+flash_keys.offline:
+  zh-CN: "手动输入的密钥无法离线验证归属，请确认与该设备匹配。"
+  en: "An offline key cannot be authenticated. Confirm that it belongs to this device."
+flash_keys.diff:
+  zh-CN: "UID 尾号 %{uid} · %{old} → 新密钥（%{len} 字节）。%{source} 写入后无法撤销，将回读验证。"
+  en: "UID ending in %{uid} · %{old} → New key (%{len} bytes). %{source} This change is permanent and will be verified by reading it back."
+flash_keys.create_title:
+  zh-CN: "向 %{target} 写入密钥？"
+  en: "Write a key to %{target}?"
+flash_keys.write_failed:
+  zh-CN: "设备或密钥状态有变，或写入校验失败。请重新读取后核对。"
+  en: "Device or key state changed, or verification failed. Read the device again to check its state."
+flash_keys.hide_history:
+  zh-CN: "收起操作记录"
+  en: "Hide activity"
+flash_keys.history:
+  zh-CN: "操作记录（%{count}）"
+  en: "Activity (%{count})"
+flash_keys.history_hint:
+  zh-CN: "仅保留本窗口最近 50 条操作，设备编号为临时别名。"
+  en: "The last 50 actions are kept only in this dialog. Device aliases are temporary."
+flash_keys.select:
+  zh-CN: "批量读取 %{target}"
+  en: "Include %{target} in batch read"
+flash_keys.baud:
+  zh-CN: "串口 · %{baud} bps"
+  en: "Serial · %{baud} bps"
+flash_keys.clear:
+  zh-CN: "取消全选"
+  en: "Clear selection"
+flash_keys.all:
+  zh-CN: "全选"
+  en: "Select all"
+flash_keys.progress:
+  zh-CN: "正在读取 %{done}/%{total}"
+  en: "Reading %{done}/%{total}"
+flash_keys.batch:
+  zh-CN: "读取所选（%{count}）"
+  en: "Read selected (%{count})"
+flash_keys.stop:
+  zh-CN: "本台完成后停止"
+  en: "Stop after current"
+flash_keys.masked:
+  zh-CN: "••••••••（%{len} 字节）"
+  en: "•••••••• (%{len} bytes)"
+flash_keys.missing_identity:
+  zh-CN: "无法验证 ChipID 和 UID，禁止写入。请重新读取。"
+  en: "Chip ID and UID could not be verified. Read the device again before writing."
+flash_keys.manual_hint:
+  zh-CN: "手动密钥仅用于当前设备。将检查本窗口内已知的跨设备复用。"
+  en: "Manual keys are checked for reuse across devices seen in this dialog."
+flash_keys.review_hint:
+  zh-CN: "确认差异后才会写入。"
+  en: "Review changes before writing."
+flash_keys.busy:
+  zh-CN: "处理中…"
+  en: "Working…"
+flash_keys.review:
+  zh-CN: "核对密钥…"
+  en: "Review key…"
+flash_keys.summary:
+  zh-CN: "有密钥 %{present} · 无有效密钥 %{absent} · 不支持或读取失败 %{other}"
+  en: "Key present %{present} · No valid key %{absent} · Unsupported or failed %{other}"
+flash_keys.layout_ok:
+  zh-CN: "%{device}（6 MiB 布局安全）"
+  en: "%{device} (6 MiB region clear)"
+flash_keys.layout_unknown:
+  zh-CN: "%{device}（布局未通过检查）"
+  en: "%{device} (layout not verified)"
+flash_keys.no_disk:
+  zh-CN: "未找到唯一可用的 eMMC"
+  en: "No unique eMMC device available"
+flash_keys.slot:
+  zh-CN: "szbaijie_key（槽位 #%{slot}）"
+  en: "szbaijie_key (slot #%{slot})"
+flash_keys.slot_protected:
+  zh-CN: "szbaijie_key（槽位 #%{slot} · 写保护）"
+  en: "szbaijie_key (slot #%{slot} · write-protected)"

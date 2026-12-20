@@ -113,12 +113,21 @@ pub(super) async fn connect_paired(
     // Race the saved address with cached IPv4 routes. A stale link-local IPv6
     // endpoint must not impose its TCP timeout before a usable route is tried.
     let mut known_routes = vec![saved];
-    known_routes.extend(fresh(core.paired_ipv4(peer, saved.port())));
+    let mut cached = core.paired_ipv4(peer, saved.port());
+    if saved.ip().is_loopback() {
+        cached.retain(|route| route.ip().is_loopback());
+    }
+    known_routes.extend(fresh(cached));
     let known_error = match try_routes(core, peer, &known_routes, Duration::from_millis(250)).await
     {
         Ok(connection) => return Ok(connection),
         Err(error) => error,
     };
+    // A loopback-only development instance must never broadcast or wake
+    // real computers while recovering an isolated connection.
+    if saved.ip().is_loopback() {
+        return Err(known_error);
+    }
     let identity = peer.to_owned();
     let discovered =
         tokio::task::spawn_blocking(move || crate::discovery::peer_endpoints(&identity)).await?;

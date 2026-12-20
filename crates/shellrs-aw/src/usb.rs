@@ -15,7 +15,8 @@ use windows_sys::Win32::{
             DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
             SP_DEVICE_INTERFACE_DETAIL_DATA_W, SP_DEVINFO_DATA, SPDRP_LOCATION_PATHS,
             SetupDiDestroyDeviceInfoList, SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
-            SetupDiGetDeviceInterfaceDetailW, SetupDiGetDeviceRegistryPropertyW,
+            SetupDiGetDeviceInstanceIdW, SetupDiGetDeviceInterfaceDetailW,
+            SetupDiGetDeviceRegistryPropertyW,
         },
         Usb::{
             GUID_DEVINTERFACE_USB_DEVICE, USB_INTERFACE_DESCRIPTOR, USBD_PIPE_TYPE,
@@ -60,6 +61,19 @@ pub fn scan() -> Result<Vec<Port>, String> {
     Ok(interface_paths()?.into_keys().collect())
 }
 
+pub fn scan_targets() -> Result<Vec<(Port, String)>, String> {
+    Ok(interface_paths()?
+        .into_iter()
+        .map(|(port, interface)| (port, interface.instance))
+        .collect())
+}
+
+#[derive(PartialEq, Eq)]
+struct Interface {
+    path: String,
+    instance: String,
+}
+
 struct DeviceSet(HDEVINFO);
 
 impl Drop for DeviceSet {
@@ -86,7 +100,7 @@ impl Drop for EventHandle {
     }
 }
 
-fn interface_paths() -> Result<std::collections::BTreeMap<Port, String>, String> {
+fn interface_paths() -> Result<std::collections::BTreeMap<Port, Interface>, String> {
     let set: HDEVINFO = unsafe {
         SetupDiGetClassDevsW(
             &GUID_DEVINTERFACE_USB_DEVICE,
@@ -199,7 +213,25 @@ fn interface_paths() -> Result<std::collections::BTreeMap<Port, String>, String>
                         bus: 0,
                         path: physical.into_bytes(),
                     };
-                    if result.insert(port, path).is_some() {
+                    let mut id = [0u16; 200];
+                    let mut required = 0;
+                    if unsafe {
+                        SetupDiGetDeviceInstanceIdW(
+                            set,
+                            &info,
+                            id.as_mut_ptr(),
+                            id.len() as u32,
+                            &mut required,
+                        )
+                    } == 0
+                        || required < 2
+                    {
+                        return Err(last_error("read USB device instance ID"));
+                    }
+                    let instance = String::from_utf16(&id[..required as usize - 1])
+                        .map_err(|error| error.to_string())?
+                        .to_ascii_uppercase();
+                    if result.insert(port, Interface { path, instance }).is_some() {
                         return Err("Ambiguous USB port".into());
                     }
                 }
@@ -262,6 +294,7 @@ pub(crate) struct UsbWire {
 struct Device {
     transport: Transport,
     mode: u32,
+    platform_id: u32,
 }
 
 fn last_error(prefix: &str) -> String {
@@ -626,21 +659,26 @@ impl UsbWire {
     }
 
     fn connect(&mut self) -> Result<(), String> {
-        let path = interface_paths()?
+        let interface = interface_paths()?
             .remove(&self.port)
             .ok_or("USB port disconnected")?;
-        let transport = open_transport(&path)?;
-        if interface_paths()?.get(&self.port) != Some(&path) {
+        let transport = open_transport(&interface.path)?;
+        if interface_paths()?.get(&self.port) != Some(&interface) {
             return Err("USB device changed".into());
         }
-        let mut device = Device { transport, mode: 0 };
-        let (mode, _) = device.verify_and_read(&self.cancel)?;
+        let mut device = Device {
+            transport,
+            mode: 0,
+            platform_id: 0,
+        };
+        let (mode, platform_id) = device.verify_and_read(&self.cancel)?;
         if mode != 1 && mode != 2 {
             return Err(format!(
                 "device at the selected port is in unsupported mode {mode}"
             ));
         }
         device.mode = mode;
+        device.platform_id = platform_id;
         self.device = Some(device);
         Ok(())
     }
@@ -656,6 +694,13 @@ impl Wire for UsbWire {
             .as_ref()
             .map(|device| device.mode)
             .ok_or_else(|| "USB device is closed".into())
+    }
+
+    fn fel_soc_id(&self) -> Option<u16> {
+        let device = self.device.as_ref()?;
+        // sunxi-tools fel_lib.c, aw_fel_get_version. Only FEL is a ROM response.
+        let soc = (device.platform_id >> 8) as u16;
+        (device.mode == 1 && soc != 0 && soc != u16::MAX).then_some(soc)
     }
 
     fn fel_write(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {

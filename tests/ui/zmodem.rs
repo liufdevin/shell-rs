@@ -4,6 +4,7 @@
 
 use crate::support::*;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use shellrs::analytics::{Analytics, Counter, Signal};
 
@@ -225,4 +226,384 @@ async fn files_dropped_on_a_telnet_terminal_use_rz(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 async fn files_dropped_on_a_serial_terminal_use_rz(cx: &mut TestAppContext) {
     dropped_files_use_rz(cx, true).await;
+}
+
+struct DropLink {
+    ssh: bool,
+}
+
+impl shellrs::monitor::MonitorLink for DropLink {
+    fn label(&self) -> String {
+        "SSH · root@192.0.2.3:22".into()
+    }
+    fn sample(&mut self, _: &str, _: &std::sync::atomic::AtomicBool) -> Result<String, String> {
+        Ok(String::new())
+    }
+    fn ssh_login(&self) -> Option<HostLogin> {
+        self.ssh.then(|| {
+            HostLogin::new(
+                "192.0.2.3",
+                22,
+                "root",
+                shellrs::host::LoginMethod::NoPassword,
+            )
+        })
+    }
+}
+
+struct DropConnector {
+    matched: bool,
+    calls: AtomicUsize,
+}
+
+impl shellrs::monitor::MonitorConnector for DropConnector {
+    fn connect(
+        &self,
+        identity: &str,
+        _: &shellrs::host::MonitorSettings,
+        _: &[(String, HostLogin)],
+        _: &std::sync::atomic::AtomicBool,
+    ) -> Result<Option<Box<dyn shellrs::monitor::MonitorLink>>, String> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        assert!(identity.contains("@@boot_id"), "{identity}");
+        if self.matched {
+            Ok(Some(Box::new(DropLink { ssh: true })))
+        } else {
+            Err("no fast route".into())
+        }
+    }
+}
+
+const BOARD: &str = "@@boot_id\n00000000-0000-4000-8000-000000000001\n@@user\nroot\n@@addresses\n192.0.2.3\n@@shelllf_drop_dir\n/home/tester\n@@end_dir\n";
+
+struct SerialFixture {
+    handle: WindowHandle<Root>,
+    workspace: Entity<Workspace>,
+    connector: Arc<DropConnector>,
+    line: Arc<FakeTerminalFactory>,
+    files: Arc<FakeSftpProvider>,
+}
+
+async fn linux_console(cx: &mut TestAppContext, matched: bool, answers: &[&str]) -> SerialFixture {
+    let line = Arc::new(FakeTerminalFactory::answering(answers));
+    let mut store = HostStore::empty();
+    let id = store.insert_unnotified(HostDraft::serial(
+        "console",
+        "COM3",
+        shellrs::host::SerialSettings {
+            linux_shell: true,
+            ..Default::default()
+        },
+        None,
+    ));
+    let files = Arc::new(FakeSftpProvider::default());
+    let (handle, workspace) = open_workspace_with_file_transfers(
+        cx,
+        store,
+        Arc::new(FakeTerminalFactory::default()),
+        fake_telnet_terminals(),
+        Arc::new(FixedSerialTerminalTransportProvider::new(line.clone())),
+        files.clone(),
+    );
+    let connector = Arc::new(DropConnector {
+        matched,
+        calls: AtomicUsize::new(0),
+    });
+    cx.update(|cx| {
+        workspace.update(cx, |workspace, cx| {
+            workspace.set_monitor_connector(connector.clone(), cx)
+        })
+    });
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.dispatch_action(Box::new(ConnectHost(id)), cx);
+    })
+    .unwrap();
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
+    })
+    .await;
+    SerialFixture {
+        handle,
+        workspace,
+        connector,
+        line,
+        files,
+    }
+}
+
+async fn dropped_on_linux_serial_uses_verified_route(cx: &mut TestAppContext, matched: bool) {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("dropped.txt");
+    std::fs::write(&file, b"dropped").unwrap();
+    let SerialFixture {
+        handle,
+        workspace,
+        connector,
+        line,
+        files,
+    } = linux_console(cx, matched, &[BOARD]).await;
+    drop_on_terminal(cx, handle, vec![file]);
+    if matched {
+        cx.wait_for(handle.into(), Duration::from_secs(8), |_, cx| {
+            !files.requests.lock().unwrap().is_empty()
+                && workspace
+                    .read(cx)
+                    .file_sidebar(RemoteTerminalId(1))
+                    .is_some_and(|panel| {
+                        panel.read(cx).connection_state() == ConnectionState::Connected
+                    })
+        })
+        .await;
+        assert_eq!(connector.calls.load(Ordering::SeqCst), 1);
+        assert_eq!(line.exec_count(), 1);
+        assert!(!line.written_text().contains("rz"));
+        assert!(!cx.did_prompt_for_paths());
+    } else {
+        cx.wait_for(handle.into(), Duration::from_secs(8), |_, _| {
+            line.written_text().contains("rz")
+        })
+        .await;
+        assert_eq!(connector.calls.load(Ordering::SeqCst), 1);
+        assert!(cx.update(|cx| {
+            workspace
+                .read(cx)
+                .file_sidebar(RemoteTerminalId(1))
+                .is_none()
+        }));
+    }
+}
+
+#[gpui_kit::test]
+async fn dropped_files_prefer_the_verified_ssh_route_on_a_linux_serial_board(
+    cx: &mut TestAppContext,
+) {
+    dropped_on_linux_serial_uses_verified_route(cx, true).await;
+}
+
+#[gpui_kit::test]
+async fn dropped_files_fall_back_to_rz_when_no_fast_route_matches(cx: &mut TestAppContext) {
+    dropped_on_linux_serial_uses_verified_route(cx, false).await;
+}
+
+#[gpui_kit::test]
+async fn serial_folder_and_following_drops_share_the_verified_connection(cx: &mut TestAppContext) {
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("program");
+    std::fs::write(&file, b"program").unwrap();
+    let next = BOARD.replace("/home/tester", "/mnt/next path");
+    let fixture = linux_console(cx, true, &[BOARD, &next]).await;
+    let files = &fixture.files;
+    let (release, hold) = mpsc::channel();
+    *files.hold_connection.lock().unwrap() = Some(hold);
+    drop_on_terminal(cx, fixture.handle, vec![folder.path().to_owned()]);
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(4), |_, _| {
+        !files.events.lock().unwrap().is_empty()
+    })
+    .await;
+    drop_on_terminal(cx, fixture.handle, vec![file.clone()]);
+    release.send(()).unwrap();
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(4), |_, _| {
+        !files.requests.lock().unwrap().is_empty()
+    })
+    .await;
+    assert_eq!(fixture.line.exec_count(), 1);
+    assert_eq!(
+        files.requests.lock().unwrap()[0].sources(),
+        &[folder.path().to_owned()]
+    );
+    let events = files.events.lock().unwrap()[0].clone();
+    let finish = || {
+        events
+            .try_send(SftpEvent::Progress(shellrs::sftp::TransferProgress::new(
+                shellrs::sftp::TransferPhase::Completed,
+            )))
+            .unwrap();
+        events.try_send(SftpEvent::Idle).unwrap();
+    };
+    finish();
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(4), |_, _| {
+        files.requests.lock().unwrap().len() == 2
+    })
+    .await;
+    assert_eq!(
+        files.requests.lock().unwrap()[1].destination().as_str(),
+        "/home/tester"
+    );
+    finish();
+    drop_on_terminal(cx, fixture.handle, vec![file]);
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(4), |_, _| {
+        files.requests.lock().unwrap().len() == 3
+    })
+    .await;
+    assert_eq!(
+        files.requests.lock().unwrap()[2].destination().as_str(),
+        "/mnt/next path"
+    );
+    assert_eq!(fixture.connector.calls.load(Ordering::SeqCst), 1);
+    assert!(!fixture.line.exec_commands()[1].contains("ip -o"));
+    assert_eq!(files.events.lock().unwrap().len(), 1);
+    assert!(fixture.line.written_text().is_empty());
+}
+
+#[gpui_kit::test]
+async fn serial_fallback_never_silently_omits_folders_or_sends_large_files(
+    cx: &mut TestAppContext,
+) {
+    let fixture = linux_console(cx, false, &[BOARD]).await;
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("firmware.img");
+    std::fs::File::create(&file)
+        .unwrap()
+        .set_len(1024 * 1024)
+        .unwrap();
+    drop_on_terminal(
+        cx,
+        fixture.handle,
+        vec![file.clone(), folder.path().to_owned()],
+    );
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(4),
+        |window, cx| !window.notifications(cx).is_empty(),
+    )
+    .await;
+    assert!(fixture.line.written_text().is_empty());
+    drop_on_terminal(cx, fixture.handle, vec![file]);
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(4),
+        |window, cx| {
+            window.render_frame(cx);
+            window.try_find("ok").is_some()
+        },
+    )
+    .await;
+    in_frame(cx, fixture.handle, |window, cx| window.press("escape", cx));
+    assert!(fixture.line.written_text().is_empty());
+    assert!(fixture.files.requests.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+async fn serial_status_follows_cd_and_recovers_files_without_replaying_uploads(
+    cx: &mut TestAppContext,
+) {
+    let changed = BOARD.replace("/home/tester", "/mnt/new");
+    let fixture = linux_console(cx, true, &[BOARD, &changed]).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    drop_on_terminal(cx, fixture.handle, vec![file.path().to_owned()]);
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(4), |_, _| {
+        !fixture.files.requests.lock().unwrap().is_empty()
+    })
+    .await;
+    let events = fixture.files.events.lock().unwrap()[0].clone();
+    events
+        .try_send(SftpEvent::Progress(
+            shellrs::sftp::TransferProgress::new(shellrs::sftp::TransferPhase::Transferring)
+                .with_bytes(1024, 4096)
+                .with_bytes_per_second(1024),
+        ))
+        .unwrap();
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(4),
+        |window, cx| {
+            window.render_frame(cx);
+            window.try_find("board-detail").is_some_and(|item| {
+                item.label()
+                    .is_some_and(|label| label.contains("25%") && label.contains("剩余 3 秒"))
+            })
+        },
+    )
+    .await;
+    events
+        .try_send(SftpEvent::Progress(shellrs::sftp::TransferProgress::new(
+            shellrs::sftp::TransferPhase::Completed,
+        )))
+        .unwrap();
+    events.try_send(SftpEvent::Idle).unwrap();
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.click(("terminal", 1u64), cx);
+        window.input("cd /mnt/new", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(6), |_, cx| {
+        fixture
+            .workspace
+            .read(cx)
+            .file_sidebar(RemoteTerminalId(1))
+            .is_some_and(|panel| panel.read(cx).remote().read(cx).path() == "/mnt/new")
+    })
+    .await;
+    events
+        .try_send(SftpEvent::Disconnected("offline".into()))
+        .unwrap();
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(8), |_, cx| {
+        fixture.files.events.lock().unwrap().len() == 2
+            && fixture
+                .workspace
+                .read(cx)
+                .file_sidebar(RemoteTerminalId(1))
+                .is_some_and(|panel| {
+                    panel.read(cx).connection_state() == ConnectionState::Connected
+                })
+    })
+    .await;
+    assert_eq!(fixture.files.requests.lock().unwrap().len(), 1);
+}
+
+#[gpui_kit::test]
+async fn reboot_after_a_fast_drop_never_replays_the_next_file(cx: &mut TestAppContext) {
+    let changed = BOARD.replace("000000000001", "000000000002");
+    let fixture = linux_console(cx, true, &[BOARD, &changed]).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    drop_on_terminal(cx, fixture.handle, vec![file.path().to_owned()]);
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(4), |_, _| {
+        !fixture.files.requests.lock().unwrap().is_empty()
+    })
+    .await;
+    let events = fixture.files.events.lock().unwrap()[0].clone();
+    events
+        .try_send(SftpEvent::Progress(shellrs::sftp::TransferProgress::new(
+            shellrs::sftp::TransferPhase::Completed,
+        )))
+        .unwrap();
+    events.try_send(SftpEvent::Idle).unwrap();
+    drop_on_terminal(cx, fixture.handle, vec![file.path().to_owned()]);
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(4),
+        |window, cx| fixture.line.exec_count() >= 2 && !window.notifications(cx).is_empty(),
+    )
+    .await;
+    assert_eq!(fixture.files.requests.lock().unwrap().len(), 1);
+    assert!(fixture.line.written_text().is_empty());
+}
+
+#[gpui_kit::test]
+async fn input_while_opening_a_serial_file_connection_cancels_the_drop(cx: &mut TestAppContext) {
+    let fixture = linux_console(cx, true, &[BOARD]).await;
+    let file = tempfile::NamedTempFile::new().unwrap();
+    let (release, hold) = mpsc::channel();
+    *fixture.files.hold_connection.lock().unwrap() = Some(hold);
+    drop_on_terminal(cx, fixture.handle, vec![file.path().to_owned()]);
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(4), |_, _| {
+        !fixture.files.events.lock().unwrap().is_empty()
+    })
+    .await;
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.click(("terminal", 1u64), cx);
+        window.input("cd /new", cx);
+    });
+    release.send(()).unwrap();
+    cx.wait_for(
+        fixture.handle.into(),
+        Duration::from_secs(4),
+        |window, cx| !window.notifications(cx).is_empty(),
+    )
+    .await;
+    assert!(fixture.files.requests.lock().unwrap().is_empty());
+    assert!(!fixture.line.written_text().contains("rz"));
 }

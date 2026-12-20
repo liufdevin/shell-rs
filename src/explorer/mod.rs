@@ -24,6 +24,8 @@ mod queue_panel;
 mod selection;
 mod sync_browsing;
 mod transfer_queue;
+#[cfg(windows)]
+mod windows_drop;
 
 pub use explorer_panel::{CopyNotice, ExplorerPanel, ExplorerPanelEvent, ExplorerStatus};
 pub use external_open::LOOK_EVERY;

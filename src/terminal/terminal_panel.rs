@@ -368,6 +368,10 @@ impl TerminalPanel {
         &self.host
     }
 
+    pub(crate) fn is_external(&self) -> bool {
+        self.external
+    }
+
     pub fn connection(&self) -> &HostConnection {
         &self.connection
     }

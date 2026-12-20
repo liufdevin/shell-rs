@@ -43,6 +43,7 @@ const LATENCY_POLL: Duration = Duration::from_millis(250);
 /// One worker lifetime, run on the caller's runtime; see
 /// [`run`](Self::run).
 pub struct SftpWorker {
+    expected_boot: Option<String>,
     connector: SshConnector,
     route: SftpRoute,
     endpoint: String,
@@ -59,6 +60,7 @@ impl SftpWorker {
         download_resume_dir: PathBuf,
     ) -> Self {
         Self {
+            expected_boot: None,
             connector,
             endpoint: route.endpoint(),
             route,
@@ -114,6 +116,12 @@ impl TransferBatch {
     }
 }
 impl SftpWorker {
+    /// Bind this worker to one boot of a Linux board identified over serial.
+    pub fn with_board_boot(mut self, boot: String) -> Self {
+        self.expected_boot = Some(boot);
+        self
+    }
+
     async fn connect(
         &self,
         prompts: Arc<SshPrompts>,
@@ -126,13 +134,17 @@ impl SftpWorker {
         // A terminal's channel measures no latency: the terminal already
         // shows its connection's.
         let client = async {
-            match &self.route {
+            let client = match &self.route {
                 SftpRoute::Login(login) => {
                     SftpClient::connect(&self.connector, &SshConnectionConfig::from(login), prompts)
                         .await
                 }
                 SftpRoute::Channel { opener, .. } => SftpClient::on_channel(opener.as_ref()).await,
+            }?;
+            if let Some(boot) = &self.expected_boot {
+                client.verify_boot(boot).await?;
             }
+            Ok::<_, anyhow::Error>(client)
         };
         let client = tokio::select! {
             result = client => Arc::new(result?),

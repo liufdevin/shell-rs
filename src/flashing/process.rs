@@ -1,11 +1,11 @@
 use std::{
     path::Path,
     sync::{
-        Arc,
+        Arc, OnceLock, Weak,
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use super::model::FirmwarePartition;
@@ -82,26 +82,39 @@ pub(super) fn inspect_firmware(firmware: &Path) -> (Run, Receiver<Result<Firmwar
     let firmware = firmware.to_path_buf();
     let (sender, receiver) = mpsc::channel();
     std::thread::spawn(move || {
-        let _completion = RunCompletion(finished);
+        let _completion = RunCompletion(finished.clone());
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let result = native_partitions(&firmware).map(|(partitions, encrypted)| FirmwareInfo {
-            partitions,
-            encrypted,
-        });
-        let _ = sender.send(result);
+        let checked = Arc::new(OnceLock::new());
+        let mut loading = None;
+        let result =
+            shellrs_aw::FirmwareSnapshot::inspect_with_preview(&firmware, &stop, |image, soc| {
+                let partitions = native_partitions(image)?;
+                let image = loading.insert(Arc::new(image.clone()));
+                sender
+                    .send(Ok(FirmwareInfo {
+                        partitions,
+                        encrypted: image.is_encrypted(),
+                        snapshot: Some(FirmwareCheck {
+                            soc,
+                            loading: Arc::downgrade(image),
+                            checked: checked.clone(),
+                            finished: finished.clone(),
+                        }),
+                    }))
+                    .map_err(|_| "cancelled".to_string())
+            });
+        if loading.is_some() {
+            let _ = checked.set(result.map(|(snapshot, _)| snapshot));
+        } else if let Err(error) = result {
+            let _ = sender.send(Err(error));
+        }
     });
     (run, receiver)
 }
 
-fn native_partitions(path: &Path) -> Result<(Vec<FirmwarePartition>, bool), String> {
-    let image = shellrs_aw::Firmware::open(path)?;
-    let issues = image.verify();
-    if !issues.is_empty() {
-        return Err(issues.join("; "));
-    }
-    let encrypted = image.is_encrypted();
+fn native_partitions(image: &shellrs_aw::Firmware) -> Result<Vec<FirmwarePartition>, String> {
     let mbr_parts: Vec<_> = image
         .partitions()?
         .into_iter()
@@ -138,12 +151,66 @@ fn native_partitions(path: &Path) -> Result<(Vec<FirmwarePartition>, bool), Stri
         });
         next_index += 1;
     }
-    Ok((partitions, encrypted))
+    Ok(partitions)
+}
+
+#[derive(Clone)]
+pub(super) struct FirmwareCheck {
+    soc: Option<u16>,
+    loading: Weak<shellrs_aw::Firmware>,
+    checked: Arc<OnceLock<Result<shellrs_aw::FirmwareSnapshot, String>>>,
+    finished: Arc<AtomicBool>,
+}
+
+impl FirmwareCheck {
+    pub fn soc_id(&self) -> Option<u16> {
+        self.soc
+    }
+
+    pub fn sha256(&self) -> Option<&str> {
+        self.checked
+            .get()?
+            .as_ref()
+            .ok()
+            .map(|snapshot| snapshot.sha256())
+    }
+
+    pub fn failure(&self) -> Option<String> {
+        match self.checked.get() {
+            Some(Ok(_)) => None,
+            Some(Err(error)) => Some(error.clone()),
+            None => Some(crate::i18n::t!("flashing.partitions.interrupted").to_string()),
+        }
+    }
+
+    pub fn reopen(&self, path: &Path, cancel: &AtomicBool) -> Result<shellrs_aw::Firmware, String> {
+        let loading = self.loading.upgrade();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                return Err("cancelled".into());
+            }
+            if let Some(result) = self.checked.get() {
+                let snapshot = result.as_ref().map_err(Clone::clone)?;
+                #[cfg(windows)]
+                if let Some(image) = loading.as_ref().filter(|image| image.path() == path) {
+                    return Ok((**image).clone());
+                }
+                return snapshot.reopen(path, cancel);
+            }
+            if (loading.is_none() || self.finished.load(Ordering::Acquire))
+                && self.checked.get().is_none()
+            {
+                return Err(crate::i18n::t!("flashing.partitions.interrupted").to_string());
+            }
+            std::thread::sleep(Duration::from_millis(40));
+        }
+    }
 }
 
 pub(super) struct FirmwareInfo {
     pub partitions: Vec<FirmwarePartition>,
     pub encrypted: bool,
+    pub snapshot: Option<FirmwareCheck>,
 }
 
 /// A cancellable background flashing/inspection/ADB operation owned by the flashing tab.

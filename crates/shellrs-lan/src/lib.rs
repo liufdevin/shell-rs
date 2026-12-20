@@ -6,7 +6,11 @@ mod device_transport;
 mod devices;
 mod discovery;
 mod endpoint;
+mod files;
 mod interface;
+mod presence;
+pub use files::FileOffer;
+pub use presence::Presence;
 mod password;
 mod power;
 mod storage;
@@ -31,8 +35,9 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use address::is_lan;
-pub use address::parse_endpoint;
+pub use address::{local_addresses, parse_endpoint};
 pub use audit::{AuditAction, AuditEntry};
+pub use device_transport::StreamInterrupted;
 pub use devices::{
     ActiveDevice, DEVICE_CHUNK, DeviceEvent, DeviceInput, DeviceKind, DeviceProvider, DeviceSize,
     SerialParameters, SharedDevice, validate_adb_service,
@@ -162,6 +167,8 @@ struct Configuration {
     blocked_ips: BTreeSet<IpAddr>,
     grants: BTreeMap<String, Grant>,
     peers: BTreeMap<String, Device>,
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pinned: BTreeSet<String>,
     wake_peers: BTreeMap<String, Vec<WakeInterface>>,
     device_access_enabled: bool,
     shared_devices: BTreeSet<String>,
@@ -171,6 +178,8 @@ struct Configuration {
 struct State {
     configuration: Configuration,
     pending: BTreeMap<String, Pending>,
+    transfers: BTreeMap<u64, files::Incoming>,
+    file_results: std::collections::VecDeque<Result<String>>,
     rejected: BTreeMap<String, Instant>,
     failed_passwords: BTreeMap<IpAddr, (u8, Instant)>,
 }
@@ -280,6 +289,9 @@ impl Core {
                 "invalid grant identity"
             );
         }
+        configuration
+            .pinned
+            .retain(|id| configuration.peers.contains_key(id));
         configuration.wake_peers.retain(|id, interfaces| {
             configuration.peers.contains_key(id) && wake::validate(interfaces).is_ok()
         });
@@ -291,6 +303,8 @@ impl Core {
             id,
             state: Mutex::new(State {
                 configuration,
+                transfers: BTreeMap::new(),
+                file_results: Default::default(),
                 pending: BTreeMap::new(),
                 rejected: BTreeMap::new(),
                 failed_passwords: BTreeMap::new(),
@@ -386,6 +400,7 @@ impl Core {
         configuration.device_grants.clear();
         self.persist(&configuration)?;
         state.configuration = configuration;
+        state.transfers.clear();
         state.pending.clear();
         state.failed_passwords.clear();
         self.revoke_serial_tabs(None);
@@ -421,6 +436,7 @@ impl Core {
     pub fn set_locked(&self, locked: bool) {
         self.locked.store(locked, Ordering::Release);
         if locked {
+            self.state.lock().unwrap().transfers.clear();
             self.revoke_serial_tabs(None);
             self.invalidate_device_access();
             self.sleep.reset();
@@ -435,14 +451,11 @@ impl Core {
         self.executor.hosts()
     }
     pub fn peers(&self) -> Vec<Device> {
-        self.state
-            .lock()
-            .unwrap()
-            .configuration
-            .peers
-            .values()
-            .cloned()
-            .collect()
+        let state = self.state.lock().unwrap();
+        let config = &state.configuration;
+        let mut peers: Vec<_> = config.peers.values().cloned().collect();
+        peers.sort_by_key(|peer| !config.pinned.contains(&peer.id));
+        peers
     }
     pub fn grants(&self) -> Vec<Grant> {
         self.state
@@ -549,6 +562,9 @@ impl Core {
             configuration.blocked_ips.insert(address);
             self.persist(&configuration)?;
             state.configuration = configuration;
+            state
+                .transfers
+                .retain(|_, transfer| transfer.source != address);
             self.invalidate_disallowed_devices(&state.configuration);
             state
                 .pending
@@ -571,6 +587,7 @@ impl Core {
         configuration.device_grants.remove(id);
         self.persist(&configuration)?;
         state.configuration = configuration;
+        state.transfers.retain(|_, transfer| transfer.peer != id);
         self.revoke_serial_tabs(Some(id));
         self.invalidate_disallowed_devices(&state.configuration);
         Ok(())
@@ -593,6 +610,7 @@ impl Core {
         let mut state = self.state.lock().unwrap();
         let mut configuration = state.configuration.clone();
         configuration.peers.remove(id);
+        configuration.pinned.remove(id);
         configuration.wake_peers.remove(id);
         self.persist(&configuration)?;
         state.configuration = configuration;

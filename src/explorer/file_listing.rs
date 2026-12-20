@@ -85,8 +85,7 @@ pub struct FileListing {
     show_hidden: bool,
     sort: Option<(SharedString, ColumnSort)>,
     side: PaneSide,
-    /// The right sidebar's narrow list: names and sizes, and rows that do
-    /// not drag out (see `set_compact`).
+    /// The right sidebar's narrow list: names and sizes.
     compact: bool,
     context: ListingContext,
 }
@@ -143,9 +142,7 @@ impl FileListing {
         }
     }
 
-    /// Fit the right sidebar: only names and sizes. Rows no longer drag
-    /// out: dropped on an SFTP tab's local pane, they would be fetched from
-    /// that tab's host, not this one.
+    /// Fit the right sidebar: only names and sizes.
     pub(super) fn set_compact(&mut self) {
         self.compact = true;
         self.columns = vec![
@@ -270,21 +267,34 @@ impl FileListing {
             }),
             None => cell,
         };
-        if self.compact {
+        if self.compact && !cfg!(windows) {
             return cell;
         }
         let paths = names.iter().map(|name| self.child_path(name));
         match self.side {
-            PaneSide::Local => drag_files(
-                cell,
-                paths.map(PathBuf::from).collect(),
-                TransferDirection::Upload,
-            ),
-            PaneSide::Remote => drag_files(
-                cell,
-                paths.collect::<Vec<String>>(),
-                TransferDirection::Download,
-            ),
+            PaneSide::Local => {
+                let drag = FilesDrag::new(None, paths.map(PathBuf::from).collect());
+                cell.on_drag(drag, |drag, _, _, cx| {
+                    drag.preview(TransferDirection::Upload, cx)
+                })
+            }
+            PaneSide::Remote => {
+                let drag = FilesDrag::new(Some(self.context.explorer), paths.collect());
+                #[cfg(windows)]
+                let pane = self.context.pane.clone();
+                cell.on_drag(drag, move |drag, _, _window, cx| {
+                    #[cfg(windows)]
+                    if let Some(pane) = &pane {
+                        let _ = pane.update(cx, |pane, cx| {
+                            if pane.is_connected() {
+                                _window.focus(&pane.focus_handle(cx), cx);
+                                pane.outgoing = Rc::downgrade(&drag.paths);
+                            }
+                        });
+                    }
+                    drag.preview(TransferDirection::Download, cx)
+                })
+            }
         }
     }
 
@@ -659,42 +669,56 @@ fn name_column(width: Pixels) -> Column {
 /// Rows dragged toward the other pane, as paths on their own side.
 #[derive(Clone)]
 pub(super) struct FilesDrag<P> {
-    pub paths: Vec<P>,
-    pub spot: DropSpot,
+    /// Remote paths are only meaningful to their own connection. Local
+    /// paths can still be uploaded to any open remote pane.
+    source: Option<ExplorerId>,
+    paths: Rc<Vec<P>>,
+    spot: DropSpot,
 }
 pub(super) type LocalFilesDrag = FilesDrag<PathBuf>;
 pub(super) type RemoteFilesDrag = FilesDrag<String>;
 
-/// Let `cell` be dragged to the other pane, carrying `paths`, which dropping
-/// there moves in `direction`.
-fn drag_files<P: 'static>(
-    cell: Stateful<Div>,
-    paths: Vec<P>,
-    direction: TransferDirection,
-) -> Stateful<Div> {
-    let drag = FilesDrag {
-        paths,
-        spot: DropSpot::default(),
-    };
-    cell.on_drag(drag, move |drag, _, _, cx| {
+impl<P> FilesDrag<P> {
+    fn new(source: Option<ExplorerId>, paths: Vec<P>) -> Self {
+        Self {
+            source,
+            paths: Rc::new(paths),
+            spot: DropSpot::default(),
+        }
+    }
+
+    fn for_explorer(&self, explorer: ExplorerId) -> bool {
+        self.source.is_none_or(|source| source == explorer)
+    }
+
+    fn preview(&self, direction: TransferDirection, cx: &mut App) -> Entity<FileDragPreview> {
         cx.new(|_| FileDragPreview {
             direction,
-            count: drag.paths.len(),
-            spot: drag.spot.clone(),
+            count: self.paths.len(),
+            spot: self.spot.clone(),
         })
-    })
+    }
 }
 
 /// Show that the other pane's rows can be dropped on `element`, and tell
 /// their drag so while the pointer is over it.
-pub(super) fn offer_drop<P: 'static>(element: Stateful<Div>) -> Stateful<Div> {
+pub(super) fn offer_drop<P: 'static>(
+    element: Stateful<Div>,
+    explorer: ExplorerId,
+) -> Stateful<Div> {
     element
-        .drag_over::<FilesDrag<P>>(|style, _, _, cx| style.bg(cx.theme().muted))
-        .on_drag_move(|event: &DragMoveEvent<FilesDrag<P>>, _, cx| {
-            event
-                .drag(cx)
-                .spot
-                .offer(event.event.position, event.bounds)
+        .drag_over::<FilesDrag<P>>(move |style, drag, _, cx| {
+            if drag.for_explorer(explorer) {
+                style.bg(cx.theme().muted)
+            } else {
+                style
+            }
+        })
+        .on_drag_move(move |event: &DragMoveEvent<FilesDrag<P>>, _, cx| {
+            let drag = event.drag(cx);
+            if drag.for_explorer(explorer) {
+                drag.spot.offer(event.event.position, event.bounds);
+            }
         })
 }
 
@@ -726,11 +750,15 @@ pub(super) fn accept_drops(
                 }
             })
             .on_drop(move |drag: &LocalFilesDrag, window, cx| {
-                let (paths, target) = (drag.paths.clone(), target.clone());
+                let (paths, target) = (drag.paths.to_vec(), target.clone());
                 send(ExplorerCommand::UploadPaths { paths, target }, window, cx)
             }),
         PaneSide::Local => element.on_drop(move |drag: &RemoteFilesDrag, window, cx| {
-            let (paths, target) = (drag.paths.clone(), target.clone());
+            // The sidebar and an SFTP tab can show different hosts at once.
+            if !drag.for_explorer(explorer) {
+                return;
+            }
+            let (paths, target) = (drag.paths.to_vec(), target.clone());
             send(ExplorerCommand::DownloadPaths { paths, target }, window, cx)
         }),
     }
@@ -768,6 +796,10 @@ struct FileDragPreview {
 impl Render for FileDragPreview {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let droppable = self.spot.is_under_pointer(window);
+        #[cfg(windows)]
+        let droppable = droppable
+            || (self.direction == TransferDirection::Download
+                && super::windows_drop::over_folder(window.mouse_position(), window));
         let cursor = if droppable {
             CursorStyle::DragCopy
         } else {
@@ -802,5 +834,23 @@ impl Render for FileDragPreview {
             .test_support()
             .aria_label(text)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExplorerId, LocalFilesDrag, RemoteFilesDrag};
+
+    #[test]
+    fn only_the_originating_explorer_can_download_a_remote_drag() {
+        let source = ExplorerId(1);
+        let other = ExplorerId(2);
+        let remote = RemoteFilesDrag::new(Some(source), vec!["/data/file".into()]);
+        assert!(remote.for_explorer(source));
+        assert!(!remote.for_explorer(other));
+
+        let local = LocalFilesDrag::new(None, vec!["file".into()]);
+        assert!(local.for_explorer(source));
+        assert!(local.for_explorer(other));
     }
 }

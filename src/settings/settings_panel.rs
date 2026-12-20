@@ -407,25 +407,29 @@ const CATEGORIES: [Category; 12] = [
     },
 ];
 
-fn lan_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
+fn lan_groups(panel: &SettingsPanel, _cx: &App) -> Vec<SettingGroup> {
     let Some(page) = panel.lan_page.clone() else {
         return Vec::new();
     };
-    crate::lan::LanSection::ALL
-        .into_iter()
-        .filter(|section| {
-            *section != crate::lan::LanSection::Firewall || page.read(cx).has_firewall(cx)
-        })
-        .map(|section| {
-            let page = page.clone();
-            SettingGroup::new()
-                .title(section.title())
-                .items([SettingItem::render(move |_, _, cx| {
-                    page.read(cx).render_section(section, cx)
-                })
-                .keywords([section.title(), t!("settings.category.lan")])])
-        })
-        .collect()
+    let page_for_render = page.clone();
+    vec![SettingGroup::new().items([
+        SettingItem::render(move |_, _, cx| page_for_render.read(cx).render_settings(cx)).keywords(
+            [
+                t!("settings.category.lan"),
+                t!("lan.tab.connect"),
+                t!("lan.tab.share"),
+                t!("lan.tab.access"),
+                t!("lan.tab.activity"),
+                t!("lan.tab.settings"),
+                t!("lan.section.firewall"),
+                t!("lan.section.password"),
+                t!("lan.firewall.configure"),
+                t!("lan.blacklist"),
+                t!("lan.devices.local_title"),
+                t!("lan.power.title"),
+            ],
+        ),
+    ])]
 }
 
 impl Category {

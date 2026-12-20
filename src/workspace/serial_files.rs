@@ -41,7 +41,13 @@ impl Workspace {
         };
         let generation = view.read(cx).generation(cx);
         if let Some(login) = view.read(cx).serial_service_ssh(cx) {
-            self.install_serial_ssh_files(id, login, window, cx);
+            self.install_serial_ssh_files(
+                id,
+                login,
+                view.read(cx).serial_service_boot(cx),
+                window,
+                cx,
+            );
             return;
         }
         if let Some(connection) = view.read(cx).serial_service_adb(cx) {
@@ -80,7 +86,13 @@ impl Workspace {
                     if let Some(connection) = adb {
                         this.install_serial_adb_files(id, connection, window, cx);
                     } else if let Some(login) = ssh {
-                        this.install_serial_ssh_files(id, login, window, cx);
+                        this.install_serial_ssh_files(
+                            id,
+                            login,
+                            view.read(cx).serial_service_boot(cx),
+                            window,
+                            cx,
+                        );
                     }
                 })
                 .ok();

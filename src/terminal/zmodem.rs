@@ -183,6 +183,33 @@ pub(crate) enum Failure {
 }
 
 impl Note {
+    pub(super) fn status(&self) -> Option<String> {
+        let Self::Progress {
+            name,
+            done,
+            size,
+            rate,
+        } = self
+        else {
+            return None;
+        };
+        let mut text = format!(
+            "{} · {}% · {}/s",
+            name,
+            percent(*done, *size),
+            format_bytes(*rate)
+        );
+        if *rate > 0 && size > done {
+            let remaining = t!(
+                "board.remaining",
+                seconds = size.saturating_sub(*done).div_ceil(*rate)
+            );
+            text.push_str(" · ");
+            text.push_str(&remaining);
+        }
+        Some(text)
+    }
+
     /// The note as the terminal shows it, `columns` wide: on the line the
     /// cursor is on, which it takes over, and then on the next, except
     /// for progress, which the next note writes over.

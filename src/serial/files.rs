@@ -166,6 +166,20 @@ pub const NETWORK_COMMAND: &str = concat!(
     "printf '@@addresses\\n'; ip -o addr show scope global 2>/dev/null || hostname -I 2>/dev/null"
 );
 
+/// Always sample the working directory in the serial shell's own context.
+/// A warm file connection only needs the boot guard and current directory.
+pub(crate) fn board_command(full: bool) -> String {
+    let mut command = if full {
+        format!(
+            r#"{NETWORK_COMMAND}; printf '\n@@model\n'; tr -d '\000' 2>/dev/null </proc/device-tree/model || getprop ro.product.model 2>/dev/null; printf '\n@@chip\n'; tr '\000' '\n' 2>/dev/null </proc/device-tree/compatible | tail -n 1; printf '\n@@os\n'; sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null; uname -sr"#
+        )
+    } else {
+        "printf '@@boot_id\\n'; cat /proc/sys/kernel/random/boot_id 2>/dev/null".to_owned()
+    };
+    command.push_str("; printf '\\n@@shelllf_drop_dir\\n'; pwd -P; printf '@@end_dir\\n'");
+    command
+}
+
 pub fn network_candidates(output: &str) -> (String, Vec<IpAddr>) {
     let user = output
         .split_once("@@user\n")

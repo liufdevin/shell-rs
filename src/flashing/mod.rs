@@ -8,6 +8,7 @@ mod model;
 mod panel;
 mod picker;
 mod process;
+mod report;
 mod source;
 mod tool_conflict;
 
@@ -21,17 +22,19 @@ pub use key_store::{
     is_write_unlocked, verify_and_unlock_write,
 };
 pub(crate) use mark::FlashingMark;
-pub use model::{EraseMode, FlashPostAction};
+pub use model::{
+    EraseMode, FlashHistory, FlashMode, FlashOutcome, FlashPostAction, FlashRecord, HISTORY_LIMIT,
+};
 use model::{FlashProgress, ParsedLine, Phase};
 pub use panel::{FlashingCommand, FlashingPanel, FlashingPanelEvent};
 pub use process::AdbDeviceCandidate;
 use process::{Run, RunEvent};
 
-pub(crate) type NativeScanner =
-    Arc<dyn Fn() -> Result<Vec<shellrs_aw::Port>, String> + Send + Sync>;
+type NativeTargets = Vec<(shellrs_aw::Port, String)>;
+pub(crate) type NativeScanner = Arc<dyn Fn() -> Result<NativeTargets, String> + Send + Sync>;
 
 pub(crate) fn system_scanner() -> NativeScanner {
-    Arc::new(shellrs_aw::scan)
+    Arc::new(shellrs_aw::scan_targets)
 }
 
 pub(crate) fn disabled_scanner() -> NativeScanner {

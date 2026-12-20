@@ -4,7 +4,7 @@ use std::{
     io::{self, Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -115,6 +115,7 @@ pub struct Partition {
     pub offset: u64,
     pub size: u64,
     pub expanded_size: Option<u64>,
+    pub(crate) transfer_bytes: u64,
     pub entry: Option<Entry>,
     pub keep_data: bool,
     pub ro: bool,
@@ -139,8 +140,14 @@ pub(crate) struct MbrPartition {
 #[derive(Clone, Debug)]
 pub struct Firmware {
     path: PathBuf,
-    // Kept open to retain the Windows `FILE_SHARE_READ` handle during flashing.
-    _file: Arc<File>,
+    file: Arc<File>,
+    index: Arc<FirmwareIndex>,
+}
+
+/// Parsed metadata shared by workers. No file handle survives in the index.
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct FirmwareIndex {
     pub size: u64,
     pub version: u32,
     pub encrypted: bool,
@@ -151,12 +158,86 @@ pub struct Firmware {
     raw_entry_headers: Vec<Vec<u8>>,
     crypto: Option<Arc<ImageCrypto>>,
     entries: Vec<Entry>,
+    partitions: OnceLock<Result<Vec<Partition>, String>>,
+    issues: OnceLock<Vec<String>>,
+    soc: OnceLock<Result<Option<u16>, String>>,
+}
+
+impl std::ops::Deref for Firmware {
+    type Target = FirmwareIndex;
+
+    fn deref(&self) -> &Self::Target {
+        &self.index
+    }
+}
+
+/// A single inspected image. A new read-only handle must prove it contains
+/// the same bytes before the parsed metadata can be reused.
+#[derive(Clone, Debug)]
+pub struct FirmwareSnapshot {
+    index: Arc<FirmwareIndex>,
+    sha256: String,
+}
+
+impl FirmwareSnapshot {
+    pub fn inspect(path: &Path, cancel: &AtomicBool) -> Result<(Self, Firmware), String> {
+        Self::inspect_with_preview(path, cancel, |_, _| Ok(()))
+    }
+
+    /// Publish verified layout and board metadata before reading the payload for SHA-256.
+    pub fn inspect_with_preview(
+        path: &Path,
+        cancel: &AtomicBool,
+        preview: impl FnOnce(&Firmware, Option<u16>) -> Result<(), String>,
+    ) -> Result<(Self, Firmware), String> {
+        check_cancel(cancel)?;
+        let firmware = Firmware::open_for_flash(path)?;
+        let issues = firmware.verify();
+        if !issues.is_empty() {
+            return Err(issues.join("; "));
+        }
+        let soc = firmware.soc_id()?;
+        check_cancel(cancel)?;
+        preview(&firmware, soc)?;
+        let snapshot = Self {
+            index: firmware.index.clone(),
+            sha256: hash_file(&firmware.file, firmware.size, cancel)?,
+        };
+        Ok((snapshot, firmware))
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub fn soc_id(&self) -> Option<u16> {
+        self.index
+            .soc
+            .get()
+            .and_then(|id| id.as_ref().ok())
+            .copied()
+            .flatten()
+    }
+
+    pub fn reopen(&self, path: &Path, cancel: &AtomicBool) -> Result<Firmware, String> {
+        check_cancel(cancel)?;
+        let file = open_flash_file(path)?;
+        let size = file.metadata().map_err(|e| e.to_string())?.len();
+        if size != self.index.size || hash_file(&file, size, cancel)? != self.sha256 {
+            return Err("firmware changed since inspection".into());
+        }
+        Ok(Firmware {
+            path: path.to_owned(),
+            file: Arc::new(file),
+            index: self.index.clone(),
+        })
+    }
 }
 
 /// Streaming reader over a single `IMAGEWTY` entry, transparently decrypting
 /// 16-byte cipher blocks when the firmware is RC6/Twofish encrypted.
 pub(crate) struct EntryReader {
-    file: File,
+    file: Arc<File>,
     base_offset: u64,
     stored: u64,
     original: u64,
@@ -166,7 +247,7 @@ pub(crate) struct EntryReader {
 }
 
 impl EntryReader {
-    fn new(file: File, entry: &Entry, crypto: Option<Arc<ImageCrypto>>) -> Self {
+    fn new(file: Arc<File>, entry: &Entry, crypto: Option<Arc<ImageCrypto>>) -> Self {
         Self {
             file,
             base_offset: entry.offset,
@@ -227,20 +308,100 @@ impl Seek for EntryReader {
     }
 }
 
+fn open_flash_file(path: &Path) -> Result<File, String> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+    }
+    options.open(path).map_err(|error| error.to_string())
+}
+
+fn hash_file(file: &File, size: u64, cancel: &AtomicBool) -> Result<String, String> {
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut at = 0u64;
+    while at < size {
+        check_cancel(cancel)?;
+        let take = (size - at).min(buffer.len() as u64) as usize;
+        read_exact_at(file, &mut buffer[..take], at).map_err(|error| error.to_string())?;
+        hasher.update(&buffer[..take]);
+        at += take as u64;
+    }
+    check_cancel(cancel)?;
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
+fn decode_header(header: &mut [u8]) -> Result<Option<Arc<ImageCrypto>>, String> {
+    if header.starts_with(b"IMAGEWTY") {
+        return Ok(None);
+    }
+    if header.len() == 1024 {
+        let crypto = ImageCrypto::allwinner();
+        crypto.header.decrypt_ecb(header);
+        if header.starts_with(b"IMAGEWTY") {
+            return Ok(Some(Arc::new(crypto)));
+        }
+    }
+    Err("not an Allwinner IMAGEWTY image".into())
+}
+
+pub struct RawImage {
+    file: File,
+    path: PathBuf,
+    size: u64,
+    sha256: String,
+}
+
+impl RawImage {
+    pub fn open(path: &Path) -> Result<Self, String> {
+        let file = open_flash_file(path)?;
+        let size = file.metadata().map_err(|error| error.to_string())?.len();
+        if size == 0 || size.div_ceil(SECTOR) > u64::from(u32::MAX) {
+            return Err("raw image is empty or exceeds the FES sector limit".into());
+        }
+        let mut header = vec![0; size.min(1024) as usize];
+        read_exact_at(&file, &mut header, 0).map_err(|error| error.to_string())?;
+        if header.starts_with(&sparse::MAGIC.to_le_bytes()) || decode_header(&mut header).is_ok() {
+            return Err(
+                "expected a raw disk image, found an IMAGEWTY or Android sparse image".into(),
+            );
+        }
+        let sha256 = hash_file(&file, size, &AtomicBool::new(false))?;
+        Ok(Self {
+            file,
+            path: path.to_owned(),
+            size,
+            sha256,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    pub(crate) fn read_at(&self, offset: u64, buffer: &mut [u8]) -> Result<(), String> {
+        read_exact_at(&self.file, buffer, offset).map_err(|error| error.to_string())
+    }
+}
+
 impl Firmware {
     pub fn open(path: &Path) -> Result<Self, String> {
         Self::from_file(path, File::open(path).map_err(|error| error.to_string())?)
     }
 
     pub fn open_for_flash(path: &Path) -> Result<Self, String> {
-        let mut options = File::options();
-        options.read(true);
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::OpenOptionsExt as _;
-            options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
-        }
-        Self::from_file(path, options.open(path).map_err(|error| error.to_string())?)
+        Self::from_file(path, open_flash_file(path)?)
     }
 
     fn from_file(path: &Path, file: File) -> Result<Self, String> {
@@ -251,21 +412,8 @@ impl Firmware {
         let head_len = size.min(1024) as usize;
         let mut header = vec![0u8; head_len];
         read_exact_at(&file, &mut header, 0).map_err(|e| e.to_string())?;
-        let (encrypted, crypto) = if &header[..8] == b"IMAGEWTY" {
-            (false, None)
-        } else if head_len >= 1024 {
-            let crypto = ImageCrypto::allwinner();
-            let mut decrypted = header.clone();
-            crypto.header.decrypt_ecb(&mut decrypted);
-            if &decrypted[..8] == b"IMAGEWTY" {
-                header = decrypted;
-                (true, Some(Arc::new(crypto)))
-            } else {
-                return Err("not an Allwinner IMAGEWTY image".into());
-            }
-        } else {
-            return Err("not an Allwinner IMAGEWTY image".into());
-        };
+        let crypto = decode_header(&mut header)?;
+        let encrypted = crypto.is_some();
         let version = word(&header, 8)?;
         let is_v1 = match version {
             0x100 | 0x200 => true,
@@ -284,22 +432,17 @@ impl Firmware {
         if table_end > size {
             return Err("IMAGEWTY file table exceeds firmware size".into());
         }
-        let mut raw_header = vec![0u8; stride as usize];
-        if encrypted {
-            read_exact_at(&file, &mut raw_header, 0).map_err(|e| e.to_string())?;
-            if let Some(c) = &crypto {
-                c.header.decrypt_ecb(&mut raw_header);
-            }
-        } else {
-            read_exact_at(&file, &mut raw_header, 0).map_err(|e| e.to_string())?;
+        let mut table = vec![0u8; table_end as usize];
+        read_exact_at(&file, &mut table, 0).map_err(|e| e.to_string())?;
+        let (raw_header, entries_data) = table.split_at_mut(stride as usize);
+        if let Some(c) = &crypto {
+            c.header.decrypt_ecb(raw_header);
         }
 
         let mut entries = Vec::with_capacity(count as usize);
         let mut raw_entry_headers = Vec::with_capacity(count as usize);
-        for index in 0..count {
-            let mut raw = vec![0u8; stride as usize];
-            read_exact_at(&file, &mut raw, stride * (u64::from(index) + 1))
-                .map_err(|e| e.to_string())?;
+        for record in entries_data.chunks_exact(stride as usize) {
+            let mut raw = record.to_vec();
             if let Some(c) = &crypto {
                 c.table.decrypt_ecb(&mut raw);
             }
@@ -384,17 +527,22 @@ impl Firmware {
         };
         let firmware = Self {
             path: path.to_path_buf(),
-            _file: Arc::new(file),
-            size,
-            version,
-            encrypted,
-            firmware_id,
-            hardware_id,
-            stride,
-            raw_header,
-            raw_entry_headers,
-            crypto,
-            entries,
+            file: Arc::new(file),
+            index: Arc::new(FirmwareIndex {
+                size,
+                version,
+                encrypted,
+                firmware_id,
+                hardware_id,
+                stride,
+                raw_header: raw_header.to_vec(),
+                raw_entry_headers,
+                crypto,
+                entries,
+                partitions: OnceLock::new(),
+                issues: OnceLock::new(),
+                soc: OnceLock::new(),
+            }),
         };
         Ok(firmware)
     }
@@ -406,11 +554,31 @@ impl Firmware {
         &self.entries
     }
     pub(crate) fn open_entry(&self, entry: &Entry) -> Result<EntryReader, String> {
-        let file = File::open(&self.path).map_err(|error| error.to_string())?;
-        Ok(EntryReader::new(file, entry, self.crypto.clone()))
+        Ok(EntryReader::new(
+            self.file.clone(),
+            entry,
+            self.crypto.clone(),
+        ))
     }
     pub fn is_encrypted(&self) -> bool {
         self.encrypted
+    }
+
+    pub(crate) fn device_tree(&self) -> Option<&Entry> {
+        self.entry("dtb.fex")
+            .or_else(|| self.find_subtype("DTB_CONFIG000000"))
+    }
+
+    pub(crate) fn soc_id(&self) -> Result<Option<u16>, String> {
+        self.index
+            .soc
+            .get_or_init(|| {
+                let Some(entry) = self.device_tree() else {
+                    return Ok(None);
+                };
+                crate::platform::target_soc(&self.read_entry(entry)?)
+            })
+            .clone()
     }
 
     pub fn entry(&self, name: &str) -> Option<&Entry> {
@@ -517,6 +685,18 @@ impl Firmware {
     }
 
     pub fn partitions(&self) -> Result<Vec<Partition>, String> {
+        self.partition_slice().map(<[Partition]>::to_vec)
+    }
+
+    pub(crate) fn partition_slice(&self) -> Result<&[Partition], String> {
+        self.index
+            .partitions
+            .get_or_init(|| self.parse_partitions())
+            .as_deref()
+            .map_err(Clone::clone)
+    }
+
+    fn parse_partitions(&self) -> Result<Vec<Partition>, String> {
         let mbr = self.mbr()?;
         let raw_parts = parse_mbr(&mbr)?;
         let config = self.partition_config()?;
@@ -557,12 +737,15 @@ impl Firmware {
                 .checked_mul(SECTOR)
                 .ok_or("partition start overflow")?;
             offset.checked_add(size).ok_or("partition end overflow")?;
-            let expanded_size = match entry {
-                Some(entry) => {
+            let (expanded_size, transfer_bytes) = match entry {
+                Some(entry) if entry.sparse => {
                     let mut reader = self.open_entry(entry)?;
-                    sparse::expanded_size(&mut reader, 0, entry.original)?
+                    let info = sparse::inspect(&mut reader, 0, entry.original)?
+                        .ok_or_else(|| format!("{}: invalid sparse header", raw_part.name))?;
+                    (Some(info.expanded_bytes), info.written_bytes)
                 }
-                None => None,
+                Some(entry) => (None, entry.original),
+                None => (None, 0),
             };
             result.push(Partition {
                 index: ix as u32,
@@ -573,6 +756,7 @@ impl Firmware {
                 offset,
                 size,
                 expanded_size,
+                transfer_bytes,
                 entry: entry.cloned(),
                 keep_data,
                 ro: raw_part.ro,
@@ -639,11 +823,18 @@ impl Firmware {
     }
 
     pub fn verify(&self) -> Vec<String> {
+        self.index
+            .issues
+            .get_or_init(|| self.verify_layout())
+            .clone()
+    }
+
+    fn verify_layout(&self) -> Vec<String> {
         let mut issues = Vec::new();
         if self.entries.is_empty() {
             issues.push("firmware has no readable entries".into());
         }
-        let parts = match self.partitions() {
+        let parts = match self.partition_slice() {
             Ok(parts) => parts,
             Err(error) => return vec![error],
         };
@@ -785,7 +976,7 @@ impl Firmware {
         cancel: &AtomicBool,
     ) -> Result<u64, String> {
         check_cancel(cancel)?;
-        let parts = self.partitions()?;
+        let parts = self.partition_slice()?;
         let (entry, is_boot) =
             if let Some(part) = parts.iter().find(|p| p.name.eq_ignore_ascii_case(name)) {
                 let entry = part
@@ -1497,6 +1688,90 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires an IMAGEWTY file in SHELLLF_AW_TEST_IMAGE"]
+    fn measure_firmware_preview_and_fingerprint() {
+        let path = PathBuf::from(std::env::var_os("SHELLLF_AW_TEST_IMAGE").unwrap());
+        let started = std::time::Instant::now();
+        let (snapshot, _) =
+            FirmwareSnapshot::inspect_with_preview(&path, &AtomicBool::new(false), |image, soc| {
+                let entries = image
+                    .partitions()?
+                    .iter()
+                    .filter(|part| part.entry.is_some())
+                    .count();
+                eprintln!(
+                    "preview {:?}, bytes {}, targets {}, SoC {soc:x?}",
+                    started.elapsed(),
+                    image.size,
+                    entries + image.boot_components().len()
+                );
+                Ok(())
+            })
+            .unwrap();
+        eprintln!(
+            "full inspection {:?}, SHA-256 {}",
+            started.elapsed(),
+            snapshot.sha256()
+        );
+    }
+
+    #[test]
+    fn snapshot_reuses_metadata_only_after_checking_the_open_file() {
+        let mut mbr = vec![0; 16 * 1024];
+        mbr[8..16].copy_from_slice(b"softw411");
+        mbr[24..28].copy_from_slice(&1u32.to_le_bytes());
+        mbr[44..48].copy_from_slice(&16u32.to_le_bytes());
+        mbr[64..68].copy_from_slice(b"boot");
+        let file = make_firmware(
+            0x300,
+            &[
+                ("sunxi_mbr.fex", &mbr),
+                (
+                    "sys_partition.fex",
+                    b"[partition]\nname=boot\ndownloadfile=boot.fex\n",
+                ),
+                ("boot.fex", b"image"),
+                (
+                    "dtb.fex",
+                    &crate::platform::test_dtb(b"allwinner,sun50i-a133\0"),
+                ),
+            ],
+        )
+        .into_temp_path();
+        let cancel = AtomicBool::new(false);
+        let interrupted = FirmwareSnapshot::inspect_with_preview(&file, &cancel, |image, soc| {
+            assert_eq!(soc, Some(0x1855));
+            assert_eq!(image.partitions()?.len(), 1);
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        });
+        assert_eq!(interrupted.unwrap_err(), "cancelled");
+        cancel.store(false, Ordering::Release);
+        let (snapshot, firmware) = FirmwareSnapshot::inspect(&file, &cancel).unwrap();
+        assert_eq!(snapshot.soc_id(), Some(0x1855));
+        let reopened = snapshot.reopen(&file, &cancel).unwrap();
+        assert!(std::ptr::eq(
+            firmware.partition_slice().unwrap(),
+            reopened.partition_slice().unwrap()
+        ));
+        assert_eq!(
+            reopened
+                .read_entry(reopened.entry("boot.fex").unwrap())
+                .unwrap(),
+            b"image"
+        );
+        drop((firmware, reopened));
+        let mut bytes = fs::read(&file).unwrap();
+        assert_eq!(snapshot.sha256(), format!("{:x}", Sha256::digest(&bytes)));
+        assert!(snapshot.reopen(&file, &AtomicBool::new(true)).is_err());
+        bytes[0] ^= 1;
+        fs::write(&file, bytes).unwrap();
+        assert!(snapshot.reopen(&file, &cancel).is_err());
+        fs::write(&file, b"truncated").unwrap();
+        assert!(snapshot.reopen(&file, &cancel).is_err());
+    }
+
+    #[test]
     fn ro_flag_is_not_keep_data_and_trailing_udisk_with_zero_size_verifies() {
         let mut mbr = vec![0u8; 16 * 1024];
         mbr[8..16].copy_from_slice(b"softw411");
@@ -1687,6 +1962,7 @@ mod tests {
         let enc_path = dir.path().join("encrypted.img");
         fs::write(&enc_path, &encrypted_bytes).unwrap();
 
+        assert!(RawImage::open(&enc_path).is_err());
         let fw = Firmware::open(&enc_path).unwrap();
         assert!(fw.is_encrypted());
         assert!(fw.verify().is_empty());

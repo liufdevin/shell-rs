@@ -4,6 +4,68 @@ use std::{
 };
 
 pub(super) const MAX_DEVICES: u32 = 8;
+pub const HISTORY_LIMIT: usize = 100;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashOutcome {
+    Success,
+    Failed,
+    Interrupted,
+    Cancelled,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct FlashRecord {
+    pub id: String,
+    pub batch_id: String,
+    pub device: u32,
+    pub port: String,
+    pub firmware_path: String,
+    pub fingerprint: String,
+    pub mode: FlashMode,
+    pub verify: bool,
+    pub outcome: FlashOutcome,
+    pub duration_ms: u64,
+    pub finished_at: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FlashMode {
+    KeepData,
+    EraseLogical,
+    EraseAll,
+    Selected,
+    Raw,
+    RawUnverified,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct FlashHistory {
+    pub enabled: bool,
+    pub records: Vec<FlashRecord>,
+}
+
+impl Default for FlashHistory {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            records: Vec::new(),
+        }
+    }
+}
+
+impl FlashHistory {
+    pub fn record(&mut self, record: FlashRecord) {
+        if !self.enabled {
+            return;
+        }
+        self.records.insert(0, record);
+        self.records.truncate(HISTORY_LIMIT);
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct FirmwarePartition {
@@ -83,9 +145,14 @@ pub struct DeviceProgress {
     pub percent: u8,
     pub written_bytes: u64,
     pub total_bytes: u64,
+    pub target: Option<String>,
     pub speed_bps: Option<u64>,
-    pub transfer_started_at: Option<Instant>,
+    speed_sample: Option<(Instant, u64)>,
+    last_write: Option<Instant>,
     pub storage_summary: Option<String>,
+    pub compatibility: Option<String>,
+    pub compatibility_blocked: bool,
+    pub error: Option<String>,
     pub stage: Option<String>,
     pub current_partition: Option<String>,
     pub verifying_partition: bool,
@@ -108,13 +175,54 @@ impl DeviceProgress {
         })
     }
 
-    pub fn eta(&self) -> Option<Duration> {
-        if self.finished || self.total_bytes == 0 || self.written_bytes >= self.total_bytes {
+    pub fn current_speed(&self, now: Instant) -> Option<u64> {
+        if self.finished
+            || self.verifying_partition
+            || self.written_bytes >= self.total_bytes
+            || now.saturating_duration_since(self.last_write?) > Duration::from_secs(3)
+        {
             return None;
         }
-        let speed = self.speed_bps.filter(|&bps| bps > 0)?;
+        self.speed_bps.filter(|&bps| bps > 0)
+    }
+
+    pub fn eta(&self, now: Instant) -> Option<Duration> {
+        let speed = self.current_speed(now)?;
         let remaining = self.total_bytes.saturating_sub(self.written_bytes);
         Some(Duration::from_secs(remaining.div_ceil(speed)))
+    }
+
+    fn transfer(&mut self, written: u64, total: u64, at: Instant) {
+        if written < self.written_bytes || total == 0 {
+            return;
+        }
+        if written > self.written_bytes {
+            if self.verifying_partition
+                || self
+                    .last_write
+                    .is_some_and(|last| at.saturating_duration_since(last) > Duration::from_secs(3))
+            {
+                self.speed_sample = None;
+                self.speed_bps = None;
+            }
+            self.verifying_partition = false;
+            let (since, bytes) = *self.speed_sample.get_or_insert((at, written));
+            let elapsed = at.saturating_duration_since(since);
+            if elapsed >= Duration::from_millis(500) {
+                let sample = ((written - bytes) as f64 / elapsed.as_secs_f64()) as u64;
+                self.speed_bps = Some(
+                    self.speed_bps
+                        .map_or(sample, |previous| previous.midpoint(sample)),
+                );
+                self.speed_sample = Some((at, written));
+            }
+            self.last_write = Some(at);
+        }
+        self.written_bytes = written;
+        self.total_bytes = total;
+        self.percent = self
+            .percent
+            .max((written.saturating_mul(100) / total).min(99) as u8);
     }
 
     pub fn partition_status(&self, name: &str) -> Option<PartitionStatus> {
@@ -175,6 +283,19 @@ pub enum ParsedLine {
         device: u32,
         summary: String,
     },
+    DeviceCompatibility {
+        device: u32,
+        summary: String,
+        blocked: bool,
+    },
+    DeviceError {
+        device: u32,
+        error: String,
+    },
+    DeviceTarget {
+        device: u32,
+        target: String,
+    },
     DeviceStage {
         device: u32,
         stage: String,
@@ -210,6 +331,27 @@ impl FlashProgress {
         *self = Self::default();
     }
 
+    pub fn device(&self, device: u32) -> Option<&DeviceProgress> {
+        self.devices.get(&device)
+    }
+
+    pub fn start_device(&mut self, device: u32, at: Instant) {
+        self.devices.remove(&device);
+        self.active_entry(device, at);
+    }
+
+    pub fn settle_device(&mut self, device: u32, interrupted: bool, at: Instant) {
+        if let Some(state) = self.devices.get_mut(&device) {
+            if !state.finished {
+                state.finished = true;
+                state.finished_at = Some(at);
+                state.failed_partition = state.current_partition.take();
+                state.verifying_partition = false;
+            }
+            state.interrupted = interrupted && !state.success;
+        }
+    }
+
     #[cfg(test)]
     pub fn apply(&mut self, parsed: ParsedLine) {
         self.apply_at(parsed, Instant::now());
@@ -228,21 +370,32 @@ impl FlashProgress {
                 total,
             } => {
                 if let Some(entry) = self.active_entry(device, at) {
-                    let started = *entry.transfer_started_at.get_or_insert(at);
-                    entry.written_bytes = entry.written_bytes.max(written);
-                    entry.total_bytes = total;
-                    if let Some(pct) = written.saturating_mul(100).checked_div(total) {
-                        entry.percent = entry.percent.max(pct.min(99) as u8);
-                    }
-                    let elapsed = at.saturating_duration_since(started).as_secs_f64();
-                    if elapsed >= 0.25 && entry.written_bytes > 0 {
-                        entry.speed_bps = Some((entry.written_bytes as f64 / elapsed) as u64);
-                    }
+                    entry.transfer(written, total, at);
                 }
             }
             ParsedLine::DeviceInfo { device, summary } => {
                 if let Some(entry) = self.active_entry(device, at) {
                     entry.storage_summary = Some(summary);
+                }
+            }
+            ParsedLine::DeviceCompatibility {
+                device,
+                summary,
+                blocked,
+            } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    entry.compatibility = Some(summary);
+                    entry.compatibility_blocked = blocked;
+                }
+            }
+            ParsedLine::DeviceError { device, error } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    entry.error = Some(error);
+                }
+            }
+            ParsedLine::DeviceTarget { device, target } => {
+                if let Some(entry) = self.active_entry(device, at) {
+                    entry.target = Some(target);
                 }
             }
             ParsedLine::DeviceStage { device, stage } => {
@@ -396,7 +549,137 @@ impl Phase {
 
 #[cfg(test)]
 mod tests {
-    use super::{EraseMode, FlashProgress, ParsedLine, Phase};
+    use super::{
+        EraseMode, FlashHistory, FlashMode, FlashOutcome, FlashProgress, FlashRecord,
+        HISTORY_LIMIT, ParsedLine, Phase,
+    };
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn transfer_speed_uses_recent_progress_and_expires_when_stalled() {
+        let start = Instant::now();
+        let mut progress = FlashProgress::default();
+        let megabyte = 1024 * 1024;
+        progress.apply_at(
+            ParsedLine::ProgressBytes {
+                device: 1,
+                written: 10 * megabyte,
+                total: 100 * megabyte,
+            },
+            start,
+        );
+        progress.apply_at(
+            ParsedLine::ProgressBytes {
+                device: 1,
+                written: 30 * megabyte,
+                total: 100 * megabyte,
+            },
+            start + Duration::from_secs(1),
+        );
+        let state = progress.device(1).unwrap();
+        assert_eq!(
+            state.current_speed(start + Duration::from_secs(1)),
+            Some(20 * megabyte)
+        );
+        assert_eq!(
+            state.eta(start + Duration::from_secs(1)),
+            Some(Duration::from_secs(4))
+        );
+        progress.apply_at(
+            ParsedLine::DevicePartition {
+                device: 1,
+                partition: "boot".into(),
+            },
+            start + Duration::from_secs(1),
+        );
+        progress.apply_at(
+            ParsedLine::DeviceVerifying { device: 1 },
+            start + Duration::from_secs(1),
+        );
+        assert_eq!(
+            progress
+                .device(1)
+                .unwrap()
+                .current_speed(start + Duration::from_secs(2)),
+            None
+        );
+        progress.apply_at(
+            ParsedLine::ProgressBytes {
+                device: 1,
+                written: 50 * megabyte,
+                total: 100 * megabyte,
+            },
+            start + Duration::from_secs(2),
+        );
+        assert_eq!(
+            progress
+                .device(1)
+                .unwrap()
+                .current_speed(start + Duration::from_secs(2)),
+            None
+        );
+        progress.apply_at(
+            ParsedLine::ProgressBytes {
+                device: 1,
+                written: 70 * megabyte,
+                total: 100 * megabyte,
+            },
+            start + Duration::from_secs(3),
+        );
+        assert_eq!(
+            progress
+                .device(1)
+                .unwrap()
+                .current_speed(start + Duration::from_secs(3)),
+            Some(20 * megabyte)
+        );
+        assert_eq!(
+            progress
+                .device(1)
+                .unwrap()
+                .current_speed(start + Duration::from_secs(7)),
+            None
+        );
+    }
+
+    #[test]
+    fn history_keeps_newest_records_and_respects_the_retention_switch() {
+        let mut history = FlashHistory::default();
+        assert!(history.enabled);
+        for index in 0..HISTORY_LIMIT + 5 {
+            history.record(FlashRecord {
+                id: index.to_string(),
+                batch_id: "batch".into(),
+                device: 1,
+                port: "port".into(),
+                firmware_path: "board.img".into(),
+                fingerprint: "a".repeat(64),
+                mode: FlashMode::KeepData,
+                verify: true,
+                outcome: FlashOutcome::Success,
+                duration_ms: 10,
+                finished_at: "now".into(),
+            });
+        }
+        assert_eq!(history.records.len(), HISTORY_LIMIT);
+        assert_eq!(history.records[0].id, (HISTORY_LIMIT + 4).to_string());
+        history.enabled = false;
+        let before = history.records.len();
+        history.record(FlashRecord {
+            id: "ignored".into(),
+            batch_id: "batch".into(),
+            device: 1,
+            port: "port".into(),
+            firmware_path: "board.img".into(),
+            fingerprint: "a".repeat(64),
+            mode: FlashMode::Raw,
+            verify: true,
+            outcome: FlashOutcome::Failed,
+            duration_ms: 0,
+            finished_at: "now".into(),
+        });
+        assert_eq!(history.records.len(), before);
+    }
 
     #[test]
     fn progress_never_goes_backwards_and_success_completes_it() {

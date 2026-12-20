@@ -453,7 +453,7 @@ impl ExplorerPanel {
         match location {
             FileLocation::Remote(path) => Some(ExplorerCommand::DownloadPaths {
                 paths: vec![path.to_string()],
-                target: self.local().read(cx).path(),
+                target: self.default_download_directory(cx),
             }),
             FileLocation::Local(_) => None,
         }

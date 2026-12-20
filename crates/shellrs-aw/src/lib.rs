@@ -1,15 +1,24 @@
 mod crypto;
 mod flash;
 mod image;
+mod platform;
 pub mod secure_storage;
 mod sparse;
 #[cfg(windows)]
 mod usb;
 
+#[cfg(windows)]
+pub use usb::scan_targets;
+
+#[cfg(not(windows))]
+pub fn scan_targets() -> Result<Vec<(Port, String)>, String> {
+    Err("native AW flashing is available on Windows only".into())
+}
+
 pub use flash::{
     Event, Mode, Options, Port, PostAction, RawOptions, Stage, run, run_many, run_raw_many, scan,
 };
 pub use image::{
-    BootComponent, ConvertSummary, ConvertTarget, Entry, Firmware, Partition, PartitionChange,
-    RepackSummary,
+    BootComponent, ConvertSummary, ConvertTarget, Entry, Firmware, FirmwareIndex, FirmwareSnapshot,
+    Partition, PartitionChange, RawImage, RepackSummary,
 };

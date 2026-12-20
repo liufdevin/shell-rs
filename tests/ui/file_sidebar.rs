@@ -14,6 +14,118 @@ use shellrs::explorer::ExplorerPanel;
 const FILES: u64 = 1;
 const REMOTE_FILE: &str = "/home/tester/文件 甲.txt";
 
+#[cfg(windows)]
+#[gpui_kit::test]
+async fn sidebar_file_drag_cancels_and_ignores_unknown_drop_targets(cx: &mut TestAppContext) {
+    use gpui_kit::{Modifiers, MouseDownEvent, MouseUpEvent};
+
+    let fixture = open(cx, FakeSftpProvider::default());
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    in_frame(cx, fixture.handle, |window, cx| {
+        let from = window
+            .within(("remote-pane", FILES))
+            .find("name:文件 甲.txt")
+            .bounds()
+            .center();
+        let outside = point(window.viewport_size().width + px(32.), from.y);
+        window.dispatch_event(
+            MouseDownEvent {
+                button: MouseButton::Left,
+                position: from,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+                first_mouse: false,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            MouseMoveEvent {
+                position: outside,
+                pressed_button: Some(MouseButton::Left),
+                modifiers: Modifiers::default(),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        assert!(cx.has_active_drag());
+        window.press("escape", cx);
+        assert!(!cx.has_active_drag());
+        window.dispatch_event(
+            MouseUpEvent {
+                button: MouseButton::Left,
+                position: outside,
+                modifiers: Modifiers::default(),
+                click_count: 1,
+            }
+            .to_platform_input(),
+            cx,
+        );
+        // The headless window has no HWND. There must be no fallback to
+        // Downloads or the last folder if Windows cannot identify a target.
+        window.drag(from, outside, cx);
+    });
+    in_frame(cx, fixture.handle, |window, _| {
+        assert!(window.try_find("download-confirm").is_none());
+    });
+    assert!(fixture.sftp.downloads.lock().unwrap().is_empty());
+}
+
+#[gpui_kit::test]
+async fn sidebar_explicit_drop_target_wins_over_previous_download_directory(
+    cx: &mut TestAppContext,
+) {
+    let fixture = open(cx, FakeSftpProvider::default());
+    let old = tempfile::tempdir().unwrap();
+    let dropped = tempfile::tempdir().unwrap();
+    cx.update(|cx| {
+        let settings = fixture.workspace.read(cx).settings().clone();
+        settings.update(cx, |store, cx| {
+            store.update(
+                |settings| {
+                    settings.sidebar_download_directory = Some(old.path().to_path_buf());
+                },
+                cx,
+            );
+        });
+    });
+    show_files(cx, &fixture, INITIAL_WEB_TERMINAL, FILES).await;
+    in_frame(cx, fixture.handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(ExplorerAction::new(
+                ExplorerId(FILES),
+                ExplorerCommand::DownloadPaths {
+                    paths: vec![REMOTE_FILE.to_string(), "/home/tester/目录".into()],
+                    target: dropped.path().to_str().unwrap().to_owned(),
+                },
+            )),
+            cx,
+        );
+    });
+    in_frame(cx, fixture.handle, |window, cx| {
+        assert_eq!(
+            window.find("download-target").value(),
+            dropped.path().to_str()
+        );
+        assert!(fixture.sftp.downloads.lock().unwrap().is_empty());
+        window.click("download-confirm", cx);
+    });
+    cx.wait_for(fixture.handle.into(), Duration::from_secs(3), |_, _| {
+        !fixture.sftp.downloads.lock().unwrap().is_empty()
+    })
+    .await;
+    let downloads = fixture.sftp.downloads.lock().unwrap();
+    assert_eq!(downloads.len(), 1);
+    assert_eq!(downloads[0].destination(), dropped.path());
+    assert_eq!(
+        downloads[0].sources(),
+        [
+            shellrs::sftp::RemotePath::new(REMOTE_FILE).unwrap(),
+            shellrs::sftp::RemotePath::new("/home/tester/目录").unwrap(),
+        ]
+    );
+}
+
 #[gpui_kit::test]
 async fn files_sidebar_highlights_selected_rows_across_all_columns(cx: &mut TestAppContext) {
     let fixture = open(cx, FakeSftpProvider::default());

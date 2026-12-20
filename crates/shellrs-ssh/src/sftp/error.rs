@@ -61,6 +61,17 @@ impl fmt::Display for Reason {
     }
 }
 
+#[derive(Debug)]
+pub struct BoardChanged;
+
+impl std::fmt::Display for BoardChanged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the board boot identity changed")
+    }
+}
+
+impl std::error::Error for BoardChanged {}
+
 /// A browsing, connection or batch failure, and what a batch notes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum SftpError {

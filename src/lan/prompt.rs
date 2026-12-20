@@ -6,6 +6,7 @@ use gpui_kit::component::{
     button::Button,
     checkbox::Checkbox,
     dialog::{DialogClose, DialogFooter},
+    notification::Notification,
     scroll::ScrollableElement as _,
     v_flex,
 };
@@ -60,6 +61,31 @@ pub(crate) fn show_pair_request(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if !crate::app_lock::is_locked(cx)
+        && let Some(result) = service
+            .read(cx)
+            .core()
+            .and_then(|core| core.take_file_result())
+    {
+        let message = match result {
+            Ok(name) => Notification::success(t!("lan.files.received", name = name)),
+            Err(error) => Notification::error(super::error_text(&error)),
+        };
+        window.push_notification(message, cx);
+    }
+    if let Some(token) = service.read(cx).file_prompt {
+        if !service
+            .read(cx)
+            .core()
+            .is_some_and(|core| core.file_offers().iter().any(|offer| offer.token == token))
+        {
+            service.update(cx, |service, _| service.file_prompt = None);
+            if window.has_active_dialog(cx) {
+                window.close_dialog(cx);
+            }
+        }
+        return;
+    }
     let active = service.read(cx).prompt_active.clone();
     if let Some(active) = active
         && !service
@@ -83,7 +109,17 @@ pub(crate) fn show_pair_request(
             .prompt_seen
             .contains(&(pending.id.clone(), pending.token))
     });
-    let Some(pending) = pending else { return };
+    let Some(pending) = pending else {
+        if !service.read(cx).choosing_folder
+            && let Some(offer) = service
+                .read(cx)
+                .core()
+                .and_then(|core| core.file_offers().into_iter().next())
+        {
+            show_file_request(service, dispatch, offer, window, cx);
+        }
+        return;
+    };
     crate::app::bring_forward(window, cx);
     service.update(cx, |service, _| {
         service
@@ -229,4 +265,76 @@ impl Render for PairChoice {
                 cx.notify();
             }))
     }
+}
+
+fn show_file_request(
+    service: &Entity<LanService>,
+    dispatch: &FocusHandle,
+    offer: shellrs_lan::FileOffer,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let token = offer.token;
+    service.update(cx, |service, _| service.file_prompt = Some(token));
+    let target = dispatch.clone();
+    let owner = service.downgrade();
+    let accepted = Rc::new(Cell::new(false));
+    let detail = t!(
+        "lan.files.detail",
+        sender = offer.sender,
+        ip = offer.source.to_string(),
+        name = offer.name,
+        size = offer.size
+    );
+    window.open_dialog(cx, move |dialog, _, _| {
+        let approve = target.clone();
+        let selected = owner.clone();
+        let chosen = accepted.clone();
+        let closing = accepted.clone();
+        let owner = owner.clone();
+        let target = target.clone();
+        dialog
+            .title(t!("lan.files.title"))
+            .child(
+                div()
+                    .id("lan-file-detail")
+                    .test_support()
+                    .role(Role::Label)
+                    .aria_label(detail.clone())
+                    .child(detail.clone()),
+            )
+            .child(t!("lan.files.consent"))
+            .footer(
+                DialogFooter::new()
+                    .child(DialogClose::new().trigger(|button| button.label(t!("lan.reject"))))
+                    .child(
+                        Button::new("lan-file-accept")
+                            .label(t!("lan.files.accept"))
+                            .on_click(move |_, window, cx| {
+                                chosen.set(true);
+                                if let Some(service) = selected.upgrade() {
+                                    service.update(cx, |service, _| service.file_prompt = None);
+                                    approve.dispatch_action(
+                                        &LanAction(LanCommand::AnswerFile(token, true)),
+                                        window,
+                                        cx,
+                                    );
+                                }
+                                window.close_dialog(cx);
+                            }),
+                    ),
+            )
+            .on_close(move |_, window, cx| {
+                if let Some(service) = owner.upgrade() {
+                    let current = service.update(cx, |service, _| service.file_prompt.take());
+                    if current == Some(token) && !closing.get() {
+                        target.dispatch_action(
+                            &LanAction(LanCommand::AnswerFile(token, false)),
+                            window,
+                            cx,
+                        );
+                    }
+                }
+            })
+    });
 }

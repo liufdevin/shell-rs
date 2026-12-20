@@ -99,17 +99,32 @@ impl Workspace {
             self.upload_dropped_sftp(id, paths.to_vec(), window, cx);
             return;
         }
+        if self.start_serial_fast_drop(id, &panel, paths, window, cx) {
+            return;
+        }
         let files: Vec<PathBuf> = paths
             .iter()
             .filter(|path| path.is_file())
             .cloned()
             .collect();
-        let uploaded = if files.is_empty() {
-            Err(t!("workspace.zmodem.files_only"))
-        } else {
-            panel.update(cx, |panel, cx| panel.upload_dropped(files, cx))
+        if files.is_empty() {
+            window.push_notification(Notification::warning(t!("workspace.zmodem.files_only")), cx);
+            return;
+        }
+        self.serial_drop_fallback(id, files, window, cx);
+    }
+
+    pub(super) fn serial_drop_fallback(
+        &mut self,
+        id: RemoteTerminalId,
+        files: Vec<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(panel) = self.terminals.get(&id).cloned() else {
+            return;
         };
-        match uploaded {
+        match panel.update(cx, |panel, cx| panel.upload_dropped(files, cx)) {
             Ok(()) => self.count(Counter::ZmodemUpload),
             Err(message) => window.push_notification(Notification::warning(message), cx),
         }

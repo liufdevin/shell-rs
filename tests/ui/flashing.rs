@@ -256,7 +256,7 @@ fn firmware_toolbar_keeps_actions_inside_the_panel(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn native_firmware_loads_without_phoenix_and_is_ready_to_flash_automatically(
+async fn native_firmware_without_soc_can_be_extracted_but_cannot_auto_flash(
     cx: &mut TestAppContext,
 ) {
     let folder = tempfile::tempdir().unwrap();
@@ -324,6 +324,20 @@ async fn native_firmware_loads_without_phoenix_and_is_ready_to_flash_automatical
     in_frame(cx, handle, |window, cx| {
         assert!(window.try_find("flashing-native-burn").is_none());
         assert_eq!(window.find("flashing-phase").label(), Some("待开始"));
+        assert!(
+            window
+                .find("flashing-compatibility")
+                .label()
+                .unwrap()
+                .contains("无法从固件设备树识别 SoC")
+        );
+        assert!(window.try_find("flashing-confirm-unknown-soc").is_none());
+        assert!(window.try_find("flashing-export-batch-csv").is_none());
+        window.click("flashing-auto-flash", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(!enabled(&window.find("flashing-confirm-unknown-soc")));
+        assert!(!enabled(&window.find("flashing-native-start")));
         window.click("flashing-native-extract", cx);
     });
     let output = folder.path().join("offline_unpacked/partitions/boot.img");
@@ -585,7 +599,9 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
 
     struct FakeKeyService {
         stored_key: Mutex<Option<String>>,
+        issued_key: Mutex<String>,
         last_platform: Mutex<Option<String>>,
+        writes: Mutex<usize>,
     }
 
     impl KeyService for FakeKeyService {
@@ -706,17 +722,21 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
             })
         }
 
+        fn fetch_key(&self, platform: &str, uid: &str) -> Result<String, String> {
+            assert_eq!(uid, "0403020108070605d4c3b2a144332211");
+            *self.last_platform.lock().unwrap() = Some(platform.to_owned());
+            Ok(self.issued_key.lock().unwrap().clone())
+        }
+
         fn write(
             &self,
             target: &KeyTarget,
             source: &KeyWriteSource,
         ) -> Result<KeyWriteResult, String> {
+            *self.writes.lock().unwrap() += 1;
             let key = match source {
                 KeyWriteSource::Manual(k) => k.clone(),
-                KeyWriteSource::AutoFetch { platform_override } => {
-                    *self.last_platform.lock().unwrap() = platform_override.clone();
-                    "k".repeat(136)
-                }
+                KeyWriteSource::AutoFetch { .. } => panic!("must commit the reviewed key"),
             };
             *self.stored_key.lock().unwrap() = Some(key.clone());
             let report = self.probe(target)?;
@@ -731,7 +751,9 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
     enable_flashing(cx, &workspace);
     let fake_service = Arc::new(FakeKeyService {
         stored_key: Mutex::new(Some("faile".into())),
+        issued_key: Mutex::new("k".repeat(136)),
         last_platform: Mutex::new(None),
+        writes: Mutex::new(0),
     });
     workspace.update(cx, |workspace, _| {
         workspace.set_flashing_key_service(fake_service.clone());
@@ -750,6 +772,43 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
     })
     .await;
 
+    // Only explicitly checked targets are read. Batch results never open a key.
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("flashing-key-batch").disabled(), Some(true));
+        window.click("flashing-key-select-adb:aw-01", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-batch", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window
+            .try_find("flashing-key-batch-result-adb:aw-01")
+            .is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(
+            window
+                .try_find("flashing-key-batch-result-adb:rk-01")
+                .is_none()
+        );
+        assert!(window.try_find("flashing-key-report").is_none());
+        assert!(window.try_find("flashing-key-history").is_some());
+        window.click("flashing-key-select-all", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-batch", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window
+            .try_find("flashing-key-batch-result-adb:rk-01")
+            .is_some()
+            && window
+                .try_find("flashing-key-batch-result-adb:aw-01")
+                .is_some()
+    })
+    .await;
+    assert_eq!(*fake_service.writes.lock().unwrap(), 0);
     // Reading/probing works without entering any password!
     in_frame(cx, handle, |window, cx| {
         assert!(window.try_find("flashing-key-password").is_some());
@@ -840,6 +899,14 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
         window.click("flashing-key-write", cx);
     });
     cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("ok").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(*fake_service.writes.lock().unwrap(), 0);
+        window.click("ok", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
         window.try_find("flashing-key-value").is_some()
     })
     .await;
@@ -851,6 +918,80 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
         fake_service.stored_key.lock().unwrap().as_deref(),
         Some("k".repeat(136).as_str())
     );
+    assert_eq!(*fake_service.writes.lock().unwrap(), 1);
+
+    // Overwriting a present key requires an explicit confirmation.
+    in_frame(cx, handle, |window, cx| {
+        window.scroll(
+            "flashing-key-value",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-800.))),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("flashing-key-write").label(), Some("核对密钥…"));
+        window.click("flashing-key-write", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.find("flashing-key-write").disabled() != Some(true)
+            && window.try_find("flashing-key-status").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("ok").is_none());
+        assert_eq!(*fake_service.writes.lock().unwrap(), 1);
+        *fake_service.issued_key.lock().unwrap() = "n".repeat(136);
+        window.click("flashing-key-write", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("ok").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("ok").label(), Some("覆盖写入秘钥"));
+        assert_eq!(*fake_service.writes.lock().unwrap(), 1);
+        window.press("escape", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("ok").is_none());
+        assert_eq!(*fake_service.writes.lock().unwrap(), 1);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-write", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("ok").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        *fake_service.issued_key.lock().unwrap() = "x".repeat(136);
+        window.click("ok", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        *fake_service.writes.lock().unwrap() == 2
+            && window.find("flashing-key-write").disabled() != Some(true)
+    })
+    .await;
+    assert_eq!(
+        fake_service.stored_key.lock().unwrap().as_deref(),
+        Some("n".repeat(136).as_str())
+    );
+
+    // Refreshing clears the previous report so the write button cannot reuse it.
+    in_frame(cx, handle, |window, cx| {
+        window.scroll(
+            "flashing-key-value",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(800.))),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-refresh", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("flashing-key-report").is_none());
+        assert_eq!(window.find("flashing-key-write").disabled(), Some(true));
+    });
 
     // Close and reopen dialog: write remains unlocked for the rest of the session.
     in_frame(cx, handle, |window, cx| {

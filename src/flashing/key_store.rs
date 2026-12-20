@@ -10,17 +10,18 @@ use base64::Engine as _;
 use sha2::{Digest as _, Sha256};
 use shellrs_aw::secure_storage::{
     AUTH_KEY_LEN, DEFAULT_KEY_NAME, EmmcPartition, MAX_STORE_LEN, SECURE_STORAGE_BLOCK_SIZE,
-    SECURE_STORAGE_START_BLOCK, STORE_OBJECT_SIZE, SecureStorageMap, SunxiSysInfo,
+    SECURE_STORAGE_START_BLOCK, STORE_OBJECT_SIZE, SecureStorageMap, SunxiSysInfo, chipid_to_uid,
     decode_store_object_pair, encode_store_object_block, is_allwinner_device,
     is_invalid_key_placeholder, item_block_offset, normalize_platform, parse_sys_info,
     suggest_platform_from_model, verify_emmc_layout,
 };
 use subtle::ConstantTimeEq as _;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::host::{HostId, HostLogin};
 use crate::ssh::{SshConnectionConfig, SshConnector, SshPrompts, hang_up, run_exec};
 
-const AUTH_KEY_API_PREFIX: &str = "http://v.szbaijie.com/verification.php?pid=0000&vid=0000";
+const AUTH_KEY_API_PREFIX: &str = "https://v.szbaijie.com/verification.php?pid=0000&vid=0000";
 const AUTH_KEY_API_TOKEN: &str = "2c93837d4970d01c921bfdc7ef316097";
 
 const WRITE_PASSWORD_SALT: &[u8] = b"shelllf-aw-key-write-v1:";
@@ -128,7 +129,7 @@ pub struct KeyTarget {
 }
 
 /// Status of `szbaijie_key` inside eMMC Secure Storage.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum KeyStatus {
     Present {
         key: String,
@@ -146,8 +147,29 @@ pub enum KeyStatus {
     Unavailable(String),
 }
 
+impl std::fmt::Debug for KeyStatus {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Present { .. } => "Present",
+            Self::Invalid { .. } => "Invalid",
+            Self::Absent => "Absent",
+            Self::Unavailable(_) => "Unavailable",
+        })
+    }
+}
+
+impl Drop for KeyStatus {
+    fn drop(&mut self) {
+        match self {
+            Self::Present { key, .. } => key.zeroize(),
+            Self::Invalid { value, .. } | Self::Unavailable(value) => value.zeroize(),
+            Self::Absent => {}
+        }
+    }
+}
+
 /// Full result of probing a target device (requires no password).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyProbeReport {
     pub target_label: String,
     pub channel: KeyChannel,
@@ -164,12 +186,23 @@ pub struct KeyProbeReport {
     pub key_status: KeyStatus,
 }
 
+impl std::fmt::Debug for KeyProbeReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyProbeReport")
+            .field("channel", &self.channel)
+            .field("key_status", &self.key_status)
+            .finish_non_exhaustive()
+    }
+}
+
 impl KeyProbeReport {
     /// Whether this probed target is safe and eligible for writing `szbaijie_key`.
     pub fn can_write(&self) -> bool {
         self.is_allwinner
+            && self.bound_uid().is_some()
             && self.emmc_device.is_some()
             && self.emmc_layout_ok
+            && self.emmc_error.is_none()
             && !matches!(
                 self.key_status,
                 KeyStatus::Present {
@@ -178,8 +211,32 @@ impl KeyProbeReport {
                 } | KeyStatus::Invalid {
                     write_protected: true,
                     ..
-                }
+                } | KeyStatus::Unavailable(_)
             )
+    }
+
+    pub(super) fn bound_uid(&self) -> Option<&str> {
+        let chip = self.sys_info.chipid.as_deref()?;
+        let uid = self.sys_info.uid.as_deref()?;
+        (chipid_to_uid(chip)? == uid
+            && !uid.bytes().all(|b| b == b'0')
+            && !uid.bytes().all(|b| b.eq_ignore_ascii_case(&b'f')))
+        .then_some(uid)
+    }
+
+    pub(super) fn same_device(&self, other: &Self) -> bool {
+        self.bound_uid().is_some()
+            && self.sys_info == other.sys_info
+            && self.channel == other.channel
+            && self.target_label == other.target_label
+            && self.emmc_device == other.emmc_device
+            && self.is_allwinner
+            && other.is_allwinner
+            && other.emmc_layout_ok
+    }
+
+    pub(super) fn matches_snapshot(&self, current: &Self) -> bool {
+        self.can_write() && self == current
     }
 
     /// Best-effort candidate platform for pre-filling the editable UI field.
@@ -204,7 +261,7 @@ impl KeyProbeReport {
 }
 
 /// Where the key payload comes from during a write operation.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum KeyWriteSource {
     /// Fetch the 136-byte key from `v.szbaijie.com` on the PC using detected
     /// `sunxi_chipid` (UID) and platform (with optional user override).
@@ -214,10 +271,33 @@ pub enum KeyWriteSource {
 }
 
 /// Result returned after writing and reading back `szbaijie_key`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct KeyWriteResult {
     pub written_key: String,
     pub report: KeyProbeReport,
+}
+
+impl std::fmt::Debug for KeyWriteResult {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeyWriteResult")
+            .field("report", &self.report)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for KeyWriteSource {
+    fn drop(&mut self) {
+        if let Self::Manual(key) = self {
+            key.zeroize();
+        }
+    }
+}
+
+pub(super) fn valid_manual_key(key: &str) -> bool {
+    !key.is_empty()
+        && key.len() <= MAX_STORE_LEN
+        && !key.contains('\0')
+        && !is_invalid_key_placeholder(key)
 }
 
 /// Backend abstraction for device discovery, probing, and writing so UI tests
@@ -231,6 +311,24 @@ pub trait KeyService: Send + Sync {
     ) -> Result<Vec<KeyTarget>, String>;
 
     fn probe(&self, target: &KeyTarget) -> Result<KeyProbeReport, String>;
+
+    /// Resolve the exact bytes for review without writing anything to the board.
+    fn fetch_key(&self, _platform: &str, _uid: &str) -> Result<String, String> {
+        Err(crate::i18n::t!("flash_keys.fetch_failed").to_string())
+    }
+
+    /// Commit only the reviewed bytes to the board whose state was reviewed.
+    fn write_checked(
+        &self,
+        target: &KeyTarget,
+        expected: &KeyProbeReport,
+        key: &str,
+    ) -> Result<KeyWriteResult, String> {
+        if !expected.matches_snapshot(&self.probe(target)?) {
+            return Err(crate::i18n::t!("flash_keys.changed").to_string());
+        }
+        self.write(target, &KeyWriteSource::Manual(key.to_owned()))
+    }
 
     fn write(&self, target: &KeyTarget, source: &KeyWriteSource) -> Result<KeyWriteResult, String>;
 }
@@ -265,28 +363,49 @@ impl KeyService for SystemKeyService {
         probe_with_session(target, session.as_mut())
     }
 
+    fn fetch_key(&self, platform: &str, uid: &str) -> Result<String, String> {
+        if !is_write_unlocked() {
+            return Err(crate::i18n::t!("flashing.key.unlock_required").to_string());
+        }
+        fetch_auth_key_from_server(platform, uid)
+    }
+
+    fn write_checked(
+        &self,
+        target: &KeyTarget,
+        expected: &KeyProbeReport,
+        key: &str,
+    ) -> Result<KeyWriteResult, String> {
+        if !is_write_unlocked() {
+            return Err(crate::i18n::t!("flashing.key.unlock_required").to_string());
+        }
+        let mut session = open_session(target, self.ssh_connector.as_ref())?;
+        write_with_session(
+            target,
+            &KeyWriteSource::Manual(key.to_owned()),
+            session.as_mut(),
+            Some(expected),
+            fetch_auth_key_from_server,
+        )
+    }
+
     fn write(&self, target: &KeyTarget, source: &KeyWriteSource) -> Result<KeyWriteResult, String> {
         if !is_write_unlocked() {
             return Err("写入权限未解锁，请先输入密码验证。".into());
         }
         let mut session = open_session(target, self.ssh_connector.as_ref())?;
-        write_with_session(target, source, session.as_mut(), fetch_auth_key_from_server)
+        write_with_session(
+            target,
+            source,
+            session.as_mut(),
+            None,
+            fetch_auth_key_from_server,
+        )
     }
 }
 
 /// Shared handle used by UI dialogs.
 pub type SharedKeyService = Arc<dyn KeyService>;
-
-/// Mask a key for compact display while preserving recognizable ends.
-pub fn mask_key_preview(key: &str) -> String {
-    let chars: Vec<char> = key.chars().collect();
-    if chars.len() <= 20 {
-        return key.to_owned();
-    }
-    let head: String = chars[..10].iter().collect();
-    let tail: String = chars[chars.len() - 10..].iter().collect();
-    format!("{head}…{tail} ({} 字符)", chars.len())
-}
 
 // ---------------------------------------------------------------------------
 // Target discovery
@@ -505,6 +624,10 @@ fn wrap_privileged(script: &str) -> String {
     )
 }
 
+fn create_secure_temp_script(quoted_path: &str) -> String {
+    format!("umask 077; rm -f {quoted_path} && : > {quoted_path} && chmod 600 {quoted_path}")
+}
+
 struct AdbShellSession {
     program: PathBuf,
     serial: String,
@@ -529,10 +652,7 @@ impl ShellSession for AdbShellSession {
         timeout: Duration,
     ) -> Result<(), String> {
         let quoted_path = shell_quote(remote_path);
-        self.run_privileged(
-            &format!("rm -f {quoted_path} && : > {quoted_path}"),
-            timeout,
-        )?;
+        self.run_privileged(&create_secure_temp_script(&quoted_path), timeout)?;
         for chunk in b64.as_bytes().chunks(1024) {
             let text = std::str::from_utf8(chunk).unwrap_or("");
             let cmd = format!("printf '%s' {} >> {quoted_path}", shell_quote(text));
@@ -603,10 +723,7 @@ impl ShellSession for SshShellSession {
         timeout: Duration,
     ) -> Result<(), String> {
         let quoted_path = shell_quote(remote_path);
-        self.run_privileged(
-            &format!("rm -f {quoted_path} && : > {quoted_path}"),
-            timeout,
-        )?;
+        self.run_privileged(&create_secure_temp_script(&quoted_path), timeout)?;
         for chunk in b64.as_bytes().chunks(1536) {
             let text = std::str::from_utf8(chunk).unwrap_or("");
             let cmd = format!("printf '%s' {} >> {quoted_path}", shell_quote(text));
@@ -720,10 +837,7 @@ impl ShellSession for SerialShellSession {
         timeout: Duration,
     ) -> Result<(), String> {
         let quoted_path = shell_quote(remote_path);
-        self.run_privileged(
-            &format!("rm -f {quoted_path} && : > {quoted_path}"),
-            timeout,
-        )?;
+        self.run_privileged(&create_secure_temp_script(&quoted_path), timeout)?;
         // Small paced chunks avoid UART RX FIFO overflow at 115200 bps.
         for chunk in b64.as_bytes().chunks(96) {
             let text = std::str::from_utf8(chunk).unwrap_or("");
@@ -905,6 +1019,12 @@ fn probe_with_session(
                                 &obj_bytes[..SECURE_STORAGE_BLOCK_SIZE],
                                 &obj_bytes[SECURE_STORAGE_BLOCK_SIZE..],
                             ) {
+                                Ok(obj) if obj.name != DEFAULT_KEY_NAME => (
+                                    items,
+                                    KeyStatus::Unavailable(
+                                        crate::i18n::t!("flash_keys.changed").to_string(),
+                                    ),
+                                ),
                                 Ok(obj) => match obj.text() {
                                     Some(text) if !text.trim().is_empty() => {
                                         let trimmed = text.trim();
@@ -988,6 +1108,7 @@ fn write_with_session<F>(
     target: &KeyTarget,
     source: &KeyWriteSource,
     session: &mut dyn ShellSession,
+    expected: Option<&KeyProbeReport>,
     fetch_key: F,
 ) -> Result<KeyWriteResult, String>
 where
@@ -1014,6 +1135,11 @@ where
     ) {
         return Err("当前设备中的 szbaijie_key 已设置写保护，拒绝覆盖。".into());
     }
+    if !initial.can_write() || expected.is_some_and(|previous| !previous.matches_snapshot(&initial))
+    {
+        return Err(crate::i18n::t!("flash_keys.changed").to_string());
+    }
+    let chip = initial.sys_info.chipid.as_deref().expect("checked chip ID");
     let emmc_dev = initial
         .emmc_device
         .as_deref()
@@ -1022,15 +1148,10 @@ where
     let key_text = match source {
         KeyWriteSource::Manual(raw) => {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.len() > MAX_STORE_LEN || trimmed.contains('\0') {
-                return Err(format!(
-                    "秘钥长度无效（需为 1..={MAX_STORE_LEN} 字节且不含 NUL）。"
-                ));
-            }
-            if is_invalid_key_placeholder(trimmed) {
-                return Err(format!(
-                    "\"{trimmed}\" 是无效失败标记，已拒绝写入 Secure Storage。"
-                ));
+            if !valid_manual_key(trimmed) {
+                return Err(
+                    crate::i18n::t!("flash_keys.invalid_manual", max = MAX_STORE_LEN).to_string(),
+                );
             }
             trimmed.to_owned()
         }
@@ -1064,9 +1185,18 @@ where
                     fetched.len()
                 ));
             }
+            if !initial.matches_snapshot(&probe_with_session(target, session)?) {
+                return Err(crate::i18n::t!("flash_keys.changed").to_string());
+            }
             fetched
         }
     };
+    if matches!(&initial.key_status, KeyStatus::Present { key, .. } if key == &key_text) {
+        return Ok(KeyWriteResult {
+            written_key: key_text,
+            report: initial,
+        });
+    }
 
     // Re-read raw map directly so we preserve every other existing Secure Storage key.
     let map_raw = session.run_privileged(
@@ -1082,8 +1212,19 @@ where
         &map_bytes[SECURE_STORAGE_BLOCK_SIZE..],
     )?;
 
+    if !map
+        .entries()
+        .iter()
+        .map(|entry| &entry.name)
+        .eq(initial.existing_items.iter())
+    {
+        return Err(crate::i18n::t!("flash_keys.changed").to_string());
+    }
     let slot_index = map.upsert(DEFAULT_KEY_NAME, STORE_OBJECT_SIZE)?;
-    let obj_block = encode_store_object_block(DEFAULT_KEY_NAME, key_text.as_bytes())?;
+    let obj_block = Zeroizing::new(encode_store_object_block(
+        DEFAULT_KEY_NAME,
+        key_text.as_bytes(),
+    )?);
     let map_block = map.encode()?;
 
     // Pick a writable temporary directory on the board (Android vs Linux).
@@ -1095,7 +1236,7 @@ where
         .lines()
         .rev()
         .map(str::trim)
-        .find(|line| line.starts_with('/'))
+        .find(|line| matches!(*line, "/tmp" | "/data/local/tmp"))
         .unwrap_or("/tmp");
     let tag = format!("{:08x}", rand::random::<u32>());
     let b64_path = format!("{tmp_dir}/.shelllf_ss_{tag}.b64");
@@ -1104,13 +1245,14 @@ where
     // 1. Write the key object block (primary + backup) FIRST — matches secure_storage.c crash safety.
     let obj_offset = item_block_offset(slot_index)?;
     write_dual_block(
-        session, emmc_dev, obj_offset, &obj_block, &b64_path, &bin_path,
+        session, emmc_dev, chip, obj_offset, &obj_block, &b64_path, &bin_path,
     )?;
 
     // 2. Write the updated map block (primary + backup) SECOND.
     write_dual_block(
         session,
         emmc_dev,
+        chip,
         SECURE_STORAGE_START_BLOCK,
         &map_block,
         &b64_path,
@@ -1119,97 +1261,105 @@ where
 
     // 3. Read back and verify exact match!
     let verified = probe_with_session(target, session)?;
+    if !initial.same_device(&verified) {
+        return Err(crate::i18n::t!("flash_keys.changed").to_string());
+    }
     match &verified.key_status {
-        KeyStatus::Present { key, .. } if key == &key_text => Ok(KeyWriteResult {
+        KeyStatus::Present {
+            key,
+            slot_index: actual,
+            ..
+        } if *actual == slot_index && key == &key_text => Ok(KeyWriteResult {
             written_key: key_text,
             report: verified,
         }),
         KeyStatus::Present { .. } => Err("写入完成但回读校验不一致，请重新检查设备状态。".into()),
-        KeyStatus::Invalid { value, .. } => Err(format!(
-            "写入后回读到无效占位值 \"{value}\"，请重新检查设备状态。"
-        )),
-        KeyStatus::Absent => Err("写入完成但回读仍未检测到秘钥（可能块设备处于只读保护）。".into()),
-        KeyStatus::Unavailable(reason) => Err(format!("写入后回读校验失败: {reason}")),
+        _ => Err(crate::i18n::t!("flash_keys.write_failed").to_string()),
     }
 }
 
 fn write_dual_block(
     session: &mut dyn ShellSession,
     emmc_dev: &str,
+    chip: &str,
     block_offset: u64,
     block: &[u8; SECURE_STORAGE_BLOCK_SIZE],
     b64_path: &str,
     bin_path: &str,
 ) -> Result<(), String> {
-    let encoded = base64::engine::general_purpose::STANDARD.encode(block);
-    session.write_base64_file(b64_path, &encoded, Duration::from_secs(30))?;
-
+    let encoded = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(block));
     let q_b64 = shell_quote(b64_path);
     let q_bin = shell_quote(bin_path);
-    let q_dev = shell_quote(emmc_dev);
-    let copy1_offset = block_offset + 1;
-    let commit_script = format!(
-        "set -e; \
+    let result = (|| -> Result<(), String> {
+        session.write_base64_file(b64_path, &encoded, Duration::from_secs(30))?;
+        let q_dev = shell_quote(emmc_dev);
+        let copy1_offset = block_offset + 1;
+        let commit_script = format!(
+            "set -e; \
+         trap 'rm -f {q_b64} {q_bin}' EXIT INT TERM HUP; \
+         umask 077; \
          if command -v base64 >/dev/null 2>&1; then base64 -d < {q_b64} > {q_bin}; \
          elif command -v toybox >/dev/null 2>&1; then toybox base64 -d < {q_b64} > {q_bin}; \
          elif command -v busybox >/dev/null 2>&1; then busybox base64 -d < {q_b64} > {q_bin}; \
          else echo '__SLF_ERR_NO_B64__'; rm -f {q_b64} {q_bin}; exit 2; fi; \
          sz=$(wc -c < {q_bin} | tr -d ' \\r\\n'); \
          if [ \"$sz\" != \"{SECURE_STORAGE_BLOCK_SIZE}\" ]; then echo \"__SLF_ERR_SIZE_$sz\"; rm -f {q_b64} {q_bin}; exit 3; fi; \
+         grep -Eq '^[[:space:]]*sunxi_chipid[[:space:]]*:[[:space:]]*{chip}[[:space:]]*$' /sys/class/sunxi_info/sys_info || exit 4; \
          dd if={q_bin} of={q_dev} bs=4096 seek={block_offset} count=1 conv=notrunc 2>/dev/null; \
          dd if={q_bin} of={q_dev} bs=4096 seek={copy1_offset} count=1 conv=notrunc 2>/dev/null; \
          sync; \
          rm -f {q_b64} {q_bin}; \
          echo '__SLF_WRITE_OK__'"
-    );
-    let out = session.run_privileged(&commit_script, Duration::from_secs(15))?;
-    if out.contains("__SLF_ERR_NO_B64__") {
-        return Err("目标系统缺少 base64 解码命令，无法写入 4 KiB 块。".into());
-    }
-    if out.contains("__SLF_ERR_SIZE_") {
-        return Err("传输校验失败：解码后的块大小不等于 4096 字节，已中止写入以保护 eMMC。".into());
-    }
-    if !out.contains("__SLF_WRITE_OK__") {
-        let preview = out.trim();
-        return Err(if preview.is_empty() {
-            "写入 eMMC Secure Storage 块失败（未收到完成确认）。".into()
-        } else {
-            format!("写入 eMMC Secure Storage 块失败: {preview}")
-        });
-    }
-    Ok(())
+        );
+        let out = session.run_privileged(&commit_script, Duration::from_secs(15))?;
+        if out.contains("__SLF_ERR_NO_B64__") {
+            return Err("目标系统缺少 base64 解码命令，无法写入 4 KiB 块。".into());
+        }
+        if out.contains("__SLF_ERR_SIZE_") {
+            return Err(
+                "传输校验失败：解码后的块大小不等于 4096 字节，已中止写入以保护 eMMC。".into(),
+            );
+        }
+        if !out.contains("__SLF_WRITE_OK__") {
+            return Err(crate::i18n::t!("flash_keys.write_failed").to_string());
+        }
+        Ok(())
+    })();
+    let _ = session.run_privileged(&format!("rm -f {q_b64} {q_bin}"), Duration::from_secs(5));
+    result
 }
 
 /// Fetch the 136-byte auth key from `v.szbaijie.com` directly from the PC.
 pub fn fetch_auth_key_from_server(platform: &str, uid: &str) -> Result<String, String> {
-    let url =
-        format!("{AUTH_KEY_API_PREFIX}&platform={platform}&uid={uid}&key={AUTH_KEY_API_TOKEN}");
+    let failure = || crate::i18n::t!("flash_keys.fetch_failed").to_string();
+    let platform = normalize_platform(platform).ok_or_else(failure)?;
+    if uid.len() != 32 || !uid.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(failure());
+    }
+    // Neither diagnostics nor redirects may carry the request token or UID.
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(10))
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|error| format!("初始化 HTTP 客户端失败: {error}"))?;
+        .map_err(|_| failure())?;
     let response = client
-        .get(&url)
+        .get(format!(
+            "{AUTH_KEY_API_PREFIX}&platform={platform}&uid={uid}&key={AUTH_KEY_API_TOKEN}"
+        ))
         .send()
-        .map_err(|error| format!("请求授权服务器失败: {error}"))?;
+        .map_err(|_| failure())?;
     if !response.status().is_success() {
-        return Err(format!("授权服务器返回异常状态码: {}", response.status()));
+        return Err(failure());
     }
-    let body = response
-        .text()
-        .map_err(|error| format!("读取授权服务器响应失败: {error}"))?;
+    let body = Zeroizing::new(response.text().map_err(|_| failure())?);
+    parse_issued_key(&body)
+}
+
+fn parse_issued_key(body: &str) -> Result<String, String> {
     let key = body.trim_end_matches(['\r', '\n']);
-    if is_invalid_key_placeholder(key) {
-        return Err(format!(
-            "授权服务器返回 \"{key}\"（平台 \"{platform}\" 或 UID 未通过校验），已中止写入，请核对请求平台名。"
-        ));
-    }
     if key.len() != AUTH_KEY_LEN || !key.bytes().all(|b| b.is_ascii_graphic()) {
-        let preview: String = key.chars().take(32).collect();
-        return Err(format!(
-            "授权服务器返回无效内容（长度 {}，预期 {AUTH_KEY_LEN}，内容预览: \"{preview}\"），已中止写入。",
-            key.len()
-        ));
+        return Err(crate::i18n::t!("flash_keys.fetch_failed").to_string());
     }
     Ok(key.to_owned())
 }
@@ -1381,8 +1531,8 @@ fn decode_clean_base64(input: &str) -> Result<Vec<u8>, String> {
 fn decode_hex_dump(input: &str) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
     for token in input.split_whitespace() {
-        let byte = u8::from_str_radix(token, 16)
-            .map_err(|error| format!("十六进制解码失败 ({token}): {error}"))?;
+        let byte =
+            u8::from_str_radix(token, 16).map_err(|error| format!("十六进制解码失败: {error}"))?;
         out.push(byte);
     }
     Ok(out)
@@ -1405,6 +1555,7 @@ mod tests {
         emmc: Vec<u8>,
         is_allwinner: bool,
         files: std::collections::HashMap<String, String>,
+        scripts: Vec<String>,
     }
 
     impl FakeSession {
@@ -1414,6 +1565,7 @@ mod tests {
                 emmc: vec![0u8; 64 * SECURE_STORAGE_BLOCK_SIZE],
                 is_allwinner: true,
                 files: std::collections::HashMap::new(),
+                scripts: Vec::new(),
             }
         }
 
@@ -1433,6 +1585,7 @@ mod tests {
 
     impl ShellSession for FakeSession {
         fn run_privileged(&mut self, script: &str, _timeout: Duration) -> Result<String, String> {
+            self.scripts.push(script.to_owned());
             if script.contains("==SYSINFO==") {
                 if !self.is_allwinner {
                     return Ok(
@@ -1508,6 +1661,131 @@ mod tests {
     }
 
     #[test]
+    fn verified_snapshot_rejects_replaced_devices_and_changed_storage_before_upload() {
+        let mut session = FakeSession::new_allwinner();
+        let target = parse_adb_devices_list("fixture device").remove(0);
+        let snapshot = probe_with_session(&target, &mut session).unwrap();
+        let mut different_device = snapshot.clone();
+        different_device.sys_info = parse_sys_info(
+            "sunxi_platform : A133\nsunxi_chipid : 123456780102030405060708fffedcba\nsunxi_secure : normal",
+        );
+        assert!(different_device.can_write());
+        assert!(!snapshot.same_device(&different_device));
+        let mut stale_key = snapshot.clone();
+        stale_key.key_status = KeyStatus::Present {
+            key: "old-test-key".into(),
+            slot_index: 1,
+            write_protected: false,
+        };
+        let mut changed_disk = snapshot.clone();
+        changed_disk.emmc_device = Some("/dev/block/mmcblk1".into());
+        for expected in [different_device, stale_key, changed_disk] {
+            assert!(
+                write_with_session(
+                    &target,
+                    &KeyWriteSource::Manual("new-test-key".into()),
+                    &mut session,
+                    Some(&expected),
+                    |_, _| unreachable!(),
+                )
+                .is_err()
+            );
+        }
+        assert!(session.files.is_empty());
+        assert!(
+            !session
+                .scripts
+                .iter()
+                .any(|s| s.contains("__SLF_WRITE_OK__"))
+        );
+    }
+
+    #[test]
+    fn missing_identity_and_unreadable_or_protected_keys_block_writes() {
+        let target = parse_adb_devices_list("fixture device").remove(0);
+        let mut report = probe_with_session(&target, &mut FakeSession::new_allwinner()).unwrap();
+        let info = report.sys_info.clone();
+        report.sys_info.uid = None;
+        assert!(!report.can_write());
+        report.sys_info.uid = Some("f".repeat(32));
+        assert!(!report.can_write());
+        report.sys_info = parse_sys_info(&format!("sunxi_chipid : {}", "0".repeat(32)));
+        assert!(!report.can_write());
+        report.sys_info = info;
+        for state in [
+            KeyStatus::Unavailable("unreadable".into()),
+            KeyStatus::Present {
+                key: "protected".into(),
+                slot_index: 1,
+                write_protected: true,
+            },
+            KeyStatus::Invalid {
+                value: "fail".into(),
+                slot_index: 1,
+                write_protected: true,
+            },
+        ] {
+            report.key_status = state;
+            assert!(!report.can_write());
+        }
+    }
+
+    #[test]
+    fn repeated_key_skips_all_writes_and_diagnostics_redact_values() {
+        let mut session = FakeSession::new_allwinner();
+        let target = parse_adb_devices_list("private-label device").remove(0);
+        let source = KeyWriteSource::Manual("short-value".into());
+        let done = write_with_session(&target, &source, &mut session, None, |_, _| unreachable!())
+            .unwrap();
+        let debug = format!("{done:?}");
+        assert!(!debug.contains("short-value"));
+        assert!(!debug.contains("private-label"));
+        assert!(!debug.contains(done.report.bound_uid().unwrap()));
+        let commits: Vec<_> = session
+            .scripts
+            .iter()
+            .filter(|s| s.contains("__SLF_WRITE_OK__"))
+            .collect();
+        assert_eq!(commits.len(), 2);
+        for script in commits {
+            assert!(script.find("sunxi_chipid").unwrap() < script.find("dd if=").unwrap());
+            assert!(script.contains(done.report.sys_info.chipid.as_deref().unwrap()));
+        }
+        session.scripts.clear();
+        session.files.clear();
+        let again = write_with_session(
+            &target,
+            &source,
+            &mut session,
+            Some(&done.report),
+            |_, _| unreachable!(),
+        )
+        .unwrap();
+        assert_eq!(again.report, done.report);
+        assert!(session.files.is_empty());
+        assert!(
+            !session
+                .scripts
+                .iter()
+                .any(|s| s.contains("__SLF_WRITE_OK__"))
+        );
+    }
+
+    #[test]
+    fn invalid_issued_key_never_appears_in_errors() {
+        let key = "k".repeat(AUTH_KEY_LEN);
+        assert!(parse_issued_key(&format!("{key}\r\n")).is_ok());
+        for response in ["partial-secret", "faile", &format!("partial-secret\n{key}")] {
+            let error = parse_issued_key(response).unwrap_err();
+            assert!(!error.contains("partial-secret"));
+            assert!(!error.contains(AUTH_KEY_API_TOKEN));
+        }
+        assert!(!valid_manual_key("faile"));
+        assert!(!valid_manual_key("x\0y"));
+        assert!(!valid_manual_key(&"x".repeat(MAX_STORE_LEN + 1)));
+    }
+
+    #[test]
     fn probe_and_write_round_trip_on_fake_allwinner_emmc() {
         let mut session = FakeSession::new_allwinner();
         let target = KeyTarget {
@@ -1534,6 +1812,7 @@ mod tests {
                 platform_override: None,
             },
             &mut session,
+            None,
             |platform, uid| {
                 assert_eq!(platform, "a133");
                 assert_eq!(uid, "0403020108070605d4c3b2a144332211");
@@ -1549,6 +1828,21 @@ mod tests {
                 slot_index: 1,
                 write_protected: false,
             }
+        );
+        assert!(
+            session
+                .scripts
+                .iter()
+                .any(|script| script.contains("trap 'rm -f"))
+        );
+        let create = create_secure_temp_script("'/tmp/key.b64'");
+        assert!(create.contains("umask 077"));
+        assert!(create.contains("chmod 600 '/tmp/key.b64'"));
+        assert!(
+            session
+                .scripts
+                .iter()
+                .any(|script| script.starts_with("rm -f ") && script.contains(".b64"))
         );
     }
 
@@ -1573,6 +1867,7 @@ mod tests {
             &target,
             &KeyWriteSource::Manual("abc".into()),
             &mut session,
+            None,
             |_, _| unreachable!(),
         )
         .unwrap_err();
@@ -1642,6 +1937,7 @@ deadbeef               unauthorized
             &target,
             &KeyWriteSource::Manual("faile".into()),
             &mut session,
+            None,
             |_, _| unreachable!(),
         )
         .unwrap_err();
@@ -1655,6 +1951,7 @@ deadbeef               unauthorized
                 platform_override: Some("a133".into()),
             },
             &mut session,
+            None,
             |platform, _| {
                 assert_eq!(platform, "a133");
                 Ok(valid_key.clone())

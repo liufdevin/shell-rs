@@ -792,6 +792,11 @@ fn notes_read_as_lines_and_progress_stays_on_one() {
         progress.render(80),
         "\r\x1b[Kbackup.tar.gz  45%  23.00 MB / 51.00 MB  3.00 MB/s"
     );
+    assert_eq!(
+        progress.status().as_deref(),
+        Some("backup.tar.gz · 45% · 3.00 MB/s · 剩余 10 秒")
+    );
+    assert!(Note::Cancelled.status().is_none());
     // Too narrow: the name gives way, the figures stay.
     let narrow = progress.render(44);
     assert_eq!(

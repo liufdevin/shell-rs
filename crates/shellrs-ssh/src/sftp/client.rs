@@ -68,6 +68,22 @@ pub(crate) struct SftpClient {
     fingerprint: String,
 }
 impl SftpClient {
+    /// Check the very connection that will carry the files, including after a reconnect.
+    pub(super) async fn verify_boot(&self, expected: &str) -> Result<()> {
+        let ssh = self.ssh.as_ref().ok_or(super::BoardChanged)?;
+        let output = crate::run_exec(
+            ssh,
+            "cat /proc/sys/kernel/random/boot_id",
+            128,
+            std::time::Duration::from_secs(3),
+        )
+        .await?;
+        if expected.is_empty() || output.trim_ascii() != expected.as_bytes() {
+            bail!(super::BoardChanged);
+        }
+        Ok(())
+    }
+
     /// Run a command on this client's own connection, with its output
     /// kept up to 64 KiB at each end. A client on someone else's channel
     /// has no connection to run it on.

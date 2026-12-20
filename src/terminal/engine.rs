@@ -192,6 +192,7 @@ pub struct TerminalEngine {
     factory: SharedTerminalTransportFactory,
     runtime: TerminalRuntime,
     output_activity: RefCell<OutputActivity>,
+    input_revision: Cell<u64>,
     lifecycle: TerminalLifecycle,
     title: Option<String>,
     /// The connection's latest round trip, while one is running.
@@ -672,6 +673,7 @@ impl TerminalEngine {
             generation,
             output_revision: 0,
             output_activity: RefCell::default(),
+            input_revision: Cell::new(0),
             size,
             resize_frame: RefCell::default(),
             resize_frame_task: None,
@@ -1137,6 +1139,8 @@ impl TerminalEngine {
     }
 
     fn send_encoded_input(&self, bytes: Vec<u8>) {
+        self.input_revision
+            .set(self.input_revision.get().wrapping_add(1));
         self.resize_frame.borrow_mut().take();
         let mut term = self.runtime.term.lock();
         prepare_term_for_user_input(&mut term);
@@ -1540,6 +1544,10 @@ impl TerminalEngine {
         Some(answer)
     }
 
+    pub(super) fn input_revision(&self) -> u64 {
+        self.input_revision.get()
+    }
+
     pub(crate) fn serial_query_allowed(&self) -> bool {
         !self.mode().contains(TermMode::ALT_SCREEN)
             && !self.runtime.transferring()
@@ -1625,6 +1633,23 @@ impl TerminalEngine {
     /// Whether a ZMODEM transfer has the terminal.
     pub fn transferring(&self) -> bool {
         self.runtime.transferring()
+    }
+
+    pub(super) fn serial_progress(&self) -> Option<String> {
+        self.transferring().then(|| {
+            self.runtime
+                .serial_progress
+                .lock()
+                .unwrap()
+                .clone()
+                .unwrap_or_default()
+        })
+    }
+
+    pub(super) fn cancel_serial_transfer(&self) {
+        if self.transferring() {
+            let _ = self.runtime.zmodem.try_send(ZmodemControl::Cancel);
+        }
     }
 
     pub fn status(&self) -> TerminalStatus {
@@ -1871,6 +1896,7 @@ struct TerminalRuntime {
     run: Arc<Mutex<Option<RunHandle>>>,
     /// What the user says to the parser thread's ZMODEM.
     zmodem: async_channel::Sender<ZmodemControl>,
+    serial_progress: Arc<Mutex<Option<String>>>,
     /// A ZMODEM transfer has the terminal (see [`Zmodem::active`]): the
     /// parser thread sets it, the keys go nowhere but Ctrl+C meanwhile.
     transferring: Arc<AtomicBool>,
@@ -1938,6 +1964,7 @@ impl TerminalRuntime {
         let run: Arc<Mutex<Option<RunHandle>>> = Arc::default();
         let (zmodem, zmodem_controls) = async_channel::unbounded();
         let transferring = Arc::new(AtomicBool::new(false));
+        let serial_progress = Arc::default();
         let mut parser = Parser {
             io: io.clone(),
             timestamps: Arc::new(Mutex::new(super::timestamps::Timestamps::default())),
@@ -1952,6 +1979,7 @@ impl TerminalRuntime {
             proxy: parser_proxy,
             run: run.clone(),
             zmodem: Zmodem::default().with_encoding(encoding),
+            serial_progress: Arc::clone(&serial_progress),
             transferring: transferring.clone(),
         };
         let timestamps = parser.timestamps.clone();
@@ -2259,6 +2287,7 @@ impl TerminalRuntime {
             synchronized_frames,
             run,
             zmodem,
+            serial_progress,
             transferring,
         }
     }
@@ -2585,6 +2614,7 @@ struct Parser {
     run: Arc<Mutex<Option<RunHandle>>>,
     /// Takes the output first: `rz` and `sz`'s is not for the screen.
     zmodem: Zmodem,
+    serial_progress: Arc<Mutex<Option<String>>>,
     transferring: Arc<AtomicBool>,
 }
 
@@ -2616,6 +2646,7 @@ impl Parser {
             match shown {
                 Shown::Output(bytes) => self.output(&bytes),
                 Shown::Note(note) => {
+                    *self.serial_progress.lock().unwrap() = note.status();
                     self.finish_output();
                     let mut term = self.term.lock();
                     end_overdue_sync(&mut self.processor, &mut term);

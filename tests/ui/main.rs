@@ -15,6 +15,7 @@ mod cli;
 mod compose;
 mod connection;
 mod credential;
+mod deploy;
 mod detached;
 mod device_logs;
 mod docker;

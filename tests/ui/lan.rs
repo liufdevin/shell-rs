@@ -16,7 +16,7 @@ fn lan_sleep_and_wake_guidance_is_visible_without_changing_system_settings(
         window.within("settings").click("0-9", cx)
     });
     in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-9-0", cx)
+        window.click("lan-tab-settings", cx)
     });
     in_frame(cx, handle, |window, _| {
         if cfg!(windows) {
@@ -62,6 +62,11 @@ async fn reveal_lan_control(
             return true;
         }
         let anchor = [
+            "lan-tab-connect",
+            "lan-tab-share",
+            "lan-tab-access",
+            "lan-tab-activity",
+            "lan-tab-settings",
             "lan-enable",
             "lan-password",
             "lan-firewall-check",
@@ -232,9 +237,6 @@ async fn shared_ssh_opens_interactive_tabs_and_reconnects_only_through_the_paire
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-9", cx)
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-9-4", cx)
     });
     reveal_lan_control(cx, handle, "lan-open-host-shared").await;
     cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
@@ -498,6 +500,9 @@ async fn firewall_buttons_check_explicitly_prevent_duplicate_jobs_and_handle_uac
         window.within("settings").click("0-9", cx)
     });
     in_frame(cx, handle, |window, cx| {
+        window.click("lan-tab-settings", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
         assert_eq!(
             window.find("lan-firewall-status").role(),
             Some(gpui_kit::Role::Status)
@@ -646,6 +651,9 @@ async fn firewall_removal_requires_verified_absence_and_can_be_configured_again(
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-9", cx)
     });
+    in_frame(cx, handle, |window, cx| {
+        window.click("lan-tab-settings", cx)
+    });
     for expected in [
         "已取消管理员授权",
         "deletion denied",
@@ -726,6 +734,9 @@ fn unsupported_firewall_controls_are_hidden_and_never_start_a_job(cx: &mut TestA
         window.within("settings").click("0-9", cx)
     });
     in_frame(cx, handle, |window, cx| {
+        window.click("lan-tab-settings", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
         assert!(window.try_find("lan-firewall-check").is_none());
         assert!(window.try_find("lan-firewall-configure").is_none());
         assert!(window.try_find("lan-firewall-remove").is_none());
@@ -765,9 +776,6 @@ async fn ipv6_addresses_connect_from_the_lan_settings_without_protocol_notices(
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-9", cx)
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-9-3", cx)
     });
     in_frame(cx, handle, |window, cx| {
         window.click("lan-address", cx);
@@ -885,9 +893,6 @@ async fn request_pairing_notifies_the_controller_once_when_approved(cx: &mut Tes
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-9", cx)
     });
-    in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-9-3", cx)
-    });
     cx.wait_for(handle.into(), Duration::from_secs(5), |window, _| {
         window.try_find("lan-request-pair").is_some()
     })
@@ -924,30 +929,27 @@ async fn lan_settings_separate_connection_pairing_sharing_and_access_into_named_
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-9", cx)
     });
-    for (index, id) in [
-        (0, "lan-connection-section"),
-        (1, "lan-password-section"),
-        (3, "lan-pairing-section"),
-        (4, "lan-paired-section"),
-        (5, "lan-sharing-section"),
-        (6, "lan-permissions-section"),
-        (7, "lan-blacklist-section"),
-        (8, "lan-activity-section"),
+    for (tab, id) in [
+        ("connect", "lan-connect-tab"),
+        ("share", "lan-share-tab"),
+        ("access", "lan-access-tab"),
+        ("activity", "lan-activity-tab"),
+        ("settings", "lan-settings-tab"),
     ] {
         in_frame(cx, handle, |window, cx| {
-            window.within("settings").click(format!("0-9-{index}"), cx)
+            window.click(format!("lan-tab-{tab}"), cx)
         });
         cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
             window.try_find(id).is_some_and(|element| element.visible())
         })
         .await;
         in_frame(cx, handle, |window, _| {
-            let section = window.find(id);
+            let panel = window.find(id);
             assert!(
-                section.visible(),
-                "{id} should be reachable using group navigation"
+                panel.visible(),
+                "{id} should be reachable using the LAN tabs"
             );
-            assert!(section.bounds().size.width > px(200.));
+            assert!(panel.bounds().size.width > px(200.));
         });
     }
 }
@@ -977,7 +979,7 @@ fn settings_search_finds_lan_and_exposes_its_status_to_assistive_technology(
         window.input("局域网协作", cx);
     });
     in_frame(cx, handle, |window, _| {
-        assert!(window.try_find("lan-enable").is_some());
+        assert!(window.try_find("lan-setup").is_some());
         assert_eq!(
             window.find("lan-status").role(),
             Some(gpui_kit::Role::Status)
@@ -999,23 +1001,20 @@ async fn lan_settings_require_a_matching_password_before_enabling(cx: &mut TestA
         window.within("settings").click("0-9", cx)
     });
     in_frame(cx, handle, |window, cx| {
-        assert_eq!(window.find("lan-enable").label(), Some("启用局域网协作"));
-        assert_eq!(
-            window.find("lan-enable").role(),
-            Some(gpui_kit::Role::Switch)
-        );
-        assert_eq!(window.find("lan-enable").checked(), Some(false));
+        assert!(window.try_find("lan-setup").is_some());
         assert_eq!(
             window.find("lan-save-password").label(),
             Some("设置配对密码")
         );
-        assert!(enabled(&window.find("lan-enable")));
-        window.click("lan-enable", cx);
+        assert!(!enabled(&window.find("lan-setup")));
+        window.dispatch_action(
+            Box::new(shellrs::app::LanAction(shellrs::lan::LanCommand::Enable)),
+            cx,
+        );
     });
     in_frame(cx, handle, |window, cx| {
         assert!(!core.is_running());
         assert!(!core.enabled_on_start());
-        assert_eq!(window.find("lan-enable").checked(), Some(false));
         assert_eq!(
             window.find("lan-status").label(),
             Some("请先设置配对密码，再开启局域网协作")
@@ -1060,7 +1059,10 @@ async fn lan_settings_require_a_matching_password_before_enabling(cx: &mut TestA
         window.click("lan-save-password", cx)
     });
     cx.wait_for(handle.into(), Duration::from_secs(10), |window, _| {
-        core.has_password() && enabled(&window.find("lan-enable"))
+        core.has_password()
+            && window
+                .try_find("lan-enable")
+                .is_some_and(|element| enabled(&element) && element.checked() == Some(false))
     })
     .await;
     assert!(!core.is_running());
@@ -1084,7 +1086,7 @@ async fn discoverability_is_an_independent_persisted_switch_and_starts_off(
         window.within("settings").click("0-9", cx)
     });
     in_frame(cx, handle, |window, cx| {
-        assert_eq!(window.find("lan-enable").checked(), Some(false));
+        assert!(window.try_find("lan-setup").is_some());
         assert_eq!(window.find("lan-discoverable").checked(), Some(false));
         assert_eq!(
             window.find("lan-discoverable").role(),
@@ -1118,6 +1120,54 @@ async fn discoverability_is_an_independent_persisted_switch_and_starts_off(
     .await;
     let reloaded = Core::load(directory.path(), "B", Arc::new(NoCommands)).unwrap();
     assert!(!reloaded.is_discoverable());
+}
+
+#[gpui_kit::test]
+async fn lan_connect_supports_enter_and_back_to_address_form(cx: &mut TestAppContext) {
+    let controller_directory = tempfile::tempdir().unwrap();
+    let owner_directory = tempfile::tempdir().unwrap();
+    let controller = Core::load(controller_directory.path(), "A", Arc::new(NoCommands)).unwrap();
+    let owner = Core::load(owner_directory.path(), "B", Arc::new(NoCommands)).unwrap();
+    controller.set_password("test pairing password").unwrap();
+    owner.set_password("test pairing password").unwrap();
+    let _controller_network =
+        Network::start(controller.clone(), Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    let owner_network = Network::start(owner.clone(), Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    let (handle, workspace) = open_workspace(cx);
+    cx.update(|cx| {
+        let service = workspace.read(cx).lan().clone();
+        service.update(cx, |service, cx| service.attach_core(controller, cx));
+    });
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-9", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("lan-address", cx);
+        window.input(&owner_network.tcp_address.to_string(), cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(8), |window, _| {
+        window.try_find("lan-remote-password").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("lan-target-identity").is_some());
+        assert!(window.try_find("lan-request-pair").is_some());
+    });
+    cx.update(|cx| {
+        let service = workspace.read(cx).lan().clone();
+        service.update(cx, |service, cx| {
+            service.dispatch(shellrs::lan::LanCommand::BackToComputers, cx)
+        });
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window.try_find("lan-remote-password").is_none()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("lan-address").is_some());
+    });
 }
 
 #[gpui_kit::test]
@@ -1168,9 +1218,7 @@ async fn incoming_pair_can_be_rejected_blacklisted_unblocked_and_then_accepted(
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-9", cx)
     });
-    in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-9-7", cx)
-    });
+    in_frame(cx, handle, |window, cx| window.click("lan-tab-access", cx));
     reveal_lan_control(cx, handle, "lan-unblock-127.0.0.1").await;
     in_frame(cx, handle, |window, cx| {
         window.click("lan-unblock-127.0.0.1", cx)
@@ -1316,9 +1364,6 @@ async fn shared_serial_and_adb_open_real_terminal_views_and_revoke_without_local
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
     in_frame(cx, handle, |window, cx| {
         window.within("settings").click("0-9", cx)
-    });
-    in_frame(cx, handle, |window, cx| {
-        window.within("settings").click("0-9-4", cx)
     });
     reveal_lan_control(cx, handle, "lan-open-device-uart").await;
     cx.wait_for(handle.into(), Duration::from_secs(8), |window, _| {
@@ -1519,4 +1564,148 @@ async fn shared_serial_and_adb_open_real_terminal_views_and_revoke_without_local
                 .is_empty()
         )
     });
+}
+
+#[gpui_kit::test]
+async fn lan_receive_requires_a_local_folder_and_escape_refuses(cx: &mut TestAppContext) {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let a = Core::load(a_dir.path(), "A", Arc::new(NoCommands)).unwrap();
+    let b = Core::load(b_dir.path(), "B", Arc::new(NoCommands)).unwrap();
+    a.set_password("strong pairing password").unwrap();
+    b.set_password("strong pairing password").unwrap();
+    let _local = Network::start(a.clone(), Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    let other = Network::start(b.clone(), Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    a.pair_password(
+        a.inspect(other.tcp_address).unwrap(),
+        "strong pairing password",
+    )
+    .unwrap();
+    let (handle, workspace) = open_workspace(cx);
+    cx.update(|cx| {
+        let lan = workspace.read(cx).lan().clone();
+        lan.update(cx, |lan, cx| lan.attach_core(b.clone(), cx));
+    });
+    let path = a_dir.path().join("sample.bin");
+    std::fs::write(&path, b"bytes").unwrap();
+    for accept in [false, true] {
+        let sender = a.clone();
+        let peer = b.id().to_owned();
+        let path = path.clone();
+        let sending =
+            std::thread::spawn(move || sender.send_file(&peer, &path, &AtomicBool::new(false)));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while b.file_offers().is_empty() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+            window.try_find("lan-file-detail").is_some()
+        })
+        .await;
+        in_frame(cx, handle, |window, cx| {
+            assert!(
+                window
+                    .find("lan-file-detail")
+                    .label()
+                    .unwrap()
+                    .contains("sample.bin")
+            );
+            assert!(!dest.path().join("sample.bin").exists());
+            if accept {
+                window.click("lan-file-accept", cx);
+            } else {
+                window.press("escape", cx);
+            }
+        });
+        cx.run_until_parked();
+        if accept {
+            cx.simulate_path_prompt_response(|options| {
+                assert!(options.directories && !options.files && !options.multiple);
+                Some(vec![dest.path().to_owned()])
+            });
+        }
+        cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+            window.try_find("lan-file-detail").is_none() && b.file_offers().is_empty()
+        })
+        .await;
+        assert_eq!(sending.join().unwrap().is_ok(), accept);
+    }
+    assert_eq!(
+        std::fs::read(dest.path().join("sample.bin")).unwrap(),
+        b"bytes"
+    );
+}
+
+#[gpui_kit::test]
+async fn lan_pin_and_drop_target_the_paired_computer(cx: &mut TestAppContext) {
+    let a_dir = tempfile::tempdir().unwrap();
+    let b_dir = tempfile::tempdir().unwrap();
+    let dest = tempfile::tempdir().unwrap();
+    let a = Core::load(a_dir.path(), "A", Arc::new(NoCommands)).unwrap();
+    let b = Core::load(b_dir.path(), "B", Arc::new(NoCommands)).unwrap();
+    a.set_password("strong pairing password").unwrap();
+    b.set_password("strong pairing password").unwrap();
+    let _local = Network::start(a.clone(), Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    let other = Network::start(b.clone(), Ipv4Addr::LOCALHOST, 0, 0).unwrap();
+    a.pair_password(
+        a.inspect(other.tcp_address).unwrap(),
+        "strong pairing password",
+    )
+    .unwrap();
+    let (handle, workspace) = open_workspace(cx);
+    cx.update(|cx| {
+        let lan = workspace.read(cx).lan().clone();
+        lan.update(cx, |lan, cx| lan.attach_core(a.clone(), cx));
+    });
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-9", cx)
+    });
+    let pin = format!("lan-pin-{}", b.id());
+    in_frame(cx, handle, |window, cx| window.click(pin.clone(), cx));
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        a.is_pinned(b.id()) && window.find(pin.clone()).label() == Some("取消置顶")
+    })
+    .await;
+    let path = a_dir.path().join("dropped.txt");
+    std::fs::write(&path, b"drop").unwrap();
+    let receiver = b.clone();
+    let folder = dest.path().to_owned();
+    let worker = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(offer) = receiver.file_offers().pop() {
+                assert_eq!(offer.name, "dropped.txt");
+                receiver.answer_file(offer.token, Some(folder)).unwrap();
+                break;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    });
+    in_frame(cx, handle, |window, cx| {
+        let position = window
+            .find(format!("lan-peer-{}", b.id()))
+            .bounds()
+            .center();
+        let paths = gpui_kit::ExternalPaths(vec![path].into());
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(8), |_, _| {
+        dest.path().join("dropped.txt").exists()
+    })
+    .await;
+    worker.join().unwrap();
+    assert_eq!(
+        std::fs::read(dest.path().join("dropped.txt")).unwrap(),
+        b"drop"
+    );
 }

@@ -111,6 +111,7 @@ enum Job {
 pub(crate) struct SerialServices {
     jobs: mpsc::SyncSender<Job>,
     status: Arc<Mutex<RouteStatus>>,
+    boot: Arc<Mutex<Option<String>>>,
     cancel: Arc<AtomicBool>,
 }
 
@@ -133,9 +134,11 @@ impl SerialServices {
         let service = Arc::new(Self {
             jobs,
             status: Arc::new(Mutex::new(RouteStatus::default())),
+            boot: Arc::default(),
             cancel: Arc::new(AtomicBool::new(false)),
         });
         let status = service.status.clone();
+        let boot = service.boot.clone();
         let cancel = service.cancel.clone();
         std::thread::spawn(move || {
             let mut link: Option<Box<dyn MonitorLink>> = None;
@@ -257,6 +260,10 @@ impl SerialServices {
                                 )
                                 .ok();
                                 if fresh.is_some() {
+                                    *boot.lock().unwrap_or_else(|error| error.into_inner()) =
+                                        fresh.as_deref().and_then(|text| {
+                                            crate::adb::BoardIdentity::parse(text).boot_id
+                                        });
                                     identity = fresh;
                                 }
                             }
@@ -476,6 +483,13 @@ impl SerialServices {
                 retry: None,
             };
         }
+    }
+
+    pub(crate) fn boot_id(&self) -> Option<String> {
+        self.boot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
     }
 
     pub(crate) fn status(&self) -> RouteStatus {

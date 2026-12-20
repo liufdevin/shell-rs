@@ -67,6 +67,7 @@ impl SftpTransportProvider for FakeSftpProvider {
         let terminal = match route {
             SftpRoute::Login
             | SftpRoute::NetworkSidebar
+            | SftpRoute::BoardSidebar(_)
             | SftpRoute::ExternalSidebar(_)
             | SftpRoute::External(_) => None,
             SftpRoute::Terminal(channels) => {

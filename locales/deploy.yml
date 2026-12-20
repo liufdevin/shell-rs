@@ -1,0 +1,82 @@
+_version: 2
+deploy.open:
+  zh-CN: 部署程序…
+  en: Deploy program…
+deploy.choose:
+  zh-CN: 选择程序
+  en: Choose program
+deploy.title:
+  zh-CN: 部署程序
+  en: Deploy program
+deploy.target:
+  zh-CN: 开发板上的目标文件
+  en: Destination file on the board
+deploy.hint:
+  zh-CN: 请输入已有目录下的绝对路径。上传并校验后会自动执行 chmod +x，默认跳过同名文件。
+  en: Enter an absolute path in an existing directory. After verification, chmod +x makes the program executable. Existing files are skipped by default.
+deploy.replace:
+  zh-CN: 替换同名普通文件
+  en: Replace an existing regular file
+deploy.run:
+  zh-CN: 部署成功后运行命令
+  en: Run a command after deployment
+deploy.command:
+  zh-CN: Shell 命令
+  en: Shell command
+deploy.command_hint:
+  zh-CN: '命令在目标目录中运行。用 "$1" 引用程序路径，例如 "$1" --version。'
+  en: 'The command runs in the destination directory. Use "$1" for the program path, for example "$1" --version.'
+deploy.commit:
+  zh-CN: 部署
+  en: Deploy
+deploy.commit_run:
+  zh-CN: 部署并运行命令
+  en: Deploy and run command
+deploy.close:
+  zh-CN: 关闭
+  en: Close
+deploy.invalid_source:
+  zh-CN: 无法读取程序。请选择非空的本地普通文件。
+  en: Cannot read the program. Choose a nonempty local regular file.
+deploy.invalid_target:
+  zh-CN: 请输入完整的绝对文件路径，例如 /tmp/app。不能使用隐藏路径、上级目录或受保护的系统目录。
+  en: Enter an absolute file path such as /tmp/app. Avoid hidden paths, parent references and protected system directories.
+deploy.invalid_command:
+  zh-CN: 请输入不含控制字符的单行命令，长度不超过 2048 字节。
+  en: Enter a single command line of up to 2048 bytes without control characters.
+deploy.identity:
+  zh-CN: 无法从串口读取开发板的启动标识，已停止部署。请检查 Linux Shell 和 boot_id。
+  en: Deployment stopped because the serial console did not report a valid Linux boot ID. Check the shell and boot_id.
+deploy.changed:
+  zh-CN: 开发板的启动标识已改变，已停止部署。请核对设备后重试。
+  en: Deployment stopped because the board’s boot ID changed. Check the device before retrying.
+deploy.uploading:
+  zh-CN: 正在上传程序（%{percent}%）
+  en: Uploading program (%{percent}%)
+deploy.installing:
+  zh-CN: 正在校验并部署程序
+  en: Verifying and deploying program
+deploy.skipped:
+  zh-CN: 目标已存在，已跳过部署。未运行命令。
+  en: The destination already exists. Deployment was skipped and no command ran.
+deploy.prepare_failed:
+  zh-CN: 无法准备上传。请核对开发板、目标目录及写入权限，并确认已安装 base64 和 sha256sum。
+  en: Could not prepare the upload. Check the board, directory, write permissions, base64 and sha256sum.
+deploy.upload_failed:
+  zh-CN: 开发板未确认写入，已停止上传。未运行命令。
+  en: Upload stopped because the board did not confirm the write. No command ran.
+deploy.install_failed:
+  zh-CN: 未收到部署完成确认。请检查目标文件、SHA-256 校验和执行权限后再试。
+  en: Deployment was not confirmed. Check the destination file, SHA-256 checksum and execute permissions before retrying.
+deploy.unconfirmed:
+  zh-CN: 未能确认部署结果。重试前请检查开发板上的文件和进程。%{error}
+  en: Could not confirm deployment. Check the file and running processes on the board before retrying. %{error}
+deploy.done:
+  zh-CN: 程序已部署并设为可执行，未运行命令。
+  en: Program deployed and marked executable. No command ran.
+deploy.ran:
+  zh-CN: 程序已部署，命令已执行成功。
+  en: Program deployed and command completed successfully.
+deploy.command_failed:
+  zh-CN: 程序已部署，但命令退出码为 %{status}。
+  en: Program deployed, but the command exited with status %{status}.

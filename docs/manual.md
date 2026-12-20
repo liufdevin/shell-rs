@@ -173,26 +173,43 @@ Legacy adbd versions that only allocate a PTY automatically use a compatibility 
 
 ## AW firmware flashing on Windows
 
-Enable the title bar entry under Settings → Application → AW firmware flashing. **ShellLF’s built-in firmware tools are the default** and do not look for or display a PhoenixConsole folder. Turn on “Use the official PhoenixConsole engine” to use PhoenixConsole. Turn it off to return to the built-in tools. Close and reopen the tab after changing engines; an open tab keeps its engine and never switches automatically.
+Enable the title bar entry under Settings → Application → AW firmware flashing. ShellLF uses its built-in engine. Install Allwinner USBDrv or WinUSB first. **Check driver** only checks for the vendor USBDrv package. Close other flashing tools before starting.
 
 ### Automatic flashing
 
-Choosing or dropping an IMG first reads it; once the firmware is ready and a FEL/FES device is detected, flashing starts automatically without another click. You can inspect the IMAGEWTY layout, compare partitions with another firmware, or extract the original entries and expanded sparse partitions into a new `<firmware name>_unpacked` folder beside the image (auto-numbered if a folder already exists, or placed in the Downloads folder if the image directory is read-only). Inspect, compare and extract tasks can be cancelled at any time with Stop task. Disconnect any board in FEL/FES mode first if you only want to inspect firmware offline.
+Back up the board first. **Auto flash** is on by default. ShellLF checks the firmware device tree against the FEL chip ID. A known mismatch blocks writing. An unknown chip requires manual confirmation for this run. For raw disks only the boot firmware can be checked. Turn off automatic flashing before connecting a board to inspect firmware offline, select target ports manually or flash a raw image. Use the board’s flashing button or **ADB to FEL** to enter flashing mode.
 
-Back up your data and test on a recoverable board first. The built-in tools work with both the official Allwinner USBDrv driver and WinUSB. Use **ADB to FEL** to reboot an attached ADB board into FEL mode, or watch the live FEL/FES device count in the toolbar. Up to eight boards can be flashed at once; each connected board is started only once until it is reconnected or the firmware or erase mode is changed. Never swap boards during the operation. Keep data semantically validates the on-device partition table (allowing auto-sized trailing partitions such as UDISK), preserves user data partitions and updates system and boot images; selected-partition mode writes only the chosen partitions without sending erase, MBR or boot images. Sparse images skip `DONT_CARE` holes and verify each written run. If validation fails, check the log rather than switching to an erase mode.
+After checking the partition layout and device tree, ShellLF shows the partitions and enables the flash options while SHA-256 runs in the background. A flash requested during this check waits for it to finish before writing. Reopening the image requires a matching digest. Export a completed batch as CSV or JSON even when history is off. Review local paths and device details before sharing a report.
 
-### Official PhoenixConsole engine (optional)
+Up to eight boards can be flashed at once. Connecting another board does not restart a previously attempted board that remains connected. Reconnect to retry or start manually. Never swap boards during a task. Changing firmware, mode or partition selection can rearm automatic flashing.
 
-Check driver detects the vendor USBDrv package, not WinUSB compatibility of the built-in tools. Listening and ADB-triggered flashing below apply to the official engine.
+**Keep data** validates the live partition layout, allows resized trailing partitions such as UDISK and stops if the device marks a planned partition as protected. It updates system and boot images. In partition mode, only selected items are written, including `boot0` or `boot1` when explicitly selected. Sparse holes are skipped. Check the log if validation fails.
+
+### Flash a raw image
+
+Turn off **Auto flash** before connecting the boards. Load a matching IMAGEWTY firmware for device initialization, select the target ports and choose **More → Flash raw image…**. Select an uncompressed disk image. Check the path, size, verification setting and USB ports in the confirmation dialog. **Erase and write** erases all data on each listed device, regardless of the partition selection or Keep data setting. Cancel if anything looks wrong.
+
+**Verify writes** checks the written data in 16 MiB sections, including padding in the last sector. A mismatch stops that device before reboot or power-off. Keep the board connected until its final result appears.
+
+After reading a firmware, ShellLF shows its SHA-256 fingerprint. Each device reports recent transfer speed, bytes written, estimated time left and elapsed time. Each finished batch summarizes successes, failures and average duration; the tab also keeps an in-session total.
+
+Failed or interrupted devices have a **Retry** action. The original USB port must still be connected; retrying writes only that device and rechecks the firmware size, modification time and SHA-256. Other failed devices remain available to retry. A raw-image retry asks for destructive confirmation again.
+
+Flash history is on by default and stored in local settings. It records the firmware path, SHA-256, USB port, mode, result, duration and time, never credentials or keys. The newest 100 device records are kept; turn off **Keep history** or clear them in the history panel.
+
+### Firmware files and logs
+
+You can inspect IMAGEWTY layouts, compare partitions or extract entries and expanded sparse partitions to a new `<firmware name>_unpacked` folder. Use **Stop task** to cancel these operations. The log follows **Settings → Terminal → Interaction → Copy on select**.
 
 In **Settings → General → AW firmware flashing → Recent firmware limit**, choose how many paths to keep (0–50, default 8). Selecting the same path again moves it to the top. Lowering the limit immediately drops older entries. Raising it later cannot restore them. Set the limit to 0 to clear and disable history while keeping the current firmware path.
 
-Keep the complete `PhoenixConsole_Windows` folder next to ShellLF, and install the Allwinner USB flashing driver first. Open **AW firmware flashing** from the title bar, choose the erase mode, then select an `.img` file. Selecting the file starts waiting immediately, so leave only the target board connected.
+### Device key management
 
-- **Board button:** Follow the board's instructions to enter FEL/FES. If the firmware is not ready, the tab shows that the board is waiting. Flashing starts automatically once the firmware and flashing settings are ready, provided the board is still in FEL. Unplug the board or exit FEL to cancel that wait.
-- **Running board:** Connect one authorized USB ADB device and click **Start flashing** while waiting. This sends `adb shell reboot efex`; PhoenixConsole takes over when the board enters flashing mode.
-- The tab shows device detection, reported percentages, partition stages and live logs. On success, the device reboots and the tab keeps the result and waits for the next board. On failure, review the log before waiting again. Stop waiting before changing the firmware or erase mode.
-- The log follows **Settings → Terminal → Interaction → Copy on select**. When enabled, releasing the mouse copies only the selected text. The normal copy shortcut still works.
+Open key management from the AW flashing tab to inspect or write `szbaijie_key` in the Allwinner eMMC 6 MiB Secure Storage area over ADB, serial or SSH. Inspection needs no password. Writing requires the management password, and the unlock lasts only for this application run.
+
+Select multiple devices to inspect their status together. The activity log uses masked identifiers. Review changes before writing. Identical values are skipped, and a changed device ID or existing key stops the write. Automatic retrieval requires a valid HTTPS certificate. Manual entry remains available offline, with reuse checks limited to devices inspected in this window.
+
+Refreshing devices, changing targets or switching serial baud rate clears the old report so it cannot be reused for another device. The manual key field is masked and cleared after a successful write. Overwriting an existing key requires another confirmation. Transferred temporary blocks are created with owner-only permissions and removed on success or failure; success is reported only after the written value is read back intact.
 
 To prevent flashing the previous image during an external packaging run, write a fresh UUID to `<image>.packing` before starting. Keep the flashing tab open with that image selected and wait until `<image>.packing.ack` contains the same UUID before running the packer. Remove `<image>.packing` only after the complete new image has been published, and keep it on failure. ShellLF will not restart the flasher while the marker exists. Without this handshake, file polling cannot detect packaging while the old image remains unchanged. Use one flashing computer per image path.
 
@@ -507,7 +524,10 @@ The terminal’s context menu has “Copy”, “Paste”, “Select all”, “
 - **Dropping files on SSH terminals**: drop files or folders from File Explorer (Finder) onto an SSH terminal to upload over an SFTP channel on that terminal’s connection. Files opens in the right sidebar for progress and cancellation. A trusted OSC 7 directory report from the connected host supplies the destination as it was at drop time; otherwise an upload dialog lets you confirm or change the destination. The upload waits for SFTP to connect. Disconnecting, reconnecting or closing the terminal while it waits cancels the drop. If SFTP is unavailable, an error is shown; run `rz` manually to upload with ZMODEM instead.
 - **ZMODEM transfers**: run `rz` or `sz file…` in a terminal (the server needs lrzsz, such as `apt install lrzsz` or `yum install lrzsz`) and ShellRS takes it up. It works in SSH, Telnet and serial terminals, on a bastion host that gives you only a shell, and in a local terminal where you ssh on to another machine.
   - `rz` opens a picker for the files to upload (you can choose several). `sz` opens a picker for the folder to save into, every time. Cancelling the picker stops `rz` or `sz` on the other end.
-  - Drag and drop on serial and Telnet terminals: drag files from Finder (File Explorer) onto the terminal, and ShellRS types `rz` and Enter for you and uploads them without asking. Folders you drag along are left out. SSH terminal drops use the SFTP flow described above.
+  - Drop files or folders at an idle Linux serial shell prompt. Auto checks ADB and matching saved SSH hosts in parallel and uses the first verified route. Repeated drops share discovery and enter the queue in order. ShellLF rechecks the boot ID and current directory before reusing a connection. If the directory is unknown, confirm the destination. Drop again after changing commands, reconnecting or rebooting during detection.
+  - Use the status bar to switch between Auto, ADB, SSH and Serial. Hover for board details. The Files sidebar can follow directory changes at an idle prompt and recover verified connections on the active tab. Serial-only, HEX and ISP modes skip discovery. On fallback, `rz` handles regular files only. Transfers estimated at one minute or longer ask first. A selection containing folders stops as a whole. Plain serial and Telnet drops still skip folders.
+  - Choose **Deploy program…** in the serial Files sidebar to install one program under `/tmp` or another chosen path. The device needs `base64`, `sha256sum` and `mv` with `-T`. ShellLF checks the boot ID and digest, sets executable permissions and skips existing files by default. An optional command runs in the target directory with the program path in `"$1"`. Normal drops never run the program.
+  - On Windows, drag remote files or folders to the desktop or an open File Explorer window. Verify the destination before downloading. The destination is the window’s current folder, even when the pointer is over a subfolder icon. Escape cancels the drag.
   - During a transfer, a line in the terminal shows the progress (file name, percentage, size, speed), and each file leaves a line when it’s done. Press Ctrl+C to cancel; other keys do nothing meanwhile.
   - A download never overwrites a file: one with the same name is saved as “name (1)”, and a file not received in full is deleted. lrzsz’s `rz` doesn’t overwrite a file of the same name on the server either and shows “Skipped”; use `rz -y` to overwrite.
   - After you cancel a download, lrzsz’s `sz` sends on for a moment before it stops; ShellRS doesn’t show that data, and shows the prompt once it has stopped. Press Ctrl+C again to stop waiting.

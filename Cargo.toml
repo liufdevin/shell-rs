@@ -210,12 +210,17 @@ windows-sys = { version = "0.61", features = [
 ] }
 # The window's handle, to restore it from maximized: GPUI only maximizes.
 raw-window-handle = "0.6"
-# Shortcuts in the local SFTP pane, read by the shell (`src/sftp/shortcut.rs`):
-# the version and features gpui-pre builds already.
+# Shell shortcuts and Windows desktop / File Explorer drop destinations.
+# These features are already built by gpui-pre.
 windows = { version = "0.62", features = [
+    "Win32_Graphics_Gdi",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 

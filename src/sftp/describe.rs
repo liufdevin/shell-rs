@@ -111,6 +111,9 @@ fn link(cause: Cause<'_>, rest: &[Cause<'_>]) -> String {
 
 /// The words for a link the SFTP engine made, and `None` for any other.
 fn words(cause: Cause<'_>, rest: &[Cause<'_>]) -> Option<String> {
+    if cause.is::<shellrs_ssh::sftp::BoardChanged>() {
+        return Some(t!("adb.device_changed").into());
+    }
     if let Some(error) = link_as::<SftpError>(cause) {
         return Some(sftp(error, rest));
     }

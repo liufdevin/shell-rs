@@ -1,0 +1,40 @@
+_version: 2
+board.auto:
+  zh-CN: 自动
+  en: Auto
+board.serial:
+  zh-CN: 串口
+  en: Serial
+board.channel:
+  zh-CN: 传输通道
+  en: Transfer channel
+board.detecting:
+  zh-CN: 检测通道中
+  en: Checking channels
+board.connecting:
+  zh-CN: 连接中
+  en: Connecting
+board.recovering:
+  zh-CN: 等待重连
+  en: Waiting to reconnect
+board.remaining:
+  zh-CN: 剩余 %{seconds} 秒
+  en: "%{seconds}s left"
+board.changed:
+  zh-CN: 串口忙或目标已变化。请在命令行空闲时重新拖放。
+  en: The console is busy or the target changed. Drop again at an idle prompt.
+board.occupied:
+  zh-CN: 文件侧栏正在使用其他连接。请先完成传输并关闭远程编辑器。
+  en: Finish transfers and close remote editors before switching file connections.
+board.files_only:
+  zh-CN: 串口只能发送普通文件，本次未发送。传文件夹请连接 ADB 或 SSH。
+  en: Nothing sent. Serial requires regular files. Connect ADB or SSH to send folders.
+board.slow_title:
+  zh-CN: 改用串口发送？
+  en: Send over serial?
+board.slow_detail:
+  zh-CN: 通过 %{name}（%{baud} 波特）发送 %{count} 个文件，预计至少需要约 %{minutes} 分钟。
+  en: Sending %{count} files over %{name} at %{baud} baud will take about %{minutes} minutes or longer.
+board.send:
+  zh-CN: 串口发送
+  en: Send over serial
