@@ -2606,6 +2606,9 @@ impl Workspace {
                             this.set_active_tab(None, window, cx);
                         }
                     }
+                    FlashingPanelEvent::RecentFirmwareWarning(message) => {
+                        window.push_notification(Notification::warning(message.clone()), cx);
+                    }
                     FlashingPanelEvent::ConfirmRaw => {
                         FlashingPanel::confirm_raw_flash(panel_entity, window, cx);
                     }

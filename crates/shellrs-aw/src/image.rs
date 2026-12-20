@@ -181,14 +181,14 @@ pub struct FirmwareSnapshot {
 
 impl FirmwareSnapshot {
     pub fn inspect(path: &Path, cancel: &AtomicBool) -> Result<(Self, Firmware), String> {
-        Self::inspect_with_preview(path, cancel, |_, _| Ok(()))
+        Self::inspect_with_preview(path, cancel, |_| Ok(()))
     }
 
-    /// Publish verified layout and board metadata before reading the payload for SHA-256.
+    /// Publish the verified layout before reading the payload for SHA-256.
     pub fn inspect_with_preview(
         path: &Path,
         cancel: &AtomicBool,
-        preview: impl FnOnce(&Firmware, Option<u16>) -> Result<(), String>,
+        preview: impl FnOnce(&Firmware) -> Result<(), String>,
     ) -> Result<(Self, Firmware), String> {
         check_cancel(cancel)?;
         let firmware = Firmware::open_for_flash(path)?;
@@ -196,9 +196,8 @@ impl FirmwareSnapshot {
         if !issues.is_empty() {
             return Err(issues.join("; "));
         }
-        let soc = firmware.soc_id()?;
         check_cancel(cancel)?;
-        preview(&firmware, soc)?;
+        preview(&firmware)?;
         let snapshot = Self {
             index: firmware.index.clone(),
             sha256: hash_file(&firmware.file, firmware.size, cancel)?,
@@ -208,15 +207,6 @@ impl FirmwareSnapshot {
 
     pub fn sha256(&self) -> &str {
         &self.sha256
-    }
-
-    pub fn soc_id(&self) -> Option<u16> {
-        self.index
-            .soc
-            .get()
-            .and_then(|id| id.as_ref().ok())
-            .copied()
-            .flatten()
     }
 
     pub fn reopen(&self, path: &Path, cancel: &AtomicBool) -> Result<Firmware, String> {
@@ -1693,14 +1683,14 @@ mod tests {
         let path = PathBuf::from(std::env::var_os("SHELLLF_AW_TEST_IMAGE").unwrap());
         let started = std::time::Instant::now();
         let (snapshot, _) =
-            FirmwareSnapshot::inspect_with_preview(&path, &AtomicBool::new(false), |image, soc| {
+            FirmwareSnapshot::inspect_with_preview(&path, &AtomicBool::new(false), |image| {
                 let entries = image
                     .partitions()?
                     .iter()
                     .filter(|part| part.entry.is_some())
                     .count();
                 eprintln!(
-                    "preview {:?}, bytes {}, targets {}, SoC {soc:x?}",
+                    "preview {:?}, bytes {}, targets {}",
                     started.elapsed(),
                     image.size,
                     entries + image.boot_components().len()
@@ -1733,14 +1723,13 @@ mod tests {
                 ("boot.fex", b"image"),
                 (
                     "dtb.fex",
-                    &crate::platform::test_dtb(b"allwinner,sun50i-a133\0"),
+                    &crate::platform::test_dtb(b"allwinner,a133\0allwinner,sun50i-h6\0"),
                 ),
             ],
         )
         .into_temp_path();
         let cancel = AtomicBool::new(false);
-        let interrupted = FirmwareSnapshot::inspect_with_preview(&file, &cancel, |image, soc| {
-            assert_eq!(soc, Some(0x1855));
+        let interrupted = FirmwareSnapshot::inspect_with_preview(&file, &cancel, |image| {
             assert_eq!(image.partitions()?.len(), 1);
             cancel.store(true, Ordering::Release);
             Ok(())
@@ -1748,7 +1737,7 @@ mod tests {
         assert_eq!(interrupted.unwrap_err(), "cancelled");
         cancel.store(false, Ordering::Release);
         let (snapshot, firmware) = FirmwareSnapshot::inspect(&file, &cancel).unwrap();
-        assert_eq!(snapshot.soc_id(), Some(0x1855));
+        assert!(firmware.index.soc.get().is_none());
         let reopened = snapshot.reopen(&file, &cancel).unwrap();
         assert!(std::ptr::eq(
             firmware.partition_slice().unwrap(),

@@ -83,7 +83,6 @@ pub enum FlashingCommand {
     ToggleVerify,
     SetPostAction(FlashPostAction),
     ToggleAutoFlash,
-    ToggleUnknownSocConfirmation,
     StartNativeFlash,
     RefreshNativePorts,
     ToggleTargetPort(String),
@@ -206,6 +205,7 @@ pub enum FlashingPanelEvent {
     PickAdbDevice(Vec<AdbDeviceCandidate>),
     ConfirmRaw,
     OpenKeyManager,
+    RecentFirmwareWarning(SharedString),
 }
 
 pub struct FlashingPanel {
@@ -218,7 +218,6 @@ pub struct FlashingPanel {
     firmware_encrypted: bool,
     firmware_snapshot: Option<super::process::FirmwareCheck>,
     fingerprinting: Option<Run>,
-    confirmed_unknown_soc: bool,
     firmware: Option<PathBuf>,
     mode: EraseMode,
     partition_mode: bool,
@@ -337,7 +336,6 @@ impl FlashingPanel {
             firmware_encrypted: false,
             firmware_snapshot: None,
             fingerprinting: None,
-            confirmed_unknown_soc: false,
             firmware,
             mode,
             partition_mode: saved.flashing_partition_mode,
@@ -481,7 +479,12 @@ impl FlashingPanel {
         match command {
             FlashingCommand::ChooseFirmware => self.choose_firmware(cx),
             FlashingCommand::SelectFirmwarePath(path) if self.can_configure() => {
-                self.select_firmware(path, cx);
+                let recent = self.settings.read(cx).settings().flashing_recent_firmwares;
+                if recent.contains(&path) {
+                    self.select_recent_firmware(path, cx);
+                } else {
+                    self.select_firmware(path, cx);
+                }
             }
             FlashingCommand::ClearRecentFirmwares => {
                 self.settings.update(cx, |store, cx| {
@@ -590,7 +593,6 @@ impl FlashingPanel {
             }
             FlashingCommand::CompareFirmware => self.choose_comparison(cx),
             FlashingCommand::ToggleVerify if self.can_configure() => {
-                self.confirmed_unknown_soc = false;
                 self.verify = !self.verify;
                 self.retry_plan = None;
                 let verify = self.verify;
@@ -599,18 +601,13 @@ impl FlashingPanel {
                 });
             }
             FlashingCommand::SetPostAction(action) if self.can_configure() => {
-                self.confirmed_unknown_soc = false;
                 self.post_action = action;
                 self.retry_plan = None;
                 self.settings.update(cx, |store, cx| {
                     store.update(|settings| settings.flashing_post_action = action, cx);
                 });
             }
-            FlashingCommand::ToggleUnknownSocConfirmation if self.can_confirm_unknown_soc() => {
-                self.confirmed_unknown_soc = !self.confirmed_unknown_soc;
-            }
             FlashingCommand::ToggleAutoFlash if self.can_configure() => {
-                self.confirmed_unknown_soc = false;
                 self.auto_flash = !self.auto_flash;
                 let auto_flash = self.auto_flash;
                 self.settings.update(cx, |store, cx| {
@@ -626,13 +623,11 @@ impl FlashingPanel {
             FlashingCommand::StartNativeFlash => self.start_manual_native_burn(cx),
             FlashingCommand::RefreshNativePorts => self.refresh_native_ports(cx),
             FlashingCommand::ToggleTargetPort(label) if self.can_configure() => {
-                self.confirmed_unknown_soc = false;
                 if !self.excluded_ports.remove(&label) {
                     self.excluded_ports.insert(label);
                 }
             }
             FlashingCommand::SelectAllTargetPorts if self.can_configure() => {
-                self.confirmed_unknown_soc = false;
                 self.excluded_ports.clear();
             }
             FlashingCommand::FlashRawImage => self.choose_raw_image(cx),
@@ -666,7 +661,6 @@ impl FlashingPanel {
             | FlashingCommand::ToggleVerify
             | FlashingCommand::SetPostAction(_)
             | FlashingCommand::ToggleAutoFlash
-            | FlashingCommand::ToggleUnknownSocConfirmation
             | FlashingCommand::ToggleTargetPort(_)
             | FlashingCommand::SelectAllTargetPorts => {}
         }
@@ -948,15 +942,7 @@ impl FlashingPanel {
     }
 
     fn can_manual_native_flash(&self) -> bool {
-        self.native_plan().is_some()
-            && !self.fel_devices.is_empty()
-            && (!self.unidentified_firmware() || self.confirmed_unknown_soc)
-    }
-
-    fn unidentified_firmware(&self) -> bool {
-        self.firmware_snapshot
-            .as_ref()
-            .is_some_and(|snapshot| snapshot.soc_id().is_none())
+        self.native_plan().is_some() && !self.fel_devices.is_empty()
     }
 
     fn native_plan(&self) -> Option<NativePlan> {
@@ -994,16 +980,7 @@ impl FlashingPanel {
         })
     }
 
-    fn can_confirm_unknown_soc(&self) -> bool {
-        !self.auto_flash
-            && self.firmware_snapshot.is_some()
-            && self.can_configure()
-            && self.phase == Phase::Ready
-            && !self.fel_devices.is_empty()
-    }
-
     fn reset_native_auto(&mut self) {
-        self.confirmed_unknown_soc = false;
         self.native_attempted.clear();
         self.retry_plan = None;
         self.native_scan = None;
@@ -1012,7 +989,6 @@ impl FlashingPanel {
 
     fn native_auto_ready(&self) -> bool {
         self.auto_flash
-            && !self.unidentified_firmware()
             && self.native_plan().is_some()
             && self
                 .fel_devices
@@ -1107,7 +1083,6 @@ impl FlashingPanel {
                 } else if selected.len() > super::model::MAX_DEVICES as usize {
                     self.append(t!("flashing.native.too_many"), Tone::Danger, Instant::now());
                 } else if crate::app_lock::is_locked(cx) {
-                    self.confirmed_unknown_soc = false;
                     return true;
                 } else {
                     match intent {
@@ -1121,7 +1096,6 @@ impl FlashingPanel {
                                     numbers: (1..=selected.len() as u32).collect(),
                                     targets: selected,
                                     image: BurnImage::Firmware(shellrs_aw::Options {
-                                        allow_unknown_soc: false,
                                         mode: plan.mode,
                                         verify: plan.verify,
                                         post_action: plan.post_action,
@@ -1202,7 +1176,6 @@ impl FlashingPanel {
                 Instant::now(),
             ),
         }
-        self.confirmed_unknown_soc = false;
         true
     }
 
@@ -1334,9 +1307,6 @@ impl FlashingPanel {
         let Some(path) = self.firmware.clone() else {
             return;
         };
-        // A retry must take fresh consent. The stored plan never carries it.
-        let allow_unknown_soc = self.can_confirm_unknown_soc() && self.confirmed_unknown_soc;
-        self.confirmed_unknown_soc = false;
         if let NativeWork::Burn {
             retrying,
             numbers,
@@ -1628,8 +1598,7 @@ impl FlashingPanel {
                         );
                     };
                     let results = match image {
-                        BurnImage::Firmware(mut options) => {
-                            options.allow_unknown_soc = allow_unknown_soc;
+                        BurnImage::Firmware(options) => {
                             emit(
                                 t!("flashing.native.log.burn_start", devices = ports.len())
                                     .to_string(),
@@ -2354,6 +2323,49 @@ impl FlashingPanel {
         .detach();
     }
 
+    fn select_recent_firmware(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.picking = true;
+        cx.spawn(async move |panel, cx| {
+            let (path, result) = cx
+                .background_spawn(async move {
+                    let result = std::fs::metadata(&path);
+                    (path, result)
+                })
+                .await;
+            let _ = panel.update(cx, |panel, cx| {
+                if !panel.picking {
+                    return;
+                }
+                panel.picking = false;
+                let warning = match result {
+                    Ok(metadata) if metadata.is_file() => return panel.select_firmware(path, cx),
+                    Err(error) if error.kind() != std::io::ErrorKind::NotFound => t!(
+                        "flashing.recent_unavailable",
+                        path = path.display(),
+                        error = error
+                    ),
+                    _ => {
+                        panel.settings.update(cx, |store, cx| {
+                            store.update(
+                                |settings| {
+                                    settings
+                                        .flashing_recent_firmwares
+                                        .retain(|item| item != &path);
+                                },
+                                cx,
+                            );
+                        });
+                        t!("flashing.recent_missing", path = path.display())
+                    }
+                };
+                panel.append(&warning, Tone::Warning, Instant::now());
+                cx.emit(FlashingPanelEvent::RecentFirmwareWarning(warning));
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn select_firmware(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if !path
             .extension()
@@ -2566,7 +2578,6 @@ impl FlashingPanel {
                         .collect(),
                 );
             }
-            self.confirmed_unknown_soc = false;
             self.retry_plan = None;
             if let Some(plan) = &mut self.pending_raw {
                 plan.targets.clear();
@@ -2843,9 +2854,6 @@ impl FlashingPanel {
         match event {
             #[cfg(any(windows, test))]
             RunEvent::DevicesPresent { devices, .. } => {
-                if self.fel_devices != devices {
-                    self.confirmed_unknown_soc = false;
-                }
                 self.fel_devices = devices;
                 self.native_attempted
                     .retain(|instance| self.fel_devices.contains(instance));
@@ -2854,7 +2862,6 @@ impl FlashingPanel {
             RunEvent::DeviceChanged {
                 instance, present, ..
             } => {
-                self.confirmed_unknown_soc = false;
                 if present {
                     let active_targets = match &self.native_work {
                         Some(NativeWork::Burn { targets, .. }) => targets.as_slice(),
@@ -3006,9 +3013,6 @@ impl FlashingPanel {
         if self.phase == Phase::Burning && self.fingerprinting.is_some() {
             return t!("flashing.meta.verifying");
         }
-        if self.phase == Phase::Ready && self.auto_flash && self.unidentified_firmware() {
-            return t!("flashing.compatibility.auto_blocked");
-        }
         if self.native_auto_ready() {
             return t!("flashing.native.review");
         }
@@ -3068,12 +3072,10 @@ impl FlashingPanel {
         self.can_configure()
             && self.phase == Phase::Ready
             && self.source.revision().is_some()
-            && self.retry_plan.as_ref().is_some_and(|plan| {
-                plan.failed.contains_key(&device)
-                    && (matches!(plan.image, BurnImage::Raw(..))
-                        || !self.unidentified_firmware()
-                        || self.confirmed_unknown_soc)
-            })
+            && self
+                .retry_plan
+                .as_ref()
+                .is_some_and(|plan| plan.failed.contains_key(&device))
     }
 
     fn retry_button(&self, device: u32) -> Button {
@@ -3571,45 +3573,6 @@ impl FlashingPanel {
                             )
                     }),
             )
-            .when_some(self.firmware_snapshot.as_ref(), |card, snapshot| {
-                let hint = match snapshot.soc_id() {
-                    Some(soc) => t!(
-                        "flashing.compatibility.target",
-                        soc = format!("0x{soc:04x}")
-                    ),
-                    None => t!("flashing.compatibility.unknown"),
-                };
-                card.child(
-                    div()
-                        .id("flashing-compatibility")
-                        .test_support()
-                        .aria_label(hint.clone())
-                        .text_xs()
-                        .text_color(if snapshot.soc_id().is_some() {
-                            cx.theme().muted_foreground
-                        } else {
-                            cx.theme().warning
-                        })
-                        .child(hint),
-                )
-                .when(!self.auto_flash, |card| {
-                    let dispatch = self.dispatch.clone();
-                    card.child(
-                        Checkbox::new("flashing-confirm-unknown-soc")
-                            .small()
-                            .label(t!("flashing.compatibility.manual"))
-                            .checked(self.confirmed_unknown_soc)
-                            .disabled(!self.can_confirm_unknown_soc())
-                            .on_click(move |_, window, cx| {
-                                dispatch.dispatch_action(
-                                    &FlashingAction(FlashingCommand::ToggleUnknownSocConfirmation),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                    )
-                })
-            })
             .child(
                 h_flex()
                     .gap_2p5()
@@ -6458,6 +6421,54 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn removing_a_missing_recent_firmware_preserves_the_current_image_on_disk(
+        cx: &mut TestAppContext,
+    ) {
+        use super::FlashingCommand::SelectFirmwarePath;
+        use crate::settings::SettingsStore;
+
+        let folder = tempfile::tempdir().unwrap();
+        let file = folder.path().join("settings.json");
+        let current = folder.path().join("current.img");
+        let missing = folder.path().join("removed.img");
+        let other = folder.path().join("other.img");
+        std::fs::write(&current, b"current").unwrap();
+        std::fs::write(&other, b"other").unwrap();
+        let settings = cx.new(|_| SettingsStore::load(file.clone()).0);
+        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings.clone(), cx));
+        panel.update(cx, |panel, cx| {
+            panel.select_firmware(other.clone(), cx);
+            panel.select_firmware(missing.clone(), cx);
+            panel.select_firmware(current.clone(), cx);
+            panel.phase = Phase::Ready;
+            panel.command(SelectFirmwarePath(missing), cx);
+        });
+        cx.run_until_parked();
+        let (saved, problem) = SettingsStore::load(file);
+        assert!(problem.is_none());
+        let saved = saved.settings();
+        assert_eq!(saved.flashing_firmware_path, Some(current.clone()));
+        assert_eq!(
+            saved.flashing_recent_firmwares,
+            [current.clone(), other.clone()]
+        );
+        panel.update(cx, |panel, cx| {
+            assert_eq!(panel.firmware.as_ref(), Some(&current));
+            assert_eq!(panel.phase, Phase::Ready);
+            panel.command(SelectFirmwarePath(other.clone()), cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.firmware.as_ref(), Some(&other));
+            assert_eq!(panel.phase, Phase::ReadingFirmware);
+            assert_eq!(
+                settings.read(cx).settings().flashing_recent_firmwares,
+                [other, current]
+            );
+        });
+    }
+
+    #[gpui_kit::test]
     fn recent_firmwares_follow_the_configured_limit_without_losing_the_current_image(
         cx: &mut TestAppContext,
     ) {
@@ -7351,7 +7362,6 @@ mod tests {
                     targets.clone()
                 },
                 image: super::BurnImage::Firmware(shellrs_aw::Options {
-                    allow_unknown_soc: false,
                     mode: shellrs_aw::Mode::KeepData,
                     verify: true,
                     post_action: shellrs_aw::PostAction::KeepInFes,
@@ -7509,7 +7519,6 @@ mod tests {
                 revision: panel.source.revision().unwrap().clone(),
                 fingerprint: "f".repeat(64),
                 image: super::BurnImage::Firmware(shellrs_aw::Options {
-                    allow_unknown_soc: false,
                     mode: shellrs_aw::Mode::KeepData,
                     verify: true,
                     post_action: shellrs_aw::PostAction::KeepInFes,

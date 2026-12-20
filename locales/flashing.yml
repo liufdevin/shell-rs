@@ -83,18 +83,6 @@ flashing.native.log.cancelled:
 flashing.native.changed:
   zh-CN: 固件、分区或设备已变化，已取消本次烧录。
   en: Firmware, partitions or devices changed. This flash was cancelled.
-flashing.compatibility.target:
-  zh-CN: 固件目标 SoC 为 %{soc}。烧录前将核对 FEL 标识，请另行确认板型。
-  en: Firmware targets SoC %{soc}. The FEL ID will be checked before flashing. Check the board model separately.
-flashing.compatibility.unknown:
-  zh-CN: 无法从固件设备树识别 SoC。请核对板型后手动确认。
-  en: No recognized SoC in the firmware device tree. Check the board model and confirm manually.
-flashing.compatibility.auto_blocked:
-  zh-CN: 无法识别固件目标 SoC，已阻止自动烧录。请关闭自动烧录后核对板型。
-  en: Unknown firmware SoC. Auto flash is blocked. Turn it off and check the board model.
-flashing.compatibility.manual:
-  zh-CN: 已核对所选板型，本次允许烧录无法识别 SoC 的设备或固件
-  en: I checked the selected boards. Allow unknown SoCs for this run.
 flashing.compatibility.same_soc:
   zh-CN: 固件与 FEL 的 SoC 标识均为 %{soc}，未核对具体板型。
   en: Firmware and FEL both report SoC %{soc}. The board model was not checked.
@@ -105,8 +93,8 @@ flashing.compatibility.confirmed:
   zh-CN: 无法核对 SoC，按本次人工确认继续。
   en: The SoC could not be checked. Proceeding with manual confirmation for this run.
 flashing.compatibility.blocked:
-  zh-CN: 无法核对 SoC，已阻止写入。请关闭自动烧录，核对板型并勾选本次确认后重试。
-  en: Cannot check the SoC. Write blocked. Turn off auto flash, check the board model and confirm before retrying.
+  zh-CN: 无法核对引导固件与设备的 SoC，已阻止写入裸镜像。
+  en: Cannot verify the boot firmware and device SoC IDs. Raw image write blocked.
 flashing.batch.csv:
   zh-CN: 导出本批 CSV…
   en: Export batch as CSV…
@@ -387,8 +375,8 @@ flashing.options.auto_flash:
   zh-CN: 自动烧录
   en: Auto flash
 flashing.options.auto_flash_tooltip:
-  zh-CN: 仅在固件与 FEL 的 SoC 标识一致时自动开始烧录
-  en: Flash automatically only when the firmware and FEL SoC IDs match
+  zh-CN: 选择固件后，检测到 FEL/FES 设备时自动开始烧录
+  en: Flash the selected firmware automatically when a FEL/FES device is detected
 flashing.options.verify:
   zh-CN: 写后校验
   en: Verify writes
@@ -800,6 +788,12 @@ flashing.recent:
 flashing.recent_clear:
   zh-CN: 清空最近记录
   en: Clear recent
+flashing.recent_missing:
+  zh-CN: "固件不存在，已从最近记录中移除：%{path}"
+  en: "Firmware not found. Removed from Recent: %{path}"
+flashing.recent_unavailable:
+  zh-CN: "无法访问固件“%{path}”，已保留最近记录：%{error}"
+  en: "Could not access “%{path}”. Kept in Recent: %{error}"
 flashing.drop_hint:
   zh-CN: 支持拖入 .img 固件文件
   en: Drag and drop an .img file here

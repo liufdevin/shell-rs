@@ -256,9 +256,7 @@ fn firmware_toolbar_keeps_actions_inside_the_panel(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn native_firmware_without_soc_can_be_extracted_but_cannot_auto_flash(
-    cx: &mut TestAppContext,
-) {
+async fn native_firmware_without_soc_needs_no_confirmation(cx: &mut TestAppContext) {
     let folder = tempfile::tempdir().unwrap();
     let path = folder.path().join("offline.img");
     let mut mbr = vec![0u8; 16384];
@@ -324,19 +322,14 @@ async fn native_firmware_without_soc_can_be_extracted_but_cannot_auto_flash(
     in_frame(cx, handle, |window, cx| {
         assert!(window.try_find("flashing-native-burn").is_none());
         assert_eq!(window.find("flashing-phase").label(), Some("待开始"));
-        assert!(
-            window
-                .find("flashing-compatibility")
-                .label()
-                .unwrap()
-                .contains("无法从固件设备树识别 SoC")
-        );
+        assert_eq!(window.find("flashing-auto-flash").checked(), Some(true));
+        assert!(window.try_find("flashing-compatibility").is_none());
         assert!(window.try_find("flashing-confirm-unknown-soc").is_none());
         assert!(window.try_find("flashing-export-batch-csv").is_none());
         window.click("flashing-auto-flash", cx);
     });
     in_frame(cx, handle, |window, cx| {
-        assert!(!enabled(&window.find("flashing-confirm-unknown-soc")));
+        assert!(window.try_find("flashing-confirm-unknown-soc").is_none());
         assert!(!enabled(&window.find("flashing-native-start")));
         window.click("flashing-native-extract", cx);
     });
@@ -455,6 +448,41 @@ fn closing_the_flashing_tab_removes_it(cx: &mut TestAppContext) {
     cx.run_until_parked();
     in_frame(cx, handle, |window, _cx| {
         assert!(window.try_find("flashing").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn missing_recent_firmware_is_removed_with_a_warning(cx: &mut TestAppContext) {
+    init_app(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let missing = folder.path().join("deleted.img");
+    let (handle, workspace) = open_workspace(cx);
+    enable_flashing(cx, &workspace);
+    let settings = workspace.read_with(cx, |workspace, _| workspace.settings().clone());
+    settings.update(cx, |store, cx| {
+        store.update(
+            |settings| settings.flashing_recent_firmwares = vec![missing.clone()],
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenFlashing), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("flashing-recent").visible());
+        window.dispatch_action(
+            Box::new(shellrs::app::FlashingAction(
+                shellrs::flashing::FlashingCommand::SelectFirmwarePath(missing),
+            )),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+        assert!(window.try_find("flashing-recent").is_none());
+        let saved = settings.read(cx).settings();
+        assert!(saved.flashing_recent_firmwares.is_empty());
+        assert!(saved.flashing_firmware_path.is_none());
     });
 }
 

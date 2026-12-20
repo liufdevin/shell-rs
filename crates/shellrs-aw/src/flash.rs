@@ -65,8 +65,6 @@ pub struct Options {
     pub mode: Mode,
     pub verify: bool,
     pub post_action: PostAction,
-    /// Explicit manual confirmation for this attempt only. Never permits a mismatch.
-    pub allow_unknown_soc: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,7 +95,6 @@ impl Default for Options {
             mode: Mode::KeepData,
             verify: true,
             post_action: PostAction::Reboot,
-            allow_unknown_soc: false,
         }
     }
 }
@@ -492,8 +489,7 @@ pub(crate) fn run_with_wire(
         }
         total = total.saturating_add(part.transfer_bytes);
     }
-    check_cancel(cancel)?;
-    enter_fes(wire, firmware, options.allow_unknown_soc, cancel, emit)?;
+    enter_fes(wire, firmware, cancel, emit)?;
     emit(Event::Stage(Stage::Query));
     let storage = query_u32(wire, FES_QUERY_STORAGE, 4)?;
     let secure = query_u32(wire, FES_QUERY_SECURE, 4)?;
@@ -635,35 +631,15 @@ pub(crate) fn run_with_wire(
     Ok(())
 }
 
-// The same open wire supplies the identity and receives the first write.
-// FES can return a generic U-Boot platform constant, not the BROM identity.
 fn enter_fes(
     wire: &mut dyn Wire,
     firmware: &Firmware,
-    allow_unknown_soc: bool,
     cancel: &AtomicBool,
     emit: &mut dyn FnMut(Event),
 ) -> Result<(), String> {
     check_cancel(cancel)?;
     let port = wire.port().clone();
     let mode = wire.mode()?;
-    let target = firmware.soc_id()?;
-    let device = wire.fel_soc_id();
-    let allowed = target
-        .zip(device)
-        .map_or(allow_unknown_soc, |(a, b)| a == b);
-    emit(Event::Compatibility {
-        firmware: target,
-        device,
-        allowed,
-    });
-    if !allowed {
-        return Err(match (target, device) {
-            (Some(a), Some(b)) => format!("firmware SoC 0x{a:04x} differs from FEL SoC 0x{b:04x}"),
-            _ => "SoC compatibility unknown, manual confirmation required".into(),
-        });
-    }
-    check_cancel(cancel)?;
     if mode == 1 {
         emit(Event::Stage(Stage::DramInit));
         init_dram(wire, firmware, cancel)?;
@@ -694,7 +670,23 @@ fn run_raw_with_wire(
     let raw_size = raw_image.size();
     let raw_sectors = raw_size.div_ceil(512);
 
-    enter_fes(wire, boot_firmware, options.allow_unknown_soc, cancel, emit)?;
+    let target = boot_firmware.soc_id()?;
+    let device = wire.fel_soc_id();
+    let allowed = target
+        .zip(device)
+        .map_or(options.allow_unknown_soc, |(a, b)| a == b);
+    emit(Event::Compatibility {
+        firmware: target,
+        device,
+        allowed,
+    });
+    if !allowed {
+        return Err(match (target, device) {
+            (Some(a), Some(b)) => format!("firmware SoC 0x{a:04x} differs from FEL SoC 0x{b:04x}"),
+            _ => "SoC compatibility unknown, manual confirmation required".into(),
+        });
+    }
+    enter_fes(wire, boot_firmware, cancel, emit)?;
     emit(Event::Stage(Stage::Query));
     let storage = query_u32(wire, FES_QUERY_STORAGE, 4)?;
     let secure = query_u32(wire, FES_QUERY_SECURE, 4)?;
@@ -1762,54 +1754,46 @@ mod tests {
     }
 
     #[test]
-    fn compatibility_guards_fel_and_fes_before_boot_or_storage_writes() {
+    fn only_raw_flashing_checks_the_boot_firmware_soc() {
         let cancel = AtomicBool::new(false);
         let mut device = mock(false);
         device.mode = 1;
-        let (_file, other) = build_firmware_image(&[(
+        let (_file, firmware) = build_firmware_image(&[(
             "dtb.fex",
             "",
             "",
             crate::platform::test_dtb(b"allwinner,sun50i-h616\0"),
         )]);
         let mut events = Vec::new();
-        for confirmed in [false, true] {
-            let err = enter_fes(&mut device, &other, confirmed, &cancel, &mut |event| {
-                events.push(event)
-            })
-            .unwrap_err();
-            assert!(err.contains("0x1823") && err.contains("0x1855"));
-            assert_eq!(
-                events.pop(),
-                Some(Event::Compatibility {
-                    firmware: Some(0x1823),
-                    device: Some(0x1855),
-                    allowed: false
-                })
-            );
-            assert!(events.is_empty());
-        }
-        let (_file, matching) = build_firmware_image(&[(
-            "dtb.fex",
-            "",
-            "",
-            crate::platform::test_dtb(b"allwinner,sun50i-a133\0"),
-        )]);
-        let err = enter_fes(&mut device, &matching, false, &cancel, &mut |event| {
+        let err = enter_fes(&mut device, &firmware, &cancel, &mut |event| {
             events.push(event)
         })
         .unwrap_err();
         assert!(err.contains("no FES image"));
-        assert!(events.contains(&Event::Stage(Stage::DramInit)));
-        let (_file, unknown) = firmware_file();
-        device.mode = 2;
+        assert_eq!(events, [Event::Stage(Stage::DramInit)]);
         let disk = tempfile::NamedTempFile::new().unwrap().into_temp_path();
         std::fs::write(&disk, [0; 512]).unwrap();
         let raw = RawImage::open(&disk).unwrap();
+        for allow_unknown_soc in [false, true] {
+            let err = run_raw_with_wire(
+                &mut device,
+                &firmware,
+                &raw,
+                &RawOptions {
+                    allow_unknown_soc,
+                    ..Default::default()
+                },
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(err.contains("0x1823") && err.contains("0x1855"));
+        }
+        device.mode = 2;
         assert!(
             run_raw_with_wire(
                 &mut device,
-                &matching,
+                &firmware,
                 &raw,
                 &RawOptions::default(),
                 &cancel,
@@ -1818,17 +1802,7 @@ mod tests {
             .unwrap_err()
             .contains("unknown")
         );
-        let options = Options {
-            mode: Mode::Selected(vec!["boot".into()]),
-            ..Default::default()
-        };
-        assert!(
-            run_with_wire(&mut device, &unknown, &options, &cancel, &mut |_| {})
-                .unwrap_err()
-                .contains("unknown")
-        );
         assert!(device.written.lock().unwrap().is_empty());
-        assert!(enter_fes(&mut device, &unknown, true, &cancel, &mut |_| {}).is_ok());
     }
 
     #[test]
@@ -1841,7 +1815,6 @@ mod tests {
             &mut mock,
             &fw,
             &Options {
-                allow_unknown_soc: true,
                 mode: Mode::Selected(vec!["boot".into()]),
                 verify: true,
                 post_action: PostAction::Reboot,
@@ -1929,7 +1902,6 @@ mod tests {
             &mut device,
             &fw,
             &Options {
-                allow_unknown_soc: true,
                 mode: Mode::KeepData,
                 verify: true,
                 post_action: PostAction::Reboot,
@@ -1987,7 +1959,6 @@ mod tests {
             &mut device,
             &fw,
             &Options {
-                allow_unknown_soc: true,
                 mode: Mode::Selected(vec!["rootfs".into()]),
                 verify: true,
                 post_action: PostAction::Reboot,
@@ -2090,7 +2061,6 @@ mod tests {
                 &mut device,
                 &firmware,
                 &Options {
-                    allow_unknown_soc: true,
                     mode,
                     ..Options::default()
                 },
@@ -2110,7 +2080,6 @@ mod tests {
             &mut mock,
             &fw,
             &Options {
-                allow_unknown_soc: true,
                 mode: Mode::Selected(vec!["boot".into()]),
                 verify: true,
                 post_action: PostAction::Reboot,
@@ -2141,7 +2110,6 @@ mod tests {
             ports.clone(),
             &fw,
             &Options {
-                allow_unknown_soc: true,
                 mode: Mode::Selected(vec!["boot".into()]),
                 verify: true,
                 post_action: PostAction::Reboot,
@@ -2449,7 +2417,6 @@ mod tests {
             }],
             &fw,
             &Options {
-                allow_unknown_soc: true,
                 mode: Mode::Selected(vec!["boot1".into()]),
                 verify: true,
                 post_action: PostAction::KeepInFes,

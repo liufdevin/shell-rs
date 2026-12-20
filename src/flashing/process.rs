@@ -89,7 +89,7 @@ pub(super) fn inspect_firmware(firmware: &Path) -> (Run, Receiver<Result<Firmwar
         let checked = Arc::new(OnceLock::new());
         let mut loading = None;
         let result =
-            shellrs_aw::FirmwareSnapshot::inspect_with_preview(&firmware, &stop, |image, soc| {
+            shellrs_aw::FirmwareSnapshot::inspect_with_preview(&firmware, &stop, |image| {
                 let partitions = native_partitions(image)?;
                 let image = loading.insert(Arc::new(image.clone()));
                 sender
@@ -97,7 +97,6 @@ pub(super) fn inspect_firmware(firmware: &Path) -> (Run, Receiver<Result<Firmwar
                         partitions,
                         encrypted: image.is_encrypted(),
                         snapshot: Some(FirmwareCheck {
-                            soc,
                             loading: Arc::downgrade(image),
                             checked: checked.clone(),
                             finished: finished.clone(),
@@ -156,17 +155,12 @@ fn native_partitions(image: &shellrs_aw::Firmware) -> Result<Vec<FirmwarePartiti
 
 #[derive(Clone)]
 pub(super) struct FirmwareCheck {
-    soc: Option<u16>,
     loading: Weak<shellrs_aw::Firmware>,
     checked: Arc<OnceLock<Result<shellrs_aw::FirmwareSnapshot, String>>>,
     finished: Arc<AtomicBool>,
 }
 
 impl FirmwareCheck {
-    pub fn soc_id(&self) -> Option<u16> {
-        self.soc
-    }
-
     pub fn sha256(&self) -> Option<&str> {
         self.checked
             .get()?
