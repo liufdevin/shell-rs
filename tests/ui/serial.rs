@@ -456,9 +456,7 @@ async fn a_serial_host_is_made_from_its_device_and_line(cx: &mut TestAppContext)
 }
 
 #[gpui_kit::test]
-async fn an_open_serial_terminal_keeps_its_line_and_a_new_one_takes_the_new_rate(
-    cx: &mut TestAppContext,
-) {
+async fn an_open_serial_terminal_reconnects_with_the_latest_rate(cx: &mut TestAppContext) {
     let (store, id) = serial_store();
     let serial = fake_serial_terminals();
     let (handle, workspace) = open_workspace_with_terminals(
@@ -495,7 +493,7 @@ async fn an_open_serial_terminal_keeps_its_line_and_a_new_one_takes_the_new_rate
     cx.run_until_parked();
     assert_eq!(serial.lines().len(), 1, "the open line stays as it is");
 
-    // Reconnecting opens the line the tab first did; a new tab, the new one.
+    // Reconnecting applies the saved line, while a new tab also uses it.
     in_frame(cx, handle, |window, cx| {
         window.click(("reconnect", 1_u64), cx)
     });
@@ -503,10 +501,7 @@ async fn an_open_serial_terminal_keeps_its_line_and_a_new_one_takes_the_new_rate
         serial.lines().len() == 2
     })
     .await;
-    assert_eq!(
-        serial.lines()[1].settings.baud,
-        SerialSettings::default().baud
-    );
+    assert_eq!(serial.lines()[1].settings.baud, 57600);
     in_frame(cx, handle, |window, cx| {
         window.dispatch_action(Box::new(ConnectHost(id)), cx)
     });
@@ -919,11 +914,12 @@ async fn serial_reconnects_after_the_configured_delay_and_manual_disconnect_stop
 ) {
     let (store, id) = serial_store();
     let line = Arc::new(FakeTerminalFactory::exit_first());
+    let serial = Arc::new(FixedSerialTerminalTransportProvider::new(line.clone()));
     let (handle, workspace) = open_workspace_with_terminals(
         cx,
         store,
         Arc::new(FakeTerminalFactory::default()),
-        Arc::new(FixedSerialTerminalTransportProvider::new(line.clone())),
+        serial.clone(),
     );
     connection_settings(&workspace, cx, |settings| {
         settings.auto_reconnect = true;
@@ -937,6 +933,16 @@ async fn serial_reconnects_after_the_configured_delay_and_manual_disconnect_stop
     })
     .await;
     assert_eq!(line.starts(), 1);
+    connection_settings(&workspace, cx, |draft| {
+        if let Protocol::Serial(settings) = &mut draft.protocol {
+            settings.baud = 57600;
+        }
+    });
+    assert_eq!(
+        serial.lines().len(),
+        1,
+        "editing does not reopen the active line"
+    );
     cx.executor().advance_clock(Duration::from_secs(2));
     cx.run_until_parked();
     assert_eq!(line.starts(), 1);
@@ -959,6 +965,14 @@ async fn serial_reconnects_after_the_configured_delay_and_manual_disconnect_stop
         cx.update(|cx| serial_text(&workspace, id, cx))
             .contains("run:1$ alpha.txt 会议纪要.md")
     );
+    assert_eq!(serial.lines()[1].settings.baud, 57600);
+    cx.update(|cx| {
+        let panel = workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .unwrap();
+        assert_eq!(panel.read(cx).host().protocol.serial().unwrap().baud, 57600);
+    });
     assert!(line.written_text().is_empty());
     in_frame(cx, handle, |window, cx| {
         window.dispatch_action(Box::new(DisconnectTerminal(RemoteTerminalId(1))), cx)

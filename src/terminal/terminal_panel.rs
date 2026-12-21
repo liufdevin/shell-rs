@@ -70,11 +70,10 @@ pub struct TerminalPanel {
     terminal: Entity<TerminalView>,
     presentation: TerminalPresentation,
     transports: HostTerminalTransports,
-    /// The host as it was when the tab opened: what the tab shows, what
-    /// it offers (only SSH has SFTP, only a serial port no address to copy)
-    /// and what it connects with, every reconnection included. Editing or
-    /// deleting the host leaves it alone: connecting the host anew takes
-    /// the new settings, while duplicating a tab copies its snapshot.
+    /// The host as it was when the tab opened. Serial tabs refresh it from
+    /// the store when a manual or automatic reconnect starts; a connected
+    /// line stays unchanged while the host is edited. Duplicating a tab
+    /// copies this snapshot.
     /// Only the system this tab's own connections find is written in.
     host: Host,
     connection: HostConnection,
@@ -223,6 +222,20 @@ impl TerminalPanel {
             terminal.take_dropped_files();
             terminal
         });
+        if protocol == ProtocolKind::Serial {
+            let resolver_store = store.clone();
+            let resolver_transports = transports.clone();
+            terminal.update(cx, |terminal, cx| {
+                terminal.set_reconnect_factory(
+                    move |cx| {
+                        let store = resolver_store.read(cx);
+                        let host = store.host(host_id).filter(|host| host.is_serial())?;
+                        Some(resolver_transports.factory_for(&store.connection_of(host)))
+                    },
+                    cx,
+                );
+            });
+        }
         let hex_input = cx.new(|cx| InputState::new(window, cx).placeholder("00 FF 0D 0A"));
         let presentation = terminal.read(cx).presentation(cx);
         let subscriptions = vec![
@@ -270,6 +283,7 @@ impl TerminalPanel {
                         cx.emit(TerminalPanelEvent::Input(this.id, input.clone()));
                     }
                     TerminalEvent::Started => {
+                        this.refresh_serial_connection_from_store(cx);
                         if let Some(command) = this
                             .initial_directory
                             .take()
@@ -451,9 +465,31 @@ impl TerminalPanel {
         self.terminal.read(cx).status(cx)
     }
 
-    /// Connect again as the tab first did. What the terminal showed stays above
-    /// the new connection's output (issue #162).
+    fn refresh_serial_connection_from_store(&mut self, cx: &App) {
+        if !self.host.is_serial() {
+            return;
+        }
+        let refreshed = {
+            let store = self.store.read(cx);
+            store.host(self.host_id).and_then(|host| {
+                host.is_serial()
+                    .then(|| (host.clone(), store.connection_of(host)))
+            })
+        };
+        if let Some((host, connection)) = refreshed {
+            self.host = host;
+            self.connection = connection;
+        }
+    }
+
+    /// Reconnect using the latest compatible host settings. What the terminal
+    /// showed stays above the new connection's output (issue #162).
     pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.refresh_serial_connection_from_store(cx);
+        self.reconnect_with_current_connection(window, cx);
+    }
+
+    fn reconnect_with_current_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.revoke_serial_debug(cx);
         let factory = self.transports.factory_for(&self.connection);
         self.terminal.update(cx, |terminal, cx| {
@@ -472,11 +508,12 @@ impl TerminalPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.refresh_serial_connection_from_store(cx);
         if let HostConnection::Ssh(login) = &mut self.connection {
             login.legacy_algorithms = true;
             self.host.legacy_algorithms = true;
         }
-        self.reconnect(window, cx);
+        self.reconnect_with_current_connection(window, cx);
     }
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {

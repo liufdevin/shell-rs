@@ -993,6 +993,15 @@ impl TerminalView {
             .update(cx, |engine, cx| engine.reconnect_with_factory(factory, cx));
     }
 
+    pub(super) fn set_reconnect_factory(
+        &mut self,
+        resolve: impl Fn(&App) -> Option<SharedTerminalTransportFactory> + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        self.engine
+            .update(cx, |engine, _| engine.set_reconnect_factory(resolve));
+    }
+
     pub fn reply_to_prompt(&self, request_id: u64, reply: ConnectionPromptReply, cx: &App) {
         self.engine.read(cx).reply_to_prompt(request_id, reply);
     }

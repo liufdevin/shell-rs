@@ -21,7 +21,7 @@ use alacritty_terminal::vte::ansi::{
     Color, CursorShape, CursorStyle, Processor, Rgb, Timeout as _,
 };
 use futures::future::{Either, select};
-use gpui_kit::SharedString;
+use gpui_kit::{App, SharedString};
 use smol_str::SmolStr;
 
 use crate::connection::{ConnectionPrompt, ConnectionPromptReply, Latency};
@@ -54,6 +54,7 @@ use super::{
 };
 
 pub type AlacrittyTerm = Term<TerminalEventProxy>;
+type ReconnectFactory = Arc<dyn Fn(&App) -> Option<SharedTerminalTransportFactory>>;
 
 const AI_CITATION_PATTERN: &str = r"\x{e200}cite\x{e202}turn[0-9]+(?:view|search)[0-9]+(?:\x{e202}turn[0-9]+(?:view|search)[0-9]+)*\x{e201}";
 
@@ -233,6 +234,7 @@ pub struct TerminalEngine {
     reconnect_allowed: bool,
     reconnect_task: Option<gpui_kit::Task<()>>,
     reconnect_settings: TerminalConnectionSettings,
+    reconnect_factory: Option<ReconnectFactory>,
 }
 
 struct ResizeFrame {
@@ -690,6 +692,7 @@ impl TerminalEngine {
             reconnect_allowed: true,
             reconnect_task: None,
             reconnect_settings: reconnect,
+            reconnect_factory: None,
         };
         this.event_task = Some(Self::listen(
             event_receiver,
@@ -924,6 +927,13 @@ impl TerminalEngine {
                         TerminalLifecycle::Exited { .. } | TerminalLifecycle::Failed(_)
                     )
                 {
+                    if let Some(factory) = this
+                        .reconnect_factory
+                        .as_ref()
+                        .and_then(|resolve| resolve(cx))
+                    {
+                        this.factory = factory;
+                    }
                     this.start_again(true, cx);
                 }
             })
@@ -942,6 +952,13 @@ impl TerminalEngine {
             self.schedule_reconnect(cx);
             cx.notify();
         }
+    }
+
+    pub(super) fn set_reconnect_factory(
+        &mut self,
+        resolve: impl Fn(&App) -> Option<SharedTerminalTransportFactory> + 'static,
+    ) {
+        self.reconnect_factory = Some(Arc::new(resolve));
     }
 
     pub(super) fn set_recording(&self, recording: Recording) {
