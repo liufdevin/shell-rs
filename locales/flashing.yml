@@ -101,6 +101,9 @@ flashing.batch.csv:
 flashing.batch.json:
   zh-CN: 导出本批 JSON…
   en: Export batch as JSON…
+flashing.batch.clear_history:
+  zh-CN: 清空历史记录
+  en: Clear history
 flashing.batch.saved:
   zh-CN: 本批烧录结果已保存到 %{path}。
   en: Batch results saved to %{path}.
@@ -320,6 +323,9 @@ flashing.phase.ready:
 flashing.hint.reading:
   zh-CN: 正在读取 IMG 分区，不会触发烧录
   en: Reading IMG partitions without flashing
+flashing.hint.firmware_ready:
+  zh-CN: 固件就绪
+  en: Firmware ready
 flashing.last_elapsed:
   zh-CN: "上次耗时 %{time}"
   en: "Last flash %{time}"

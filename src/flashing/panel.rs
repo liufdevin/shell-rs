@@ -3016,6 +3016,9 @@ impl FlashingPanel {
         if self.native_auto_ready() {
             return t!("flashing.native.review");
         }
+        if self.phase == Phase::Ready && self.firmware_inspected && self.source.ready() {
+            return t!("flashing.hint.firmware_ready");
+        }
         if !self.auto_flash && self.phase == Phase::Ready {
             return t!("flashing.native.manual_hint");
         }
@@ -4306,6 +4309,9 @@ impl FlashingPanel {
                     )
                     .child(
                         div()
+                            .id("flashing-phase-hint")
+                            .test_support()
+                            .aria_label(self.phase_hint())
                             .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(self.phase_hint()),
@@ -4488,6 +4494,11 @@ impl FlashingPanel {
                                                 "flashing-device-{device}"
                                             )))
                                             .xsmall()
+                                            .loading(
+                                                !state.finished
+                                                    && state.percent == 0
+                                                    && state.written_bytes == 0,
+                                            )
                                             .value(f32::from(state.percent))
                                             .color(
                                                 if state.finished && !state.success {
@@ -4610,6 +4621,13 @@ impl FlashingPanel {
 
     fn result_summary(&self, cx: &App) -> impl IntoElement {
         let now = Instant::now();
+        let has_history = !self
+            .settings
+            .read(cx)
+            .settings()
+            .flashing_history
+            .records
+            .is_empty();
         let finished: Vec<&DeviceProgress> = self
             .progress
             .devices()
@@ -4734,7 +4752,20 @@ impl FlashingPanel {
                             )
                             .small()
                             .ghost(),
-                        ),
+                        )
+                        .when(has_history, |actions| {
+                            actions.child(
+                                self.command_button(
+                                    "flashing-clear-history",
+                                    t!("flashing.batch.clear_history"),
+                                    FlashingCommand::ClearFlashHistory,
+                                    false,
+                                )
+                                .small()
+                                .ghost()
+                                .icon(CatalogIcon::Trash),
+                            )
+                        }),
                 )
             })
             .when(self.session_stats.batches > 0, |summary| {
@@ -7224,6 +7255,177 @@ mod tests {
             assert!(metrics.contains("30.0 MB / 100.0 MB"), "{metrics}");
             assert!(metrics.contains("MB/s"), "{metrics}");
             assert!(metrics.contains("约剩"), "{metrics}");
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn preparation_is_indeterminate_and_completed_firmware_shows_ready(cx: &mut TestAppContext) {
+        use super::ParsedLine;
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{px, size};
+
+        crate::i18n::isolate_thread();
+        crate::i18n::set_locale("zh-CN");
+        cx.update(crate::init);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("board.img");
+        std::fs::write(&path, b"fixture").unwrap();
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(
+                cx.focus_handle(),
+                settings,
+                crate::flashing::disabled_scanner(),
+                false,
+                cx,
+            )
+        });
+        let now = Instant::now();
+        panel.update(cx, |panel, cx| {
+            panel.update_source(super::source::observe(&path), now);
+            panel.firmware = Some(path);
+            panel.firmware_inspected = true;
+            panel.phase = Phase::Burning;
+            panel.progress.start_device(1, now);
+            cx.notify();
+        });
+        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+            Root::new(panel.clone(), window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("flashing-progress-value").label(),
+                Some("准备写入…")
+            );
+            assert_eq!(window.find("flashing-phase").label(), Some("正在烧录"));
+        })
+        .unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.progress.apply_at(
+                ParsedLine::DeviceFinished {
+                    device: 1,
+                    success: true,
+                },
+                now + Duration::from_secs(1),
+            );
+            panel.phase = Phase::Ready;
+            assert_eq!(panel.phase_hint(), "固件就绪");
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find("flashing-progress-value").label(), Some("100%"));
+            assert_eq!(window.find("flashing-phase").label(), Some("待开始"));
+            assert_eq!(window.find("flashing-phase-hint").label(), Some("固件就绪"));
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn completed_success_batch_can_export_and_clear_history(cx: &mut TestAppContext) {
+        use super::{BurnImage, FlashMode, FlashingCommand, NativeWork, ParsedLine};
+        use gpui_kit::component::Root;
+        use gpui_kit::test::TestWindowExt as _;
+        use gpui_kit::{px, size};
+
+        crate::i18n::isolate_thread();
+        crate::i18n::set_locale("zh-CN");
+        cx.update(crate::init);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("board.img");
+        std::fs::write(&path, b"fixture").unwrap();
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(
+                cx.focus_handle(),
+                settings.clone(),
+                crate::flashing::disabled_scanner(),
+                false,
+                cx,
+            )
+        });
+        let now = Instant::now();
+        panel.update(cx, |panel, cx| {
+            panel.update_source(super::source::observe(&path), now);
+            panel.firmware = Some(path.clone());
+            panel.firmware_inspected = true;
+            panel.phase = Phase::Ready;
+            panel.begin_attempt(now);
+            panel.progress.start_device(1, now);
+            panel.progress.apply_at(
+                ParsedLine::DeviceFinished {
+                    device: 1,
+                    success: true,
+                },
+                now + Duration::from_secs(1),
+            );
+            panel.finish_burn(
+                Some(NativeWork::Burn {
+                    revision: panel.source.revision().unwrap().clone(),
+                    targets: vec![(
+                        shellrs_aw::Port {
+                            bus: 0,
+                            path: b"port-1".to_vec(),
+                        },
+                        "board".into(),
+                    )],
+                    image: BurnImage::Firmware(shellrs_aw::Options::default()),
+                    fingerprint: "f".repeat(64),
+                    mode: FlashMode::KeepData,
+                    numbers: vec![1],
+                    retrying: false,
+                }),
+                &Ok(()),
+                false,
+                now + Duration::from_secs(1),
+                cx,
+            );
+            assert_eq!(
+                settings.read(cx).settings().flashing_history.records.len(),
+                1
+            );
+            cx.notify();
+        });
+        let handle = cx.open_window(size(px(1280.), px(800.)), |window, cx| {
+            Root::new(panel.clone(), window, cx)
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("flashing-export-batch-csv").label(),
+                Some("导出本批 CSV…")
+            );
+            assert_eq!(
+                window.find("flashing-export-batch-json").label(),
+                Some("导出本批 JSON…")
+            );
+            assert_eq!(
+                window.find("flashing-clear-history").label(),
+                Some("清空历史记录")
+            );
+        })
+        .unwrap();
+        panel.update(cx, |panel, cx| {
+            panel.command(FlashingCommand::ClearFlashHistory, cx);
+            assert!(
+                settings
+                    .read(cx)
+                    .settings()
+                    .flashing_history
+                    .records
+                    .is_empty()
+            );
+            assert_eq!(panel.batch_rows.len(), 1);
+            cx.notify();
+        });
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(window.try_find("flashing-clear-history").is_none());
+            assert!(window.try_find("flashing-export-batch-csv").is_some());
+            assert!(window.try_find("flashing-export-batch-json").is_some());
         })
         .unwrap();
     }

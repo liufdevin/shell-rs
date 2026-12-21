@@ -77,12 +77,15 @@ impl BoardInfo {
         let network = identity
             .split_once("@@model\n")
             .map_or(identity, |(prefix, _)| prefix);
+        let addresses = network_candidates(network).1;
         Self {
             identity: BoardIdentity::parse(network),
-            address: network_candidates(network)
-                .1
-                .first()
-                .map(ToString::to_string),
+            address: addresses
+                .iter()
+                .copied()
+                .find(|address| address.is_ipv4())
+                .or_else(|| addresses.first().copied())
+                .map(|address| address.to_string()),
             directory,
             description,
         }
@@ -511,7 +514,9 @@ impl Workspace {
                         && this.cached_board_route(id, view.read(cx), cx) == Some(explorer)
                         && this.serial_boards[&id].info.same_boot(&info)
                     {
-                        this.serial_boards.get_mut(&id).unwrap().info.directory = info.directory;
+                        let board = this.serial_boards.get_mut(&id).unwrap();
+                        board.info.directory = info.directory;
+                        board.info.address = info.address;
                         this.finish_board_drop(id, explorer, window, cx);
                     } else if this.board_drop_valid(id, &token, cx) {
                         this.abort_board_drop(id, &token, window, cx);
@@ -990,12 +995,14 @@ impl Workspace {
                         cx.notify();
                         return;
                     }
-                    let changed =
-                        board.info.directory != info.directory || board.last_revision.is_none();
+                    let changed = board.info.directory != info.directory
+                        || board.info.address != info.address
+                        || board.last_revision.is_none();
                     if full {
                         board.info = info;
                     } else {
                         board.info.directory = info.directory;
+                        board.info.address = info.address;
                     }
                     board.last_revision = Some(revision);
                     board.next_check = Some(Instant::now() + Duration::from_secs(15));
@@ -1223,6 +1230,20 @@ mod tests {
                     .is_none()
             );
         }
+    }
+
+    #[test]
+    fn a_board_address_update_keeps_the_same_boot_identity() {
+        let read = |address: &str| {
+            BoardInfo::read(&format!(
+                "@@boot_id\n{BOOT}\n@@addresses\n2: eth0 inet {address}/24 brd 192.168.1.255 scope global eth0\n@@shelllf_drop_dir\n/mnt/work\n@@end_dir\n"
+            ))
+        };
+        let before = read("192.168.1.151");
+        let after = read("192.168.1.215");
+        assert!(before.same_boot(&after));
+        assert_eq!(before.address.as_deref(), Some("192.168.1.151"));
+        assert_eq!(after.address.as_deref(), Some("192.168.1.215"));
     }
 
     #[test]

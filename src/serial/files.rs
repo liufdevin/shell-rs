@@ -165,16 +165,20 @@ pub const NETWORK_COMMAND: &str = concat!(
     "printf '\\n@@user\\n'; id -un; ",
     "printf '@@addresses\\n'; ip -o addr show scope global 2>/dev/null || hostname -I 2>/dev/null"
 );
+const BOARD_ADDRESS_COMMAND: &str =
+    "printf '@@addresses\\n'; ip -o addr show scope global 2>/dev/null || hostname -I 2>/dev/null";
 
 /// Always sample the working directory in the serial shell's own context.
-/// A warm file connection only needs the boot guard and current directory.
+/// A warm connection checks the boot identity, current directory and board addresses.
 pub(crate) fn board_command(full: bool) -> String {
     let mut command = if full {
         format!(
             r#"{NETWORK_COMMAND}; printf '\n@@model\n'; tr -d '\000' 2>/dev/null </proc/device-tree/model || getprop ro.product.model 2>/dev/null; printf '\n@@chip\n'; tr '\000' '\n' 2>/dev/null </proc/device-tree/compatible | tail -n 1; printf '\n@@os\n'; sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null; uname -sr"#
         )
     } else {
-        "printf '@@boot_id\\n'; cat /proc/sys/kernel/random/boot_id 2>/dev/null".to_owned()
+        format!(
+            "printf '@@boot_id\\n'; cat /proc/sys/kernel/random/boot_id 2>/dev/null; {BOARD_ADDRESS_COMMAND}"
+        )
     };
     command.push_str("; printf '\\n@@shelllf_drop_dir\\n'; pwd -P; printf '@@end_dir\\n'");
     command
@@ -335,6 +339,15 @@ mod tests {
         assert_eq!(user, "ubuntu");
         assert_eq!(addresses, ["192.168.1.2".parse::<IpAddr>().unwrap()]);
         assert!(network_candidates("login: ").1.is_empty());
+    }
+
+    #[test]
+    fn fast_board_probe_includes_current_network_addresses() {
+        let command = board_command(false);
+        assert!(command.contains("@@addresses"));
+        assert!(command.contains("@@boot_id"));
+        assert!(command.contains("@@shelllf_drop_dir"));
+        assert_eq!(command.matches("@@shelllf_drop_dir").count(), 1);
     }
 
     #[test]

@@ -518,6 +518,13 @@ impl FlashProgress {
         if self.devices.is_empty() {
             return None;
         }
+        if self
+            .devices
+            .values()
+            .all(|device| !device.finished && device.percent == 0 && device.written_bytes == 0)
+        {
+            return None;
+        }
         let total: u32 = self
             .devices
             .values()
@@ -711,6 +718,19 @@ mod tests {
             progress.apply(ParsedLine::Progress { device, percent });
         }
         assert_eq!(progress.overall_percent(), Some(40));
+    }
+
+    #[test]
+    fn preparation_progress_is_indeterminate_before_first_write() {
+        let mut progress = FlashProgress::default();
+        progress.start_device(1, Instant::now());
+        assert_eq!(progress.overall_percent(), None);
+        progress.apply(ParsedLine::ProgressBytes {
+            device: 1,
+            written: 1,
+            total: 1000,
+        });
+        assert_eq!(progress.overall_percent(), Some(0));
     }
 
     #[test]

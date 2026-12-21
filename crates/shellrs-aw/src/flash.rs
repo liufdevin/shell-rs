@@ -452,13 +452,15 @@ pub(crate) fn run_with_wire(
     if selected.is_empty() && !write_boot {
         return Err("no partition selected".into());
     }
-    let mut plan: Vec<String> = selected.iter().map(|part| part.name.clone()).collect();
-    if write_boot1 {
-        plan.push("boot1".into());
-    }
+    let mut plan =
+        Vec::with_capacity(selected.len() + usize::from(write_boot0) + usize::from(write_boot1));
     if write_boot0 {
         plan.push("boot0".into());
     }
+    if write_boot1 {
+        plan.push("boot1".into());
+    }
+    plan.extend(selected.iter().map(|part| part.name.clone()));
     emit(Event::PartitionPlan(plan));
     let mbr = firmware.mbr()?;
     if !mbr.len().is_multiple_of(16384) || mbr.len() > 65536 {
@@ -550,23 +552,47 @@ pub(crate) fn run_with_wire(
     }
     check_cancel(cancel)?;
     let mut written = 0u64;
+    if preserve_layout && !selected.is_empty() {
+        if !supports_logical_fes_up(storage) {
+            return Err(format!(
+                "live partition layout verification is not supported on {} storage",
+                storage_name(storage)
+            ));
+        }
+        wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
+        let validation = (|| -> Result<(), String> {
+            let mut args = [0u8; 12];
+            args[4..8].copy_from_slice(&16384u32.to_le_bytes());
+            args[8..].copy_from_slice(&(TAG_FLASH | 0x10000).to_le_bytes());
+            let live = wire.fes_query(0x0207, &args, 16384)?;
+            validate_live_mbr(&live, parts, &selected, is_keep_data)?;
+            Ok(())
+        })();
+        let close = wire.fes_query(FES_FLASH_SET_OFF, &[0u8; 4], 0);
+        validation?;
+        close?;
+    }
+    if write_boot {
+        emit(Event::Stage(Stage::WriteBoot));
+        for (tag, data) in boot_images {
+            if tag == TAG_BOOT1 {
+                emit(Event::Partition("boot1".into()));
+            } else if tag == TAG_BOOT0 {
+                emit(Event::Partition("boot0".into()));
+            }
+            let len = data.len() as u64;
+            write_tag(wire, &data, tag, cancel)?;
+            confirm_status(wire, tag, "boot image", 30, cancel)?;
+            written = written.saturating_add(len);
+            if total > 0 {
+                emit(Event::Progress { written, total });
+            }
+        }
+    }
     if !selected.is_empty() {
         emit(Event::Stage(Stage::WritePartitions));
         wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
         let result = (|| -> Result<(), String> {
-            if preserve_layout {
-                if !supports_logical_fes_up(storage) {
-                    return Err(format!(
-                        "live partition layout verification is not supported on {} storage",
-                        storage_name(storage)
-                    ));
-                }
-                let mut args = [0u8; 12];
-                args[4..8].copy_from_slice(&16384u32.to_le_bytes());
-                args[8..].copy_from_slice(&(TAG_FLASH | 0x10000).to_le_bytes());
-                let live = wire.fes_query(0x0207, &args, 16384)?;
-                validate_live_mbr(&live, parts, &selected, is_keep_data)?;
-            }
             for part in &selected {
                 check_cancel(cancel)?;
                 emit(Event::Partition(part.name.clone()));
@@ -597,23 +623,6 @@ pub(crate) fn run_with_wire(
         let close = wire.fes_query(FES_FLASH_SET_OFF, &[0u8; 4], 0);
         result?;
         close?;
-    }
-    if write_boot {
-        emit(Event::Stage(Stage::WriteBoot));
-        for (tag, data) in boot_images {
-            if tag == TAG_BOOT1 {
-                emit(Event::Partition("boot1".into()));
-            } else if tag == TAG_BOOT0 {
-                emit(Event::Partition("boot0".into()));
-            }
-            let len = data.len() as u64;
-            write_tag(wire, &data, tag, cancel)?;
-            confirm_status(wire, tag, "boot image", 30, cancel)?;
-            written = written.saturating_add(len);
-            if total > 0 {
-                emit(Event::Progress { written, total });
-            }
-        }
     }
     check_cancel(cancel)?;
     match options.post_action {
@@ -1531,6 +1540,12 @@ fn load_boot_images_filtered(
         images.push((TAG_BOOT0, boot0_data));
     }
 
+    images.sort_by_key(|(tag, _)| match *tag {
+        TAG_PREBOOT => 0,
+        TAG_BOOT0 => 1,
+        TAG_BOOT1 => 2,
+        _ => 3,
+    });
     Ok(images)
 }
 
@@ -1911,6 +1926,17 @@ mod tests {
         )
         .unwrap();
 
+        let mut plan = Vec::new();
+        let mut seen = Vec::new();
+        for event in events {
+            match event {
+                Event::PartitionPlan(names) => plan = names,
+                Event::Partition(name) => seen.push(name),
+                _ => {}
+            }
+        }
+        assert_eq!(plan, ["boot0", "boot1", "bootloader", "rootfs"]);
+        assert_eq!(seen, ["boot0", "boot1", "bootloader", "rootfs"]);
         let written = device.written.lock().unwrap();
         let flash_addrs: Vec<u32> = written
             .iter()
@@ -1919,9 +1945,12 @@ mod tests {
             .collect();
         // Both bootloader (sector 0) and ro rootfs (sector 16) were written; UDISK (sector 48) was skipped
         assert_eq!(flash_addrs, vec![0, 16]);
-        // Boot1 & Boot0 were updated in KeepData mode, while Erase and MBR were skipped
-        assert!(written.iter().any(|(tag, _, _)| *tag == TAG_BOOT1));
-        assert!(written.iter().any(|(tag, _, _)| *tag == TAG_BOOT0));
+        let tags: Vec<_> = written.iter().map(|(tag, _, _)| *tag).collect();
+        assert_eq!(
+            tags,
+            [TAG_BOOT0, TAG_BOOT1, TAG_FLASH, TAG_FLASH],
+            "boot0 and boot1 are written before logical partitions"
+        );
         assert!(
             !written
                 .iter()
@@ -2020,16 +2049,16 @@ mod tests {
         let toc = load_boot_images(&fw, STORAGE_SPINOR, BOOT_MODE_TOC).unwrap();
         assert_eq!(toc.len(), 3);
         assert_eq!(toc[0].0, TAG_PREBOOT);
-        assert_eq!(toc[1].1, b"toc1");
-        assert_eq!(toc[2].1, b"toc0");
+        assert_eq!(toc[1].1, b"toc0");
+        assert_eq!(toc[2].1, b"toc1");
 
         let pkg_nor = load_boot_images(&fw, STORAGE_SPINOR, BOOT_MODE_PKG).unwrap();
-        assert_eq!(pkg_nor[0].1, b"pkgnor");
-        assert_eq!(pkg_nor[1].1, b"bnor");
+        assert_eq!(pkg_nor[0].1, b"bnor");
+        assert_eq!(pkg_nor[1].1, b"pkgnor");
 
         let nand = load_boot_images(&fw, STORAGE_NAND, BOOT_MODE_NORMAL).unwrap();
-        assert_eq!(nand[0].1, b"uboot");
-        assert_eq!(nand[1].1, b"bnand");
+        assert_eq!(nand[0].1, b"bnand");
+        assert_eq!(nand[1].1, b"uboot");
     }
 
     #[test]

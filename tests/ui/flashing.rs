@@ -322,6 +322,7 @@ async fn native_firmware_without_soc_needs_no_confirmation(cx: &mut TestAppConte
     in_frame(cx, handle, |window, cx| {
         assert!(window.try_find("flashing-native-burn").is_none());
         assert_eq!(window.find("flashing-phase").label(), Some("待开始"));
+        assert_eq!(window.find("flashing-phase-hint").label(), Some("固件就绪"));
         assert_eq!(window.find("flashing-auto-flash").checked(), Some(true));
         assert!(window.try_find("flashing-compatibility").is_none());
         assert!(window.try_find("flashing-confirm-unknown-soc").is_none());
