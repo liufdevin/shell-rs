@@ -3,7 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -31,8 +31,10 @@ const WRITE_PASSWORD_HASH: [u8; 32] = [
     0x9a, 0xa8, 0x75, 0x36, 0xbd, 0xbf, 0x0e, 0x98, 0x8c, 0x12, 0x85, 0x6f, 0xf4, 0x5e, 0x17, 0xf2,
 ];
 
-/// Unlocked once per application run after the write password is verified.
-static WRITE_UNLOCKED: AtomicBool = AtomicBool::new(false);
+const ENABLE_PASSWORD_HASH: [u8; 32] = [
+    0x4b, 0x33, 0x01, 0xd7, 0x8f, 0xa5, 0xee, 0xf2, 0x39, 0xec, 0xb6, 0x13, 0x64, 0x18, 0x34, 0xc9,
+    0xdb, 0x3f, 0xa2, 0x10, 0x0c, 0xba, 0xa4, 0x21, 0x10, 0xaf, 0x44, 0x91, 0x57, 0x51, 0x43, 0x08,
+];
 
 /// Common UART baud rates offered when probing over a serial console.
 pub const SERIAL_BAUD_RATES: &[u32] = &[115_200, 1_500_000, 921_600, 57_600, 9_600];
@@ -50,28 +52,53 @@ pub enum PlatformOrigin {
     ModelHint,
 }
 
-/// Whether key writing has been unlocked during this application session.
-pub fn is_write_unlocked() -> bool {
-    WRITE_UNLOCKED.load(Ordering::Acquire)
-}
+#[derive(Clone, Default)]
+pub(crate) struct KeyWriteAccess(Arc<AtomicU8>);
 
-/// Verify the write password in constant time and unlock writing for the rest
-/// of this application run when it matches.
-pub fn verify_and_unlock_write(password: &str) -> bool {
-    let mut hasher = Sha256::new();
-    hasher.update(WRITE_PASSWORD_SALT);
-    hasher.update(password.as_bytes());
-    let digest: [u8; 32] = hasher.finalize().into();
-    let matched = bool::from(digest.ct_eq(&WRITE_PASSWORD_HASH));
-    if matched {
-        WRITE_UNLOCKED.store(true, Ordering::Release);
+impl KeyWriteAccess {
+    const HIDDEN: u8 = 0;
+    const LOCKED: u8 = 1;
+    const UNLOCKED: u8 = 2;
+
+    pub(crate) fn enabled(&self) -> bool {
+        self.0.load(Ordering::Acquire) != Self::HIDDEN
     }
-    matched
+
+    pub(super) fn unlocked(&self) -> bool {
+        self.0.load(Ordering::Acquire) == Self::UNLOCKED
+    }
+
+    pub(super) fn enable(&self, password: &str) -> bool {
+        password_matches(
+            password,
+            b"shelllf-aw-key-enable-v1:",
+            &ENABLE_PASSWORD_HASH,
+        ) && self.transition(Self::HIDDEN, Self::LOCKED)
+    }
+
+    pub(super) fn unlock(&self, password: &str) -> bool {
+        password_matches(password, WRITE_PASSWORD_SALT, &WRITE_PASSWORD_HASH)
+            && self.transition(Self::LOCKED, Self::UNLOCKED)
+    }
+
+    fn transition(&self, from: u8, to: u8) -> bool {
+        self.0
+            .compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    pub(super) fn disable(&self) {
+        self.0.store(Self::HIDDEN, Ordering::Release);
+    }
 }
 
-#[cfg(test)]
-pub(crate) fn reset_write_unlock() {
-    WRITE_UNLOCKED.store(false, Ordering::Release);
+fn password_matches(password: &str, salt: &[u8], expected: &[u8; 32]) -> bool {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(salt)
+        .chain_update(password.as_bytes())
+        .finalize()
+        .into();
+    bool::from(digest.ct_eq(expected))
 }
 
 /// Connection channel used to reach a target board.
@@ -336,11 +363,15 @@ pub trait KeyService: Send + Sync {
 /// Production [`KeyService`] backed by real ADB, Serial, SSH, and HTTP.
 pub struct SystemKeyService {
     ssh_connector: Option<SshConnector>,
+    access: KeyWriteAccess,
 }
 
 impl SystemKeyService {
-    pub fn new(ssh_connector: Option<SshConnector>) -> Self {
-        Self { ssh_connector }
+    pub(crate) fn new(ssh_connector: Option<SshConnector>, access: KeyWriteAccess) -> Self {
+        Self {
+            ssh_connector,
+            access,
+        }
     }
 }
 
@@ -364,7 +395,7 @@ impl KeyService for SystemKeyService {
     }
 
     fn fetch_key(&self, platform: &str, uid: &str) -> Result<String, String> {
-        if !is_write_unlocked() {
+        if !self.access.unlocked() {
             return Err(crate::i18n::t!("flashing.key.unlock_required").to_string());
         }
         fetch_auth_key_from_server(platform, uid)
@@ -376,7 +407,7 @@ impl KeyService for SystemKeyService {
         expected: &KeyProbeReport,
         key: &str,
     ) -> Result<KeyWriteResult, String> {
-        if !is_write_unlocked() {
+        if !self.access.unlocked() {
             return Err(crate::i18n::t!("flashing.key.unlock_required").to_string());
         }
         let mut session = open_session(target, self.ssh_connector.as_ref())?;
@@ -390,8 +421,8 @@ impl KeyService for SystemKeyService {
     }
 
     fn write(&self, target: &KeyTarget, source: &KeyWriteSource) -> Result<KeyWriteResult, String> {
-        if !is_write_unlocked() {
-            return Err("写入权限未解锁，请先输入密码验证。".into());
+        if !self.access.unlocked() {
+            return Err(crate::i18n::t!("flashing.key.unlock_required").to_string());
         }
         let mut session = open_session(target, self.ssh_connector.as_ref())?;
         write_with_session(
@@ -620,7 +651,7 @@ fn shell_quote(value: &str) -> String {
 fn wrap_privileged(script: &str) -> String {
     let inner = shell_quote(script);
     format!(
-        "if [ \"$(id -u)\" = \"0\" ]; then sh -c {inner}; elif su 0 id >/dev/null 2>&1; then su 0 sh -c {inner}; else su -c {inner}; fi"
+        "shelllf_script={inner}; if [ \"$(id -u)\" = \"0\" ]; then sh -c \"$shelllf_script\"; elif su 0 id >/dev/null 2>&1; then su 0 sh -c \"$shelllf_script\"; else su -c \"$shelllf_script\"; fi"
     )
 }
 
@@ -1650,14 +1681,25 @@ mod tests {
     }
 
     #[test]
-    fn write_password_verifies_and_persists_session_unlock() {
-        reset_write_unlock();
-        assert!(!is_write_unlocked());
-        assert!(!verify_and_unlock_write("wrong-password"));
-        assert!(!is_write_unlocked());
-        assert!(verify_and_unlock_write("160818szbaijie"));
-        assert!(is_write_unlocked());
-        reset_write_unlock();
+    fn write_password_cannot_unlock_hidden_or_revoked_access() {
+        let access = KeyWriteAccess::default();
+        let service = SystemKeyService::new(None, access.clone());
+        assert!(!access.enabled());
+        assert!(!access.enable("wrong-password"));
+        assert!(!access.transition(KeyWriteAccess::LOCKED, KeyWriteAccess::UNLOCKED));
+        assert!(service.fetch_key("a133", "uid").is_err());
+        assert!(access.transition(KeyWriteAccess::HIDDEN, KeyWriteAccess::LOCKED));
+        assert!(service.access.enabled());
+        assert!(!service.access.unlocked());
+        assert!(service.fetch_key("a133", "uid").is_err());
+        assert!(!access.unlock("wrong-password"));
+        assert!(!access.unlocked());
+        assert!(access.transition(KeyWriteAccess::LOCKED, KeyWriteAccess::UNLOCKED));
+        assert!(service.access.unlocked());
+        access.disable();
+        assert!(!service.access.enabled());
+        assert!(!access.transition(KeyWriteAccess::LOCKED, KeyWriteAccess::UNLOCKED));
+        assert!(!service.access.unlocked());
     }
 
     #[test]
@@ -1872,6 +1914,34 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("全志"));
+    }
+
+    #[test]
+    fn key_queries_fit_legacy_adb_shell_requests() {
+        for script in [PROBE_SCRIPT, &read_item_script("/dev/block/mmcblk0", 1538)] {
+            let command = wrap_privileged(script);
+            assert!("shell:".len() + command.len() < 4096);
+            assert_eq!(command.matches("==END==").count(), 1);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a connected test board selected by SHELLLF_AW_TEST_SERIAL"]
+    fn adb_query_works_with_writing_disabled() {
+        let serial = std::env::var("SHELLLF_AW_TEST_SERIAL").unwrap();
+        let service = SystemKeyService::new(None, KeyWriteAccess::default());
+        let target = service
+            .discover(KeyChannel::Adb, &[], &[])
+            .expect("ADB discovery failed")
+            .into_iter()
+            .find(|target| matches!(&target.spec, TargetSpec::Adb { serial: id } if id == &serial))
+            .expect("selected test board is not connected");
+        let Ok(report) = service.probe(&target) else {
+            panic!("ADB query failed");
+        };
+        assert!(report.is_allwinner);
+        assert!(!matches!(report.key_status, KeyStatus::Unavailable(_)));
+        assert!(!service.access.enabled());
     }
 
     #[test]

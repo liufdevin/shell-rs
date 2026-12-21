@@ -14,6 +14,12 @@ flashing.settings.recent_limit:
 flashing.settings.recent_limit_description:
   zh-CN: 调小后只保留最新记录。设为 0 会清空并停止记录，仍会记住当前固件。
   en: Lowering the limit keeps only the newest entries. Setting it to 0 clears and disables history while keeping the current firmware selected.
+flashing.settings.key_writing:
+  zh-CN: 写入秘钥功能
+  en: Key writing
+flashing.settings.key_writing_description:
+  zh-CN: 默认隐藏。打开前需要验证密码，仅在本次运行有效；关闭或重启后恢复隐藏。
+  en: Hidden by default. Enabling requires a password and lasts only for this run; disabling or restarting hides it again.
 flashing.native.title:
   zh-CN: 固件工具
   en: Firmware tools
@@ -843,11 +849,11 @@ flashing.key.button:
   zh-CN: 秘钥
   en: Key
 flashing.key.button_tooltip:
-  zh-CN: 查询或写入全志设备 eMMC Secure Storage 秘钥（支持 ADB / 串口 / SSH）
-  en: Inspect or write Allwinner eMMC Secure Storage key via ADB, Serial, or SSH
+  zh-CN: 查询百杰设备秘钥（支持 ADB / 串口 / SSH）
+  en: Inspect Baijie device keys via ADB, Serial, or SSH
 flashing.key.title:
-  zh-CN: 全志设备秘钥管理
-  en: Allwinner Device Key Manager
+  zh-CN: 百杰设备秘钥管理
+  en: Baijie Device Key Manager
 flashing.key.channel_adb:
   zh-CN: ADB
   en: ADB
@@ -861,8 +867,8 @@ flashing.key.refresh:
   zh-CN: 刷新设备
   en: Refresh
 flashing.key.discovering:
-  zh-CN: 正在扫描设备并识别全志平台…
-  en: Scanning devices and checking Allwinner platform…
+  zh-CN: 正在扫描设备…
+  en: Scanning devices…
 flashing.key.empty_adb:
   zh-CN: 未检测到已授权的 ADB 设备。请通过 USB 或网络 ADB 连接开发板后刷新。
   en: No authorized ADB devices found. Connect a board over USB or network ADB and refresh.
@@ -873,17 +879,14 @@ flashing.key.empty_ssh:
   zh-CN: 暂无已保存的 SSH 主机。请先在左侧主机列表添加开发板 SSH 主机。
   en: No saved SSH hosts. Add the board as an SSH host in the sidebar first.
 flashing.key.badge_allwinner:
-  zh-CN: 全志设备
-  en: Allwinner
+  zh-CN: 百杰设备
+  en: Baijie
 flashing.key.badge_non_allwinner:
-  zh-CN: 非全志
-  en: Non-Allwinner
+  zh-CN: 不支持
+  en: Unsupported
 flashing.key.baud_label:
   zh-CN: 波特率：
   en: "Baud:"
-flashing.key.read_no_auth_hint:
-  zh-CN: 读取查询无需密码，直接检查 6 MiB Secure Storage
-  en: Probing requires no password; reads 6 MiB Secure Storage directly
 flashing.key.probe:
   zh-CN: 查询秘钥
   en: Check Key
@@ -891,23 +894,23 @@ flashing.key.probing_short:
   zh-CN: 查询中…
   en: Checking…
 flashing.key.probing:
-  zh-CN: 正在识别设备平台并读取 eMMC 6 MiB Secure Storage…
-  en: Detecting platform and reading eMMC 6 MiB Secure Storage…
-flashing.key.probe_empty_hint:
-  zh-CN: 选择目标设备并点击「查询秘钥」，系统会自动判断是否为全志设备，并检查 eMMC 6 MiB Secure Storage 中是否已烧录 szbaijie_key。
-  en: Select a target device and click "Check Key" to verify whether it is an Allwinner board and inspect szbaijie_key in eMMC 6 MiB Secure Storage.
+  zh-CN: 正在查询秘钥…
+  en: Checking keys…
 flashing.key.result_non_allwinner:
-  zh-CN: 非全志设备（已禁止写入）
-  en: Non-Allwinner device (writing blocked)
+  zh-CN: 不支持查询此设备
+  en: Key queries are not supported on this device
 flashing.key.result_present:
-  zh-CN: 已烧录秘钥
-  en: Key present
+  zh-CN: 已查询到秘钥
+  en: Key found
 flashing.key.result_present_protected:
-  zh-CN: 已烧录秘钥（写保护）
-  en: Key present (write-protected)
+  zh-CN: 已查询到秘钥（只读）
+  en: Key found (read-only)
 flashing.key.result_invalid:
-  zh-CN: 未烧录有效秘钥（存储为无效值）
-  en: No valid key burned (invalid placeholder)
+  zh-CN: 未查询到有效秘钥
+  en: No valid key found
+flashing.key.key_value:
+  zh-CN: 秘钥内容
+  en: Key value
 flashing.key.invalid_detail:
   zh-CN: "槽位 #%{slot} 当前存储值为 \"%{value}\"，属于无效失败标记，视为未烧录秘钥，可直接重新写入。"
   en: "Slot #%{slot} holds \"%{value}\", which is an invalid failure placeholder. Treated as unburned and safe to write."
@@ -915,8 +918,8 @@ flashing.key.invalid_protected_detail:
   zh-CN: "槽位 #%{slot} 当前存储值为 \"%{value}\" 且已设置写保护，无法覆盖。"
   en: "Slot #%{slot} holds \"%{value}\" and is marked write-protected."
 flashing.key.result_absent:
-  zh-CN: 未烧录秘钥
-  en: Key not burned
+  zh-CN: 未查询到秘钥
+  en: No key found
 flashing.key.result_unavailable:
   zh-CN: 无法读取秘钥
   en: Key unavailable
@@ -959,6 +962,24 @@ flashing.key.state_unlocked:
 flashing.key.password_hint:
   zh-CN: 写入秘钥需要验证操作密码；验证通过后本次软件运行期间无需重复输入。
   en: Writing requires the operation password once per application run.
+flashing.key.enable_title:
+  zh-CN: 打开写入秘钥功能
+  en: Enable key writing
+flashing.key.enable_password:
+  zh-CN: 打开写入功能的密码
+  en: Password to enable key writing
+flashing.key.enable_placeholder:
+  zh-CN: 请输入密码…
+  en: Enter password…
+flashing.key.enable_empty:
+  zh-CN: 请输入密码。
+  en: Enter the password.
+flashing.key.enable_wrong:
+  zh-CN: 密码错误，写入秘钥功能未打开。
+  en: Incorrect password. Key writing remains hidden.
+flashing.key.enable_action:
+  zh-CN: 打开
+  en: Enable
 flashing.key.password_placeholder:
   zh-CN: 请输入写入授权密码…
   en: Enter write authorization password…
@@ -1016,9 +1037,6 @@ flashing.key.uid_missing:
 flashing.key.request_preview:
   zh-CN: "本次请求参数：platform=%{platform} · uid=%{uid}"
   en: "Request parameters: platform=%{platform} · uid=%{uid}"
-flashing.key.manual_hint:
-  zh-CN: 直接将指定秘钥内容写入 eMMC 6 MiB Secure Storage（szbaijie_key）。
-  en: Writes the supplied key string directly into eMMC 6 MiB Secure Storage (szbaijie_key).
 flashing.key.manual_placeholder:
   zh-CN: 粘贴或输入要写入的秘钥…
   en: Paste or enter the key to write…
@@ -1032,8 +1050,8 @@ flashing.key.probe_first:
   zh-CN: 请先点击「查询秘钥」确认目标为全志设备后再写入。
   en: Click "Check Key" first to verify the target is an Allwinner board.
 flashing.key.not_writable:
-  zh-CN: 当前设备不满足写入条件（需全志平台、唯一 eMMC 且 6 MiB 无分区重叠）。
-  en: Target is not eligible for writing (requires Allwinner SoC, unique eMMC, and clear 6 MiB layout).
+  zh-CN: 设备检查未通过，无法写入秘钥。
+  en: Device checks failed. The key cannot be written.
 flashing.key.overwrite_warning:
   zh-CN: 当前设备已烧录秘钥，再次写入将覆盖原值并重新回读校验。
   en: A key is already present; writing will overwrite it and verify by read-back.
@@ -1043,9 +1061,6 @@ flashing.key.overwrite_title:
 flashing.key.overwrite_confirm:
   zh-CN: 原秘钥会被永久替换，无法恢复。写入后会重新回读校验。
   en: The existing key will be replaced permanently. ShellLF will verify the new key by reading it back.
-flashing.key.ready_to_write:
-  zh-CN: 设备校验通过，可直接写入 eMMC 6 MiB Secure Storage。
-  en: Device verified. Ready to write to eMMC 6 MiB Secure Storage.
 flashing.key.write_action:
   zh-CN: 写入秘钥
   en: Write Key
@@ -1056,8 +1071,8 @@ flashing.key.writing_short:
   zh-CN: 写入中…
   en: Writing…
 flashing.key.writing:
-  zh-CN: 正在写入 eMMC 6 MiB Secure Storage 并回读校验…
-  en: Writing to eMMC 6 MiB Secure Storage and verifying…
+  zh-CN: 正在写入秘钥并回读校验…
+  en: Writing and verifying the key…
 flashing.key.write_success:
   zh-CN: "秘钥写入成功并通过回读校验（%{len} 字节）。"
   en: "Key written and verified by read-back (%{len} bytes)."

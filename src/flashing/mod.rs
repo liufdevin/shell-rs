@@ -15,11 +15,11 @@ mod tool_conflict;
 use std::sync::Arc;
 
 pub use driver::{DriverCheck, DriverReport};
-pub use key_dialog::open_key_manager_dialog;
+pub(crate) use key_dialog::{open_key_manager_dialog, toggle_key_writing};
+pub(crate) use key_store::KeyWriteAccess;
 pub use key_store::{
     KeyChannel, KeyProbeReport, KeyService, KeyStatus, KeyTarget, KeyWriteResult, KeyWriteSource,
     SerialHostHint, SharedKeyService, SshHostCandidate, SystemKeyService, TargetSpec,
-    is_write_unlocked, verify_and_unlock_write,
 };
 pub(crate) use mark::FlashingMark;
 pub use model::{

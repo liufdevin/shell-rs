@@ -205,7 +205,7 @@ In **Settings → General → AW firmware flashing → Recent firmware limit**, 
 
 ### Device key management
 
-Open key management from the AW flashing tab to inspect or write `szbaijie_key` in the Allwinner eMMC 6 MiB Secure Storage area over ADB, serial or SSH. Inspection needs no password. Writing requires the management password, and the unlock lasts only for this application run.
+Open **Baijie Device Key Manager** from the AW flashing tab to inspect keys over ADB, serial or SSH. Inspection needs no password, and the page shows only the query result and copy controls, not the device's internal storage location. The key-writing section is hidden by default. Enabling **Key writing** under **Settings → Application → AW firmware flashing** requires an enable password and reveals writing only for this application run. Writing also requires its own password before you can proceed. Disabling the feature or restarting clears both the enabled state and write unlock, so they must be verified again.
 
 Select multiple devices to inspect their status together. The activity log uses masked identifiers. Review changes before writing. Identical values are skipped, and a changed device ID or existing key stops the write. Automatic retrieval requires a valid HTTPS certificate. Manual entry remains available offline, with reuse checks limited to devices inspected in this window.
 

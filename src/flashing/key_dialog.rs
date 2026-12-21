@@ -1,8 +1,5 @@
-//! Dialog for inspecting and writing Allwinner eMMC Secure Storage (`szbaijie_key`)
-//! across ADB, Serial, and SSH targets.
-//!
-//! Reading/probing requires no password; writing requires verifying the operation
-//! password once per application session.
+//! Key query dialog. Querying requires no password; writing is revealed only
+//! after enabling it in application settings and is separately authorized.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::hash::{BuildHasher, RandomState};
@@ -21,12 +18,14 @@ use gpui_kit::*;
 use zeroize::{Zeroize as _, Zeroizing};
 
 use super::key_store::{
-    COMMON_PLATFORMS, KeyChannel, KeyProbeReport, KeyStatus, KeyTarget, PlatformOrigin,
-    SERIAL_BAUD_RATES, SerialHostHint, SharedKeyService, SshHostCandidate, TargetSpec,
-    is_write_unlocked, valid_manual_key, verify_and_unlock_write,
+    COMMON_PLATFORMS, KeyChannel, KeyProbeReport, KeyStatus, KeyTarget, KeyWriteAccess,
+    PlatformOrigin, SERIAL_BAUD_RATES, SerialHostHint, SharedKeyService, SshHostCandidate,
+    TargetSpec, valid_manual_key,
 };
 use crate::app::CatalogIcon;
 use crate::i18n::t;
+use crate::settings::SettingsStore;
+use crate::shared::commit_footer;
 use shellrs_aw::secure_storage::{AUTH_KEY_LEN, MAX_STORE_LEN, normalize_platform};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -172,6 +171,7 @@ impl KeyBindings {
 
 struct KeyManagerView {
     service: SharedKeyService,
+    access: KeyWriteAccess,
     ssh_hosts: Vec<SshHostCandidate>,
     serial_hints: Vec<SerialHostHint>,
 
@@ -192,6 +192,7 @@ struct KeyManagerView {
     reveal_full_key: bool,
 
     write_unlocked: bool,
+    write_enabled: bool,
     password_input: Entity<InputState>,
     password_error: Option<SharedString>,
 
@@ -209,6 +210,7 @@ struct KeyManagerView {
 /// Open the Allwinner device key management dialog.
 pub fn open_key_manager_dialog(
     service: SharedKeyService,
+    access: KeyWriteAccess,
     ssh_hosts: Vec<SshHostCandidate>,
     serial_hints: Vec<SerialHostHint>,
     window: &mut Window,
@@ -217,7 +219,8 @@ pub fn open_key_manager_dialog(
     if window.has_active_dialog(cx) {
         return;
     }
-    let view = cx.new(|cx| KeyManagerView::new(service, ssh_hosts, serial_hints, window, cx));
+    let view =
+        cx.new(|cx| KeyManagerView::new(service, access, ssh_hosts, serial_hints, window, cx));
     window.open_dialog(cx, move |dialog, _, _| {
         dialog
             .title(t!("flashing.key.title"))
@@ -234,9 +237,106 @@ pub fn open_key_manager_dialog(
     });
 }
 
+struct KeyEnableForm {
+    settings: Entity<SettingsStore>,
+    access: KeyWriteAccess,
+    password: Entity<InputState>,
+    error: Option<SharedString>,
+}
+
+impl KeyEnableForm {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let entered = Zeroizing::new(self.password.read(cx).value().to_string());
+        if entered.is_empty() {
+            self.error = Some(t!("flashing.key.enable_empty"));
+        } else if self.access.enable(&entered) {
+            self.settings.update(cx, |_, cx| cx.notify());
+            window.close_dialog(cx);
+            return;
+        } else {
+            self.error = Some(t!("flashing.key.enable_wrong"));
+        }
+        self.password.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.set_masked(true, window, cx);
+        });
+        cx.notify();
+    }
+}
+
+impl Render for KeyEnableForm {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        v_flex()
+            .gap_2()
+            .child(
+                Input::new(&self.password)
+                    .id("flashing-key-enable-password")
+                    .small()
+                    .mask_toggle()
+                    .content_type(InputContentType::Password)
+                    .aria_label(t!("flashing.key.enable_password")),
+            )
+            .when_some(self.error.clone(), |form, error| {
+                form.child(
+                    div()
+                        .id("flashing-key-enable-error")
+                        .test_support()
+                        .text_xs()
+                        .text_color(cx.theme().danger)
+                        .child(error),
+                )
+            })
+    }
+}
+
+pub(crate) fn toggle_key_writing(
+    settings: Entity<SettingsStore>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    if window.has_active_dialog(cx) {
+        return;
+    }
+    let access = settings.read(cx).key_write_access.clone();
+    if access.enabled() {
+        access.disable();
+        settings.update(cx, |_, cx| cx.notify());
+        return;
+    }
+    let password = cx.new(|cx| {
+        InputState::new(window, cx)
+            .masked(true)
+            .placeholder(t!("flashing.key.enable_placeholder"))
+    });
+    let form = cx.new(|_| KeyEnableForm {
+        settings,
+        access,
+        password,
+        error: None,
+    });
+    window.open_dialog(cx, move |dialog, _, _| {
+        dialog
+            .title(t!("flashing.key.enable_title"))
+            .width(px(420.))
+            .child(form.clone())
+            .footer(commit_footer(
+                "flashing-key-enable-submit",
+                t!("flashing.key.enable_action"),
+            ))
+            .on_ok({
+                let form = form.clone();
+                move |_, window, cx| {
+                    form.update(cx, |form, cx| form.submit(window, cx));
+                    !window.has_active_dialog(cx)
+                }
+            })
+    });
+}
+
 impl KeyManagerView {
     fn new(
         service: SharedKeyService,
+        access: KeyWriteAccess,
         ssh_hosts: Vec<SshHostCandidate>,
         serial_hints: Vec<SerialHostHint>,
         window: &mut Window,
@@ -276,8 +376,11 @@ impl KeyManagerView {
                 cx.notify();
             }
         });
+        let write_enabled = access.enabled();
+        let write_unlocked = access.unlocked();
         let mut this = Self {
             service,
+            access,
             ssh_hosts,
             serial_hints,
             channel: KeyChannel::Adb,
@@ -294,7 +397,8 @@ impl KeyManagerView {
             report: None,
             report_target: None,
             reveal_full_key: false,
-            write_unlocked: is_write_unlocked(),
+            write_unlocked,
+            write_enabled,
             password_input,
             password_error: None,
             write_mode: WriteMode::AutoFetch,
@@ -549,7 +653,7 @@ impl KeyManagerView {
             cx.notify();
             return;
         }
-        if verify_and_unlock_write(&entered) {
+        if self.write_enabled && self.access.unlock(&entered) {
             self.write_unlocked = true;
             self.password_error = None;
             self.password_input.update(cx, |input, cx| {
@@ -571,7 +675,7 @@ impl KeyManagerView {
         if self.is_busy() {
             return;
         }
-        if !self.write_unlocked || !is_write_unlocked() {
+        if !self.write_enabled || !self.write_unlocked || !self.access.unlocked() {
             self.write_unlocked = false;
             self.password_error = Some(t!("flashing.key.unlock_required"));
             cx.notify();
@@ -746,7 +850,7 @@ impl KeyManagerView {
             std::rc::Rc::new(move |window, cx| {
                 view.update(cx, |view, cx| {
                     if view.is_busy()
-                        || !is_write_unlocked()
+                        || !view.access.unlocked()
                         || view.report.as_ref() != Some(&expected)
                         || !view
                             .selected_target()
@@ -886,6 +990,7 @@ impl KeyManagerView {
 
     fn render_target_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.is_busy();
+        let show_batch = self.targets.len() > 1 || !self.batch.selected.is_empty();
         let selected_id = self.selected_target_id.clone();
 
         v_flex()
@@ -1173,8 +1278,8 @@ impl KeyManagerView {
                     .justify_between()
                     .gap_2()
                     .flex_wrap()
-                    .child(
-                        if self.targets.len() > 1 || !self.batch.selected.is_empty() {
+                    .when(show_batch, |row| {
+                        row.child(
                             h_flex()
                                 .gap_1p5()
                                 .child(
@@ -1233,19 +1338,13 @@ impl KeyManagerView {
                                                 cx.notify();
                                             })),
                                     )
-                                })
-                                .into_any_element()
-                        } else {
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t!("flashing.key.read_no_auth_hint"))
-                                .into_any_element()
-                        },
-                    )
+                                }),
+                        )
+                    })
                     .child(
                         Button::new("flashing-key-probe")
                             .small()
+                            .ml_auto()
                             .primary()
                             .icon(CatalogIcon::FileSearch)
                             .label(if self.probing {
@@ -1278,7 +1377,7 @@ impl KeyManagerView {
                         done = self.batch.results.len(),
                         total = self.batch.selected.len()
                     )
-                } else if !self.batch.results.is_empty() {
+                } else {
                     let present = self
                         .batch
                         .results
@@ -1297,8 +1396,6 @@ impl KeyManagerView {
                         absent = absent,
                         other = self.batch.results.len() - present - absent
                     )
-                } else {
-                    t!("flashing.key.probe_empty_hint")
                 })
                 .into_any_element();
         };
@@ -1342,31 +1439,8 @@ impl KeyManagerView {
             }
         };
 
-        let platform_text = match (
-            report.sys_info.platform_raw.as_deref(),
-            report.sys_info.platform_normalized.as_deref(),
-        ) {
-            (Some(raw), Some(norm)) if !raw.eq_ignore_ascii_case(norm) => format!("{raw} ({norm})"),
-            (Some(raw), _) => raw.to_owned(),
-            (None, _) => report
-                .board_platform
-                .clone()
-                .or_else(|| report.hardware.clone())
-                .unwrap_or_else(|| "—".into()),
-        };
-
-        let emmc_text = match (&report.emmc_device, report.emmc_layout_ok) {
-            (Some(dev), true) => t!("flash_keys.layout_ok", device = dev).to_string(),
-            (Some(dev), false) => t!("flash_keys.layout_unknown", device = dev).to_string(),
-            (None, _) => t!("flash_keys.no_disk").to_string(),
-        };
-
         let key_detail = match &report.key_status {
-            KeyStatus::Present {
-                key,
-                slot_index,
-                write_protected,
-            } => {
+            KeyStatus::Present { key, .. } => {
                 let display = if self.reveal_full_key {
                     key.clone()
                 } else {
@@ -1388,11 +1462,7 @@ impl KeyManagerView {
                                     div()
                                         .text_xs()
                                         .text_color(cx.theme().muted_foreground)
-                                        .child(if *write_protected {
-                                            t!("flash_keys.slot_protected", slot = slot_index)
-                                        } else {
-                                            t!("flash_keys.slot", slot = slot_index)
-                                        }),
+                                        .child(t!("flashing.key.key_value")),
                                 )
                                 .child(
                                     h_flex()
@@ -1459,28 +1529,13 @@ impl KeyManagerView {
                         .into_any_element(),
                 )
             }
-            KeyStatus::Invalid {
-                slot_index,
-                write_protected,
-                ..
-            } => Some(
-                v_flex()
-                    .gap_1()
-                    .pt_1p5()
-                    .border_t_1()
-                    .border_color(cx.theme().border)
-                    .child(
-                        div()
-                            .id("flashing-key-invalid")
-                            .test_support()
-                            .text_xs()
-                            .text_color(cx.theme().warning)
-                            .child(if *write_protected {
-                                t!("flash_keys.slot_protected", slot = slot_index)
-                            } else {
-                                t!("flash_keys.slot", slot = slot_index)
-                            }),
-                    )
+            KeyStatus::Invalid { .. } => Some(
+                div()
+                    .id("flashing-key-invalid")
+                    .test_support()
+                    .text_xs()
+                    .text_color(cx.theme().warning)
+                    .child(t!("flashing.key.result_invalid"))
                     .into_any_element(),
             ),
             KeyStatus::Unavailable(_) => Some(
@@ -1530,37 +1585,6 @@ impl KeyManagerView {
                                 t!("flashing.key.badge_non_allwinner")
                             }),
                     ),
-            )
-            .child(
-                v_flex()
-                    .gap_1()
-                    .child(meta_row(
-                        t!("flashing.key.meta_platform"),
-                        platform_text,
-                        cx,
-                    ))
-                    .child(meta_row(t!("flashing.key.meta_emmc"), emmc_text, cx))
-                    .when_some(report.sys_info.chipid.clone(), |col, chipid| {
-                        col.child(meta_row(t!("flashing.key.meta_chipid"), chipid, cx))
-                    })
-                    .when_some(report.sys_info.uid.clone(), |col, uid| {
-                        col.child(meta_row(t!("flashing.key.meta_uid"), uid, cx))
-                    })
-                    .when(!report.existing_items.is_empty(), |col| {
-                        col.child(meta_row(
-                            t!("flashing.key.meta_items"),
-                            report.existing_items.join(", "),
-                            cx,
-                        ))
-                    })
-                    .when(report.is_allwinner && report.bound_uid().is_none(), |col| {
-                        col.child(
-                            div()
-                                .text_xs()
-                                .text_color(cx.theme().danger)
-                                .child(t!("flash_keys.missing_identity")),
-                        )
-                    }),
             )
             .when_some(key_detail, |card, detail| card.child(detail))
             .into_any_element()
@@ -1900,6 +1924,7 @@ impl KeyManagerView {
                     )
                     .into_any_element()
             })
+            .into_any_element()
     }
 }
 
@@ -1933,39 +1958,21 @@ fn targets_match(left: &KeyTarget, right: &KeyTarget) -> bool {
     }
 }
 
-fn meta_row(label: SharedString, value: String, cx: &App) -> impl IntoElement {
-    h_flex()
-        .items_start()
-        .gap_2()
-        .child(
-            div()
-                .w_16()
-                .flex_shrink_0()
-                .text_xs()
-                .text_color(cx.theme().muted_foreground)
-                .child(label),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .font_family(cx.theme().mono_font_family.clone())
-                .text_xs()
-                .text_color(cx.theme().foreground)
-                .truncate()
-                .child(value),
-        )
-}
-
 impl Render for KeyManagerView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_report =
+            self.report.is_some() || self.batch.running || !self.batch.results.is_empty();
         v_flex()
             .gap_3()
             .max_h(rems(34.))
             .overflow_y_scrollbar()
             .child(self.render_target_section(cx))
-            .child(self.render_report_section(cx))
-            .child(self.render_write_section(cx))
+            .when(show_report, |body| {
+                body.child(self.render_report_section(cx))
+            })
+            .when(self.write_enabled, |body| {
+                body.child(self.render_write_section(cx))
+            })
             .when_some(self.status.clone(), |body, status| {
                 let (text, color) = match status {
                     StatusBanner::Info(msg) => (msg, cx.theme().muted_foreground),

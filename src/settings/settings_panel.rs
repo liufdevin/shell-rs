@@ -1301,6 +1301,7 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
     }
     if cfg!(windows) {
         let store = panel.store.clone();
+        let key_write_store = store.clone();
         let driver = panel.flashing_driver_check.read(cx);
         let checking = driver.is_checking();
         groups.push(
@@ -1329,6 +1330,22 @@ fn application_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
                     flashing_recent_limit_field(&panel.store),
                 )
                 .description(t!("flashing.settings.recent_limit_description"))
+                .keywords(keywords(t!("flashing.title"))),
+                SettingItem::new(
+                    t!("flashing.settings.key_writing"),
+                    SettingField::render(move |options, _, cx| {
+                        let enabled = key_write_store.read(cx).key_write_access.enabled();
+                        let settings = key_write_store.clone();
+                        Switch::new("flashing-key-write-enabled")
+                            .with_size(options.size())
+                            .accessibility_label(t!("flashing.settings.key_writing"))
+                            .checked(enabled)
+                            .on_change(move |_, window, cx| {
+                                crate::flashing::toggle_key_writing(settings.clone(), window, cx);
+                            })
+                    }),
+                )
+                .description(t!("flashing.settings.key_writing_description"))
                 .keywords(keywords(t!("flashing.title"))),
                 SettingItem::new(
                     t!("flashing.driver.title"),

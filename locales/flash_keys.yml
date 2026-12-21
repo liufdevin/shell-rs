@@ -1,17 +1,17 @@
 _version: 2
 
 flash_keys.present:
-  zh-CN: "已写入"
-  en: "Present"
+  zh-CN: "已查询到秘钥"
+  en: "Key found"
 flash_keys.protected:
-  zh-CN: "写保护"
-  en: "Protected"
+  zh-CN: "只读"
+  en: "Read-only"
 flash_keys.invalid:
-  zh-CN: "无效占位值"
-  en: "Invalid placeholder"
+  zh-CN: "无有效秘钥"
+  en: "No valid key"
 flash_keys.absent:
-  zh-CN: "未写入"
-  en: "Absent"
+  zh-CN: "未查询到秘钥"
+  en: "No key found"
 flash_keys.failed:
   zh-CN: "读取失败"
   en: "Read failed"

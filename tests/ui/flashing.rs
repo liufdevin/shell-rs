@@ -617,9 +617,21 @@ async fn native_mode_supports_full_erase_udisk_zero_size_adb_and_repeated_extrac
 }
 
 #[gpui_kit::test]
-async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_once_per_session(
+async fn key_manager_queries_without_password_and_rejects_wrong_password(cx: &mut TestAppContext) {
+    exercise_key_manager(cx, None).await;
+}
+
+#[gpui_kit::test]
+#[ignore = "requires SHELLLF_TEST_ENABLE_PASSWORD and SHELLLF_TEST_WRITE_PASSWORD"]
+async fn key_manager_requires_both_passwords_and_rejects_unsupported_devices(
     cx: &mut TestAppContext,
 ) {
+    let enable = zeroize::Zeroizing::new(std::env::var("SHELLLF_TEST_ENABLE_PASSWORD").unwrap());
+    let write = zeroize::Zeroizing::new(std::env::var("SHELLLF_TEST_WRITE_PASSWORD").unwrap());
+    exercise_key_manager(cx, Some((&enable, &write))).await;
+}
+
+async fn exercise_key_manager(cx: &mut TestAppContext, passwords: Option<(&str, &str)>) {
     use shellrs::flashing::{
         KeyChannel, KeyProbeReport, KeyService, KeyStatus, KeyTarget, KeyWriteResult,
         KeyWriteSource, SerialHostHint, SshHostCandidate, TargetSpec,
@@ -803,6 +815,8 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
 
     // Only explicitly checked targets are read. Batch results never open a key.
     in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("flashing-key-write").is_none());
+        assert!(window.try_find("flashing-key-password").is_none());
         assert_eq!(window.find("flashing-key-batch").disabled(), Some(true));
         window.click("flashing-key-select-adb:aw-01", cx);
     });
@@ -838,15 +852,23 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
     })
     .await;
     assert_eq!(*fake_service.writes.lock().unwrap(), 0);
-    // Reading/probing works without entering any password!
+    // Reading/probing works without entering any password.
     in_frame(cx, handle, |window, cx| {
-        assert!(window.try_find("flashing-key-password").is_some());
+        assert!(window.try_find("flashing-key-write").is_none());
+        assert!(window.try_find("flashing-key-password").is_none());
         window.click("flashing-key-probe", cx);
     });
     cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
         window.try_find("flashing-key-report").is_some()
     })
     .await;
+    in_frame(cx, handle, |window, _| {
+        let element = window.find("flashing-key-report");
+        let report = element.label().unwrap_or_default();
+        assert!(!report.contains("6 MiB"), "{report}");
+        assert!(!report.contains("Secure Storage"), "{report}");
+        assert!(!report.contains("eMMC"), "{report}");
+    });
 
     // Switching to Serial and SSH channels works cleanly.
     in_frame(cx, handle, |window, cx| {
@@ -873,7 +895,106 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
     })
     .await;
 
-    // Wrong password stays locked.
+    // Enable writing in settings, which requires its own password.
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-close", cx)
+    });
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        window.try_find("settings").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-8", cx);
+    });
+    for _ in 0..12 {
+        if in_frame(cx, handle, |window, _| {
+            window
+                .try_find("flashing-key-write-enabled")
+                .is_some_and(|item| item.visible())
+        }) {
+            break;
+        }
+        in_frame(cx, handle, |window, cx| {
+            let bounds = window.find("settings").bounds();
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position: point(bounds.right() - px(50.), bounds.center().y),
+                    delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-600.))),
+                    modifiers: Default::default(),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+    }
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("flashing-key-write-enabled").checked(),
+            Some(false)
+        );
+        window.click("flashing-key-write-enabled", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("flashing-key-enable-password").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-enable-password", cx);
+        window.input("wrong-enable-password", cx);
+        window.click("flashing-key-enable-submit", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("flashing-key-enable-error").is_some());
+        if passwords.is_none() {
+            window.press("escape", cx);
+        }
+    });
+    let Some((enable_password, write_password)) = passwords else {
+        in_frame(cx, handle, |window, _| {
+            assert_eq!(
+                window.find("flashing-key-write-enabled").checked(),
+                Some(false)
+            );
+        });
+        return;
+    };
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-key-enable-password", cx);
+        window.press("secondary-a", cx);
+        window.input(enable_password, cx);
+        window.click("flashing-key-enable-submit", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find("flashing-key-enable-password").is_none()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("flashing-key-write-enabled").checked(),
+            Some(true)
+        );
+        window.dispatch_action(Box::new(shellrs::app::CloseSettings), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenFlashing), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("flashing-native-key", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.try_find("flashing-key-target-adb:rk-01").is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("flashing-key-password").is_some());
+        assert!(window.try_find("flashing-key-write").is_none());
+    });
+
+    // Wrong write password stays locked; the second password unlocks only writing.
     in_frame(cx, handle, |window, cx| {
         window.click("flashing-key-password", cx);
         window.input("wrongpass", cx);
@@ -887,7 +1008,7 @@ async fn key_manager_checks_without_password_rejects_non_allwinner_and_unlocks_o
     // Correct password unlocks writing for the session.
     in_frame(cx, handle, |window, cx| {
         window.click("flashing-key-password", cx);
-        window.input("160818szbaijie", cx);
+        window.input(write_password, cx);
         window.click("flashing-key-unlock", cx);
     });
     in_frame(cx, handle, |window, _| {

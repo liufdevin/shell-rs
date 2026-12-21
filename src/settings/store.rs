@@ -40,6 +40,7 @@ impl SettingsProblem {
 /// is written through to disk at once; a failed write keeps the change and
 /// says so.
 pub struct SettingsStore {
+    pub(crate) key_write_access: crate::flashing::KeyWriteAccess,
     settings: AppSettings,
     /// `None` keeps everything in memory.
     path: Option<PathBuf>,
@@ -52,6 +53,7 @@ impl SettingsStore {
     /// machine without a data directory.
     pub fn in_memory() -> Self {
         Self {
+            key_write_access: Default::default(),
             settings: AppSettings::default(),
             path: None,
         }
@@ -84,6 +86,7 @@ impl SettingsStore {
         };
         (
             Self {
+                key_write_access: Default::default(),
                 settings,
                 path: Some(path),
             },
@@ -690,6 +693,7 @@ mod tests {
         fs::create_dir(&path).unwrap();
         fs::write(path.join("keep"), "").unwrap();
         let mut store = SettingsStore {
+            key_write_access: Default::default(),
             settings: AppSettings::default(),
             path: Some(path),
         };

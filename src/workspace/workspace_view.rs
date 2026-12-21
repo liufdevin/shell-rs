@@ -2692,13 +2692,17 @@ impl Workspace {
                             }
                             (ssh_hosts, serial_hints)
                         };
+                        let key_write_access =
+                            this.settings.read(cx).key_write_access.clone();
                         let service = this.flashing_key_service.clone().unwrap_or_else(|| {
                             Arc::new(crate::flashing::SystemKeyService::new(
                                 this.ssh_connector.clone(),
+                                key_write_access.clone(),
                             ))
                         });
                         crate::flashing::open_key_manager_dialog(
                             service,
+                            key_write_access,
                             ssh_hosts,
                             serial_hints,
                             window,
