@@ -323,16 +323,19 @@ impl Shell {
             };
         let encoded = base64::engine::general_purpose::STANDARD.encode(command);
         let variable = format!("_shelllf_{nonce}");
-        let mut lines = vec![format!("{variable}=''\r").into_bytes()];
+        let clear_history = format!(
+            " if [ -n \"${{BASH_VERSION:-}}\" ] && shopt -q -o history; then case \"$(history 1)\" in *{variable}*) history -d \"$HISTCMD\" 2>/dev/null;; esac; fi; "
+        );
+        let mut lines = vec![format!("{clear_history}{variable}=''\r").into_bytes()];
         lines.extend(encoded.as_bytes().chunks(384).map(|chunk| {
             format!(
-                "{variable}=\"${{{variable}}}{}\"\r",
+                "{clear_history}{variable}=\"${{{variable}}}{}\"\r",
                 std::str::from_utf8(chunk).unwrap()
             )
             .into_bytes()
         }));
         lines.push(format!(
-            "printf '\\036{nonce}B\\037'; sh -c \"$(printf %s \"${variable}\" | base64 -d)\" </dev/null 2>&1; unset {variable}; printf '\\036{nonce}E\\037'\r"
+            "{clear_history}printf '\\036{nonce}B\\037'; sh -c \"$(printf %s \"${variable}\" | base64 -d)\" </dev/null 2>&1; unset {variable}; printf '\\036{nonce}E\\037'\r"
         ).into_bytes());
         self.running = Some(Running {
             monitoring: false,
@@ -941,7 +944,7 @@ mod tests {
             .iter()
             .map(|line| {
                 let text = std::str::from_utf8(line).unwrap();
-                text.split_once('}').unwrap().1.trim_end_matches("\"\r")
+                text.rsplit_once('}').unwrap().1.trim_end_matches("\"\r")
             })
             .collect();
         assert_eq!(
@@ -950,6 +953,25 @@ mod tests {
                 .unwrap(),
             command.as_bytes()
         );
+    }
+
+    #[test]
+    fn internal_query_lines_remove_themselves_from_bash_history() {
+        let mut shell = shell();
+        let (reply, _answer) = mpsc::channel();
+        let lines = shell
+            .execute(ExecRequest {
+                command: "printf hello".into(),
+                reply,
+            })
+            .unwrap();
+        for line in &lines {
+            let text = std::str::from_utf8(line).unwrap();
+            assert!(text.starts_with(' '));
+            assert!(text.contains("shopt -q -o history"));
+            assert!(text.contains("case \"$(history 1)\""));
+            assert!(text.contains("history -d \"$HISTCMD\" 2>/dev/null"));
+        }
     }
 
     #[cfg(unix)]
