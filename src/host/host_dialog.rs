@@ -1,9 +1,15 @@
+use std::cell::Cell;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::time::Duration;
 
+use gpui_kit::base::{
+    Align, DeferredPopover, GlobalState, POPUP_PRIORITY, Positioner, TestSupportExt as _,
+    actions::Cancel,
+};
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, IconName, IndexPath, Selectable as _, Sizable as _,
-    WindowExt as _,
+    ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, IndexPath, Placement,
+    Selectable as _, Sizable as _, ThemeStyled as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     collapsible::Collapsible,
@@ -12,8 +18,8 @@ use gpui_kit::component::{
     form::{Field, Form},
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
-    menu::{DropdownMenu as _, PopupMenuItem},
     notification::Notification,
+    scroll::Scrollbar,
     searchable_list::{SearchableListItem, SearchableVec},
     select::{Select, SelectState},
     tag::Tag,
@@ -309,6 +315,14 @@ pub struct HostForm {
     /// A serial host's device and line.
     device: Entity<InputState>,
     baud: Entity<InputState>,
+    device_bounds: Rc<Cell<Bounds<Pixels>>>,
+    baud_bounds: Rc<Cell<Bounds<Pixels>>>,
+    ports_button_bounds: Rc<Cell<Bounds<Pixels>>>,
+    rates_button_bounds: Rc<Cell<Bounds<Pixels>>>,
+    open_serial_menu: Option<SerialFieldMenu>,
+    serial_menu_deferred: Option<DeferredPopover>,
+    serial_menu_focus: FocusHandle,
+    serial_menu_scroll: ScrollHandle,
     data_bits: Entity<SelectState<Vec<SharedString>>>,
     parity: Entity<SelectState<Vec<SharedString>>>,
     stop_bits: Entity<SelectState<Vec<SharedString>>>,
@@ -822,6 +836,14 @@ impl HostForm {
             monitor_ssh_ids,
             device,
             baud,
+            device_bounds: Rc::new(Cell::new(Bounds::default())),
+            baud_bounds: Rc::new(Cell::new(Bounds::default())),
+            ports_button_bounds: Rc::new(Cell::new(Bounds::default())),
+            rates_button_bounds: Rc::new(Cell::new(Bounds::default())),
+            open_serial_menu: None,
+            serial_menu_deferred: None,
+            serial_menu_focus: cx.focus_handle(),
+            serial_menu_scroll: ScrollHandle::new(),
             data_bits,
             parity,
             stop_bits,
@@ -871,6 +893,7 @@ impl HostForm {
         if self.protocol == protocol || self.protocol_lock.is_some() {
             return;
         }
+        self.close_serial_menu(cx);
         self.protocol = protocol;
         let placeholder = match (protocol, self.temporary) {
             (ProtocolKind::Serial, _) => t!("host.dialog.name_placeholder_serial"),
@@ -920,15 +943,53 @@ impl HostForm {
         cx.notify();
     }
 
+    fn toggle_serial_menu(
+        &mut self,
+        menu: SerialFieldMenu,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.open_serial_menu == Some(menu) {
+            self.close_serial_menu(cx);
+            return;
+        }
+        self.open_serial_menu = Some(menu);
+        self.serial_menu_deferred = Some(GlobalState::register_deferred_popover(cx));
+        self.serial_menu_scroll.set_offset(point(px(0.), px(0.)));
+        self.serial_menu_focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn close_serial_menu(&mut self, cx: &mut Context<Self>) {
+        if self.open_serial_menu.take().is_some() {
+            self.serial_menu_deferred = None;
+            cx.notify();
+        }
+    }
+
+    fn dismiss_serial_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(menu) = self.open_serial_menu.take() else {
+            return;
+        };
+        self.serial_menu_deferred = None;
+        match menu {
+            SerialFieldMenu::Ports => self.device.update(cx, |input, cx| input.focus(window, cx)),
+            SerialFieldMenu::Rates => self.baud.update(cx, |input, cx| input.focus(window, cx)),
+        }
+        cx.notify();
+    }
+
     fn set_device(&mut self, device: String, window: &mut Window, cx: &mut Context<Self>) {
         self.device
             .update(cx, |input, cx| input.set_value(device, window, cx));
+        self.dismiss_serial_menu(window, cx);
     }
 
     fn set_baud(&mut self, baud: u32, window: &mut Window, cx: &mut Context<Self>) {
         self.baud.update(cx, |input, cx| {
             input.set_value(baud.to_string(), window, cx)
         });
+        self.dismiss_serial_menu(window, cx);
     }
 
     /// The device and line the form describes, or what is wrong with them.
@@ -2253,69 +2314,264 @@ impl HostForm {
             )
     }
 
+    fn render_serial_ports_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let device = self.device.read(cx).value().trim().to_string();
+        let items: Vec<AnyElement> = match &self.ports {
+            None => vec![
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .px_2()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("host.dialog.looking_for_ports"))
+                    .into_any_element(),
+            ],
+            Some(found) if found.is_empty() => vec![
+                h_flex()
+                    .w_full()
+                    .items_center()
+                    .px_2()
+                    .py_1p5()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("host.dialog.no_ports"))
+                    .into_any_element(),
+            ],
+            Some(found) => found
+                .iter()
+                .enumerate()
+                .map(|(ix, port)| {
+                    let chosen = port.clone();
+                    self.serial_option_row(
+                        ("host-serial-port-option", ix),
+                        SharedString::from(port.clone()),
+                        *port == device,
+                        cx.listener(move |this, _, window, cx| {
+                            this.set_device(chosen.clone(), window, cx);
+                        }),
+                        cx,
+                    )
+                })
+                .collect(),
+        };
+        let footer = v_flex()
+            .w_full()
+            .child(div().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("host-serial-ports-refresh")
+                    .test_support()
+                    .aria_label(t!("host.dialog.look_for_ports_again"))
+                    .w_full()
+                    .items_center()
+                    .gap_1p5()
+                    .px_2()
+                    .py_1()
+                    .rounded(cx.theme().radius)
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .cursor_pointer()
+                    .hover(|this| {
+                        this.bg(cx.theme().accent.opacity(0.7))
+                            .text_color(cx.theme().accent_foreground)
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        GlobalState::suppress_text_selection(cx);
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.look_for_ports(window, cx);
+                    }))
+                    .child(Icon::new(crate::app::CatalogIcon::RefreshCw).xsmall())
+                    .child(t!("host.dialog.look_for_ports_again")),
+            )
+            .into_any_element();
+        self.render_serial_field_menu(
+            "host-serial-ports-menu",
+            self.device_bounds.get(),
+            self.ports_button_bounds.clone(),
+            items,
+            Some(footer),
+            cx,
+        )
+    }
+
+    fn render_serial_rates_menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let baud = self.baud.read(cx).value().trim().parse::<u32>().ok();
+        let items = COMMON_BAUD_RATES
+            .iter()
+            .enumerate()
+            .map(|(ix, &rate)| {
+                self.serial_option_row(
+                    ("host-serial-rate-option", ix),
+                    SharedString::from(rate.to_string()),
+                    baud == Some(rate),
+                    cx.listener(move |this, _, window, cx| {
+                        this.set_baud(rate, window, cx);
+                    }),
+                    cx,
+                )
+            })
+            .collect();
+        self.render_serial_field_menu(
+            "host-serial-rates-menu",
+            self.baud_bounds.get(),
+            self.rates_button_bounds.clone(),
+            items,
+            None,
+            cx,
+        )
+    }
+
+    fn serial_option_row(
+        &self,
+        id: impl Into<ElementId>,
+        label: SharedString,
+        selected: bool,
+        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        cx: &App,
+    ) -> AnyElement {
+        h_flex()
+            .id(id)
+            .test_support()
+            .aria_label(label.clone())
+            .w_full()
+            .min_w_0()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded(cx.theme().radius)
+            .text_sm()
+            .cursor_pointer()
+            .when(selected, |this| {
+                this.bg(cx.theme().tokens.accent)
+                    .text_color(cx.theme().accent_foreground)
+            })
+            .when(!selected, |this| {
+                this.text_color(cx.theme().popover_foreground)
+                    .hover(|this| {
+                        this.bg(cx.theme().accent.opacity(0.7))
+                            .text_color(cx.theme().accent_foreground)
+                    })
+            })
+            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                window.prevent_default();
+                GlobalState::suppress_text_selection(cx);
+            })
+            .on_click(on_click)
+            .child(div().flex_1().min_w_0().truncate().child(label))
+            .child(
+                Icon::new(IconName::Check)
+                    .xsmall()
+                    .flex_shrink_0()
+                    .when(!selected, |icon| icon.invisible()),
+            )
+            .into_any_element()
+    }
+
+    fn render_serial_field_menu(
+        &self,
+        id: &'static str,
+        anchor_bounds: Bounds<Pixels>,
+        toggle_bounds: Rc<Cell<Bounds<Pixels>>>,
+        items: Vec<AnyElement>,
+        footer: Option<AnyElement>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let menu = v_flex()
+            .id(id)
+            .test_support()
+            .occlude()
+            .track_focus(&self.serial_menu_focus)
+            .w(anchor_bounds.size.width)
+            .popover_style(cx)
+            .p_1()
+            .on_action(cx.listener(|this, _: &Cancel, window, cx| {
+                cx.stop_propagation();
+                this.dismiss_serial_menu(window, cx);
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    window.prevent_default();
+                    cx.stop_propagation();
+                    this.dismiss_serial_menu(window, cx);
+                }
+            }))
+            .on_mouse_down_out(cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                if !toggle_bounds.get().contains(&event.position) {
+                    this.close_serial_menu(cx);
+                }
+            }))
+            .child(
+                div()
+                    .relative()
+                    .w_full()
+                    .child(
+                        v_flex()
+                            .id((ElementId::from(id), "items"))
+                            .w_full()
+                            .gap_y_0p5()
+                            .max_h(rems(16.))
+                            .overflow_y_scroll()
+                            .track_scroll(&self.serial_menu_scroll)
+                            .children(items),
+                    )
+                    .child(Scrollbar::vertical(&self.serial_menu_scroll)),
+            )
+            .when_some(footer, |surface, footer| surface.child(footer));
+        deferred(
+            Positioner::side(anchor_bounds)
+                .placement(Placement::Bottom)
+                .align(Align::Start)
+                .offset(px(6.))
+                .margin(px(8.))
+                .occlude()
+                .child(menu),
+        )
+        .with_priority(POPUP_PRIORITY)
+        .into_any_element()
+    }
+
     /// A serial host's fields: the device and its rate on one row, how
     /// each character is framed on the next, four across.
     fn serial_fields(&self, form: Form, cx: &mut Context<Self>) -> Form {
-        let this = cx.entity().downgrade();
-        let ports = self.ports.clone();
-        let device = self.device.read(cx).value().trim().to_string();
-        let ports_menu = Button::new("host-serial-ports")
-            .ghost()
-            .xsmall()
-            .icon(IconName::ChevronDown)
-            .tooltip(t!("host.dialog.serial_ports"))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                let menu = match &ports {
-                    None => menu.item(
-                        PopupMenuItem::new(t!("host.dialog.looking_for_ports")).disabled(true),
-                    ),
-                    Some(found) if found.is_empty() => {
-                        menu.item(PopupMenuItem::new(t!("host.dialog.no_ports")).disabled(true))
-                    }
-                    Some(found) => found.iter().fold(menu, |menu, port| {
-                        let (this, chosen) = (this.clone(), port.clone());
-                        menu.item(
-                            PopupMenuItem::new(port.clone())
-                                .checked(*port == device)
-                                .on_click(move |_, window, cx| {
-                                    this.update(cx, |form, cx| {
-                                        form.set_device(chosen.clone(), window, cx)
-                                    })
-                                    .ok();
-                                }),
-                        )
-                    }),
-                };
-                let this = this.clone();
-                menu.separator().item(
-                    PopupMenuItem::new(t!("host.dialog.look_for_ports_again")).on_click(
-                        move |_, window, cx| {
-                            this.update(cx, |form, cx| form.look_for_ports(window, cx))
-                                .ok();
-                        },
-                    ),
-                )
-            });
-        let this = cx.entity().downgrade();
-        let baud = self.baud.read(cx).value().trim().parse::<u32>().ok();
-        let rates_menu = Button::new("host-serial-rates")
-            .ghost()
-            .xsmall()
-            .icon(IconName::ChevronDown)
-            .tooltip(t!("host.dialog.baud_rates"))
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                COMMON_BAUD_RATES.iter().fold(menu, |menu, rate| {
-                    let (this, rate) = (this.clone(), *rate);
-                    menu.item(
-                        PopupMenuItem::new(rate.to_string())
-                            .checked(baud == Some(rate))
-                            .on_click(move |_, window, cx| {
-                                this.update(cx, |form, cx| form.set_baud(rate, window, cx))
-                                    .ok();
-                            }),
-                    )
-                })
-            });
+        let open_menu = self.open_serial_menu;
+        let ports_toggle = div()
+            .on_prepaint({
+                let bounds = self.ports_button_bounds.clone();
+                move |rect, _, _| bounds.set(rect)
+            })
+            .child(
+                Button::new("host-serial-ports")
+                    .ghost()
+                    .xsmall()
+                    .selected(open_menu == Some(SerialFieldMenu::Ports))
+                    .icon(IconName::ChevronDown)
+                    .tooltip(t!("host.dialog.serial_ports"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_serial_menu(SerialFieldMenu::Ports, window, cx);
+                    })),
+            );
+        let rates_toggle = div()
+            .on_prepaint({
+                let bounds = self.rates_button_bounds.clone();
+                move |rect, _, _| bounds.set(rect)
+            })
+            .child(
+                Button::new("host-serial-rates")
+                    .ghost()
+                    .xsmall()
+                    .selected(open_menu == Some(SerialFieldMenu::Rates))
+                    .icon(IconName::ChevronDown)
+                    .tooltip(t!("host.dialog.baud_rates"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.toggle_serial_menu(SerialFieldMenu::Rates, window, cx);
+                    })),
+            );
         // The device and its rate in a row of three: a quarter of the form
         // leaves no room for 115200 beside the rate's menu.
         let line = Form::new()
@@ -2326,10 +2582,22 @@ impl HostForm {
                     .required(true)
                     .col_span(2)
                     .child(
-                        Input::new(&self.device)
-                            .id("host-serial-device")
-                            .small()
-                            .suffix(ports_menu),
+                        div()
+                            .relative()
+                            .w_full()
+                            .on_prepaint({
+                                let bounds = self.device_bounds.clone();
+                                move |rect, _, _| bounds.set(rect)
+                            })
+                            .child(
+                                Input::new(&self.device)
+                                    .id("host-serial-device")
+                                    .small()
+                                    .suffix(ports_toggle),
+                            )
+                            .when(open_menu == Some(SerialFieldMenu::Ports), |field| {
+                                field.child(self.render_serial_ports_menu(cx))
+                            }),
                     ),
             )
             .child(
@@ -2337,10 +2605,22 @@ impl HostForm {
                     .label(t!("host.dialog.baud_rate"))
                     .required(true)
                     .child(
-                        Input::new(&self.baud)
-                            .id("host-serial-baud")
-                            .small()
-                            .suffix(rates_menu),
+                        div()
+                            .relative()
+                            .w_full()
+                            .on_prepaint({
+                                let bounds = self.baud_bounds.clone();
+                                move |rect, _, _| bounds.set(rect)
+                            })
+                            .child(
+                                Input::new(&self.baud)
+                                    .id("host-serial-baud")
+                                    .small()
+                                    .suffix(rates_toggle),
+                            )
+                            .when(open_menu == Some(SerialFieldMenu::Rates), |field| {
+                                field.child(self.render_serial_rates_menu(cx))
+                            }),
                     ),
             );
         form.child(Field::new().label_indent(false).col_span(4).child(line))
@@ -2842,6 +3122,15 @@ impl Render for HostForm {
         v_flex()
             .gap_2()
             .w_full()
+            .when(self.open_serial_menu.is_some(), |this| {
+                this.capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if event.keystroke.key == "escape" {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                        this.dismiss_serial_menu(window, cx);
+                    }
+                }))
+            })
             .child(form)
             .when(self.temporary, |form| {
                 form.child(
@@ -3008,6 +3297,13 @@ impl HostForm {
             None => form.child(self.credential_field(cx)),
         }
     }
+}
+
+/// Which serial input's full-width dropdown is currently open, if any.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SerialFieldMenu {
+    Ports,
+    Rates,
 }
 
 /// A device the device field gives as an example, the way this system

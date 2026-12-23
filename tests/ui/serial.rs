@@ -798,6 +798,68 @@ async fn a_serial_port_is_connected_to_without_saving_it(cx: &mut TestAppContext
     });
 }
 
+#[gpui_kit::test]
+async fn serial_field_dropdowns_match_their_input_widths_and_select_values(
+    cx: &mut TestAppContext,
+) {
+    let (handle, _) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| {
+        window.click("new-host-panel", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.within("host-protocol").click(2usize, cx);
+    });
+
+    // Serial device dropdown matches the full width of the device input.
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-serial-ports", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        let device = window.find("host-serial-device").bounds();
+        let menu = window.find("host-serial-ports-menu").bounds();
+        assert_eq!(menu.left(), device.left());
+        assert_eq!(menu.right(), device.right());
+        assert_eq!(menu.size.width, device.size.width);
+        assert!(menu.top() >= device.bottom());
+        assert!(window.find("host-serial-ports-refresh").visible());
+        // Escape dismisses the dropdown without closing the host dialog.
+        window.press("escape", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-serial-ports-menu").is_none());
+        assert!(window.find("host-serial-device").visible());
+        // Clicking the toggle twice opens and closes cleanly.
+        window.click("host-serial-ports", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("host-serial-ports-menu").visible());
+        window.click("host-serial-ports", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("host-serial-ports-menu").is_none());
+    });
+
+    // Baud rate dropdown matches the full width of the baud input and updates it.
+    in_frame(cx, handle, |window, cx| {
+        window.click("host-serial-rates", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        let baud = window.find("host-serial-baud").bounds();
+        let menu = window.find("host-serial-rates-menu").bounds();
+        assert_eq!(menu.left(), baud.left());
+        assert_eq!(menu.right(), baud.right());
+        assert_eq!(menu.size.width, baud.size.width);
+        assert!(menu.top() >= baud.bottom());
+        // COMMON_BAUD_RATES[3] is 9600.
+        window.click(("host-serial-rate-option", 3usize), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-serial-rates-menu").is_none());
+        assert_eq!(window.find("host-serial-baud").value(), Some("9600"));
+        window.press("escape", cx);
+    });
+}
+
 fn connection_settings(
     workspace: &Entity<Workspace>,
     cx: &mut TestAppContext,
