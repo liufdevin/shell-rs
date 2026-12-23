@@ -228,6 +228,68 @@ async fn files_dropped_on_a_serial_terminal_use_rz(cx: &mut TestAppContext) {
     dropped_files_use_rz(cx, true).await;
 }
 
+#[gpui_kit::test]
+async fn external_files_switch_tabs_and_upload_only_to_the_drop_target(cx: &mut TestAppContext) {
+    let telnet = Arc::new(FakeTerminalFactory::rz());
+    let serial = Arc::new(FakeTerminalFactory::rz());
+    let mut store = HostStore::empty();
+    let console =
+        store.insert_unnotified(HostDraft::serial("COM1", "COM1", Default::default(), None));
+    let switch = store.insert_unnotified(HostDraft::telnet("switch", "example.test", 23, None));
+    let (handle, workspace) = open_workspace_with_protocols(
+        cx,
+        store,
+        Arc::new(FakeTerminalFactory::default()),
+        Arc::new(FixedTelnetTerminalTransportProvider::new(telnet.clone())),
+        Arc::new(FixedSerialTerminalTransportProvider::new(serial.clone())),
+    );
+    for (host, id) in [(switch, 1), (console, 2)] {
+        in_frame(cx, handle, |window, cx| {
+            window.dispatch_action(Box::new(ConnectHost(host)), cx);
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+            remote_lifecycle(&workspace, RemoteTerminalId(id), cx) == TerminalLifecycle::Running
+        })
+        .await;
+    }
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", 2u64), cx);
+    });
+    let folder = tempfile::tempdir().unwrap();
+    let file = folder.path().join("cross-tab.txt");
+    std::fs::write(&file, b"target only").unwrap();
+    in_frame(cx, handle, |window, cx| {
+        let position = window.find(("terminal", 2u64)).bounds().center();
+        let paths = gpui_kit::ExternalPaths(vec![file].into());
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        let position = window.find(("terminal-tab", 1u64)).bounds().center();
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Pending { position }.to_platform_input(),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find(("terminal", 1u64)).visible());
+        assert_eq!(telnet.written_text(), "");
+        assert_eq!(serial.written_text(), "");
+        let position = window.find(("terminal-tab", 1u64)).bounds().center();
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, _| {
+        contains(&telnet.data(), b"cross-tab.txt")
+    })
+    .await;
+    assert_eq!(telnet.written_text(), "rz\r");
+    assert_eq!(serial.written_text(), "");
+    assert!(serial.data().is_empty());
+}
+
 struct DropLink {
     ssh: bool,
 }

@@ -721,6 +721,14 @@ pub enum CenterTab {
     Editor(EditorId),
 }
 
+/// Files dropped on a center tab header; `panel` is the dock panel's id.
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = shellrs, no_json)]
+pub struct DropFilesOnPanel {
+    pub panel: u64,
+    pub paths: Vec<PathBuf>,
+}
+
 /// Select one connected terminal for interactive input broadcast.
 #[derive(Action, Clone, PartialEq, Eq)]
 #[action(namespace = shellrs, no_json)]

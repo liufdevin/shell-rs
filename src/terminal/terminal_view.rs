@@ -1831,15 +1831,24 @@ impl TerminalView {
     /// the shell reads them, as Terminal.app and Windows Terminal do (issue
     /// #181). The terminal takes the focus, so typing goes on there.
     fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        self.drop_external_paths(paths.paths(), window, cx);
+    }
+
+    pub fn drop_external_paths(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.takes_dropped_files {
-            cx.emit(TerminalEvent::FilesDropped(paths.paths().to_vec()));
+            cx.emit(TerminalEvent::FilesDropped(paths.to_vec()));
             return;
         }
-        if paths.paths().is_empty() {
+        if paths.is_empty() {
             return;
         }
         window.focus(&self.focus_handle, cx);
-        self.send_input(TerminalInput::Paste(dropped_paths(paths.paths())), cx);
+        self.send_input(TerminalInput::Paste(dropped_paths(paths)), cx);
     }
 
     /// See [`TerminalEngine::zmodem_reply`].

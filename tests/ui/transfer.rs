@@ -451,6 +451,37 @@ async fn sftp_transfers_wait_their_turn_in_the_queue(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn external_drop_on_background_sftp_tab_confirms_its_remote_directory(
+    cx: &mut TestAppContext,
+) {
+    let (handle, _) = open_workspace_with_sftp(cx, Arc::new(FakeSftpProvider::default()));
+    open_test_explorer(cx, handle).await;
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        let position = window
+            .find(("terminal", INITIAL_WEB_TERMINAL))
+            .bounds()
+            .center();
+        let paths = gpui_kit::ExternalPaths(vec!["/tmp/文件.txt".into()].into());
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        let position = window.find(("explorer-tab", SFTP_TAB)).bounds().center();
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.find("upload-confirm").visible());
+        assert_eq!(window.find("upload-target").value(), Some("/home/tester"));
+    });
+}
+
+#[gpui_kit::test]
 async fn sftp_native_picker_and_external_drop_share_confirmation(cx: &mut TestAppContext) {
     let provider = Arc::new(FakeSftpProvider::default());
     let (handle, _) = open_workspace_with_sftp(cx, provider);

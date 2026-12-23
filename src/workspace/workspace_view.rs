@@ -30,18 +30,19 @@ use crate::app::{
     CloseLocalTerminal, CloseSettings, CloseTabs, CloseTerminal, CollapseAllGroups, ConnectGroup,
     ConnectHost, CopyAgentSkill, CopyHostAddress, CopyHostId, CopyTerminal,
     CopyTerminalFindResults, DeleteGroup, DeleteHost, DisconnectTerminal, DismissTerminalFind,
-    DuplicateHost, DuplicateTerminal, EditHost, ExpandAllGroups, ExplorerAction, ExplorerCommand,
-    ExplorerShortcut, FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, FlashingAction,
-    FocusSearch, InstallAgentSkill, InstallCliCommand, MaximizeWindow, MoveHostNode, NewChildGroup,
-    NewCommandTerminal, NewGroup, NewHost, NewHostInGroup, NewLocalTerminal,
-    NewTemporaryConnection, OpenExplorer, OpenFlashing, OpenLocalTerminalOptions, OpenSettings,
-    PasteTerminal, QuickConnect, ReconnectTerminal, RefreshCliIntegration, RemoveAgentSkill,
-    RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal, RestartLocalTerminal,
-    RestoreWindow, ReturnDetachedTab, ScrollTerminalPageDown, ScrollTerminalPageUp,
-    SelectAllTerminal, SendBreak, SendSerialHex, SetFileSizeFormat, SetHostMenuSort, ShowOrHideApp,
-    StartLocalTerminal, StartTerminalRecording, StopTerminalRecording, ToggleFrontSyncBrowsing,
-    ToggleHiddenFiles, ToggleHostDetails, ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme,
-    ToolKind, ZoomIn, ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
+    DropFilesOnPanel, DuplicateHost, DuplicateTerminal, EditHost, ExpandAllGroups, ExplorerAction,
+    ExplorerCommand, ExplorerShortcut, FindInTerminal, FindNextInTerminal, FindPreviousInTerminal,
+    FlashingAction, FocusSearch, InstallAgentSkill, InstallCliCommand, MaximizeWindow,
+    MoveHostNode, NewChildGroup, NewCommandTerminal, NewGroup, NewHost, NewHostInGroup,
+    NewLocalTerminal, NewTemporaryConnection, OpenExplorer, OpenFlashing, OpenLocalTerminalOptions,
+    OpenSettings, PasteTerminal, QuickConnect, ReconnectTerminal, RefreshCliIntegration,
+    RemoveAgentSkill, RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal,
+    RestartLocalTerminal, RestoreWindow, ReturnDetachedTab, ScrollTerminalPageDown,
+    ScrollTerminalPageUp, SelectAllTerminal, SendBreak, SendSerialHex, SetFileSizeFormat,
+    SetHostMenuSort, ShowOrHideApp, StartLocalTerminal, StartTerminalRecording,
+    StopTerminalRecording, ToggleFrontSyncBrowsing, ToggleHiddenFiles, ToggleHostDetails,
+    ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme, ToolKind, ZoomIn, ZoomOut, ZoomReset,
+    ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
 };
 use crate::app::{
     ClearTerminalLog, DeleteTerminalLog, SetSerialBackspace, ToggleSerialReceiveHex,
@@ -3400,6 +3401,95 @@ impl Workspace {
             panel.update(cx, |panel, cx| panel.execute(action.command(), window, cx));
         }
     }
+
+    fn on_drop_files_on_panel(
+        &mut self,
+        action: &DropFilesOnPanel,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if action.paths.is_empty() {
+            return;
+        }
+        let panel_id = PanelId::from_u64(action.panel);
+        let Some(tab) = self.center_tab_for_panel(panel_id) else {
+            return;
+        };
+        if let Some((group, _)) = self.center_tab_location(tab, cx) {
+            self.activate_tab(
+                Some(group.downgrade()),
+                EntityId::from(action.panel),
+                window,
+                cx,
+            );
+        }
+        match tab {
+            CenterTab::Terminal(id) => {
+                self.upload_dropped(id, &action.paths, window, cx);
+            }
+            CenterTab::LocalTerminal(id) => {
+                let Some(panel) = self.local_terminals.get(&id) else {
+                    return;
+                };
+                let terminal = panel.read(cx).terminal().clone();
+                terminal.update(cx, |view, cx| {
+                    view.drop_external_paths(&action.paths, window, cx)
+                });
+            }
+            CenterTab::Explorer(id) => {
+                let Some(panel) = self.explorers.get(&id) else {
+                    return;
+                };
+                let target = panel.read(cx).remote().read(cx).path();
+                self.on_explorer_action(
+                    &ExplorerAction::new(
+                        id,
+                        ExplorerCommand::UploadPaths {
+                            paths: action.paths.clone(),
+                            target,
+                        },
+                    ),
+                    window,
+                    cx,
+                );
+            }
+            CenterTab::Flashing => {
+                if let Some(path) = action.paths.iter().find(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("img"))
+                }) {
+                    self.on_flashing_action(
+                        &FlashingAction(crate::flashing::FlashingCommand::SelectFirmwarePath(
+                            path.clone(),
+                        )),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            CenterTab::RkFlashing => {
+                if let Some(path) = action.paths.iter().find(|path| {
+                    path.extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("img"))
+                }) {
+                    self.on_rk_flashing_action(
+                        &crate::app::RkFlashingAction(
+                            crate::rk_flashing::RkFlashingCommand::SelectFirmwarePath(path.clone()),
+                        ),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            CenterTab::Editor(_)
+            | CenterTab::Settings
+            | CenterTab::SerialAssistant
+            | CenterTab::SerialCommandEditor => {}
+        }
+    }
+
     /// File-list shortcuts go to the explorer holding focus, not the tab
     /// activated last: two SFTP tabs can sit side by side in split groups.
     fn on_explorer_shortcut(
@@ -5484,6 +5574,7 @@ impl Workspace {
             .on_action(cx.listener(Self::on_delete_terminal_log))
             .on_action(cx.listener(Self::on_open_explorer))
             .on_action(cx.listener(Self::on_explorer_action))
+            .on_action(cx.listener(Self::on_drop_files_on_panel))
             .on_action(cx.listener(Self::on_toggle_front_sync_browsing))
             .on_action(cx.listener(Self::on_explorer_shortcut))
             .on_action(cx.listener(Self::on_close_terminal))

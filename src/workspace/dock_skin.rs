@@ -296,12 +296,13 @@ impl TabGroupRenderer for WorkspaceTabBar {
         let state = self.broadcast.get();
         if state.node != Some(group.node()) {
             return if self.center_groups.borrow().contains(&group.node()) {
-                wheel_scrolls_tabs(self.tabs.render(group, window, cx)).into_any_element()
+                wheel_scrolls_tabs(self.tabs.render(group, &self.target, window, cx))
+                    .into_any_element()
             } else {
                 self.skin.render_tab_bar(group, window, cx)
             };
         }
-        let tabs = self.tabs.render(group, window, cx);
+        let tabs = self.tabs.render(group, &self.target, window, cx);
         h_flex()
             .w_full()
             .bg(cx.theme().tokens.tab_bar)

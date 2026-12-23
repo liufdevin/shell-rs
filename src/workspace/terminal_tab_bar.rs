@@ -17,6 +17,7 @@ use gpui_kit::{
 };
 
 use crate::{
+    app::DropFilesOnPanel,
     flashing::FlashingPanel,
     i18n::t,
     terminal::{LocalTerminalPanel, TerminalPanel},
@@ -31,6 +32,7 @@ impl TerminalTabBar {
     pub(super) fn render(
         &self,
         group: &TabGroupContext,
+        target: &FocusHandle,
         window: &mut Window,
         cx: &mut App,
     ) -> AnyElement {
@@ -59,6 +61,10 @@ impl TerminalTabBar {
             .into_iter()
             .map(|(index, panel)| {
                 let id = panel.panel_id(cx);
+                let panel_id = id.as_u64();
+                let drop_target = target.clone();
+                let hover_group = group.clone();
+                let can_select_on_drag = !group.is_collapsed();
                 let title = title(panel, window, cx);
                 let unread = unread(panel, cx);
                 let drag = group
@@ -73,7 +79,10 @@ impl TerminalTabBar {
                         move |_, window, cx| group.select_tab(index, window, cx)
                     })
                     .when(!group.is_collapsed(), |tab| {
-                        tab.when_some(drag, |tab, drag| {
+                        tab.drag_over::<ExternalPaths>(|tab, _, _, cx| {
+                            tab.border_l_2().border_color(cx.theme().drag_border)
+                        })
+                        .when_some(drag, |tab, drag| {
                             tab.on_drag(drag, {
                                 let panel = panel.clone();
                                 move |drag, offset, _, cx| {
@@ -113,6 +122,26 @@ impl TerminalTabBar {
                     .relative()
                     .flex_shrink_0()
                     .child(tab)
+                    .on_drag_move(move |event: &DragMoveEvent<ExternalPaths>, window, cx| {
+                        if can_select_on_drag && event.bounds.contains(&event.event.position) {
+                            hover_group.select_tab(index, window, cx);
+                        }
+                    })
+                    .on_drop(move |paths: &ExternalPaths, window, cx| {
+                        let paths = paths.paths().to_vec();
+                        if paths.is_empty() {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        drop_target.dispatch_action(
+                            &DropFilesOnPanel {
+                                panel: panel_id,
+                                paths,
+                            },
+                            window,
+                            cx,
+                        );
+                    })
                     .when(unread, |frame| {
                         frame.child(
                             div()
