@@ -18,8 +18,8 @@ flashing.settings.key_writing:
   zh-CN: 写入秘钥功能
   en: Key writing
 flashing.settings.key_writing_description:
-  zh-CN: 默认隐藏。打开前需要验证密码，仅在本次运行有效；关闭或重启后恢复隐藏。
-  en: Hidden by default. Enabling requires a password and lasts only for this run; disabling or restarting hides it again.
+  zh-CN: 验证密码后打开，重启后保持开启。每次启动后首次写入仍需验证操作密码。
+  en: Enter the enable password once to keep this feature on across restarts. The first write after each launch still requires the write password.
 flashing.native.title:
   zh-CN: 固件工具
   en: Firmware tools

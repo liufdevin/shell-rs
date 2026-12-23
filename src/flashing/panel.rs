@@ -2697,6 +2697,7 @@ impl FlashingPanel {
             return;
         }
         let mut changed = false;
+        changed |= self.poll_native_work(cx);
         #[cfg(windows)]
         if self.watch_devices && self.phase != Phase::Stopped {
             let watch = self
@@ -2708,7 +2709,6 @@ impl FlashingPanel {
                 self.handle_event(event);
             }
         }
-        changed |= self.poll_native_work(cx);
         changed |= self.poll_source();
         changed |= self.apply_source_reload();
         changed |= self.poll_native_scan(cx);
@@ -2869,6 +2869,8 @@ impl FlashingPanel {
                     };
                     if active_targets.iter().any(|(_, id)| id == &instance) {
                         self.native_attempted.insert(instance.clone());
+                    } else if self.last_result == Some(false) && self.native_scan.is_none() {
+                        self.native_attempted.remove(&instance);
                     }
                     self.fel_devices.insert(instance);
                 } else {
@@ -7002,7 +7004,6 @@ mod tests {
             panel.tick(cx);
             assert_eq!(scans.load(Ordering::SeqCst), 1);
 
-            panel.handle_event(usb_event(Instant::now(), false));
             panel.handle_event(usb_event(Instant::now(), true));
             for _ in 0..200 {
                 panel.tick(cx);
@@ -7013,9 +7014,31 @@ mod tests {
             }
             assert_eq!(scans.load(Ordering::SeqCst), 2);
             assert_eq!(panel.phase, Phase::Burning);
+            for _ in 0..200 {
+                panel.tick(cx);
+                if panel.native_task.is_none() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(panel.last_result, Some(false));
+            panel.tick(cx);
+            assert_eq!(scans.load(Ordering::SeqCst), 2);
+
+            panel.handle_event(usb_event(Instant::now(), false));
+            panel.handle_event(usb_event(Instant::now(), true));
+            for _ in 0..200 {
+                panel.tick(cx);
+                if panel.native_task.is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert_eq!(scans.load(Ordering::SeqCst), 3);
+            assert_eq!(panel.phase, Phase::Burning);
             panel.stop(cx);
             assert!(!panel.begin_auto_native_burn(cx));
-            assert_eq!(scans.load(Ordering::SeqCst), 2);
+            assert_eq!(scans.load(Ordering::SeqCst), 3);
         });
     }
 

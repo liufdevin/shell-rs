@@ -84,9 +84,11 @@ impl SettingsStore {
                 )
             }
         };
+        let key_write_access = crate::flashing::KeyWriteAccess::default();
+        key_write_access.set_enabled(settings.flashing_key_writing_enabled);
         (
             Self {
-                key_write_access: Default::default(),
+                key_write_access,
                 settings,
                 path: Some(path),
             },
@@ -159,6 +161,10 @@ impl SettingsStore {
         );
         if self.settings == before {
             return None;
+        }
+        if self.settings.flashing_key_writing_enabled != before.flashing_key_writing_enabled {
+            self.key_write_access
+                .set_enabled(self.settings.flashing_key_writing_enabled);
         }
         Some(self.write())
     }

@@ -1,7 +1,7 @@
-//! Allwinner eMMC Secure Storage binary format (6 MiB physical reserved area)
+//! Allwinner Secure Storage binary format
 //! and `sunxi_info` / `szbaijie_key` helpers.
 //!
-//! Layout on the eMMC User Data Area (matching Allwinner `secure_storage.c`):
+//! Layout on eMMC and UFS (matching Allwinner `secure_storage.c`):
 //! - Start offset: `6 MiB` (sector `12288`, 4 KiB block `1536`)
 //! - Block size: `4096` bytes (`8` sectors of `512` bytes)
 //! - Two copies per item: primary at `1536 + 2 * id`, backup at `1536 + 2 * id + 1`
@@ -286,6 +286,26 @@ impl SecureStorageMap {
         }
     }
 
+    pub fn decode_nand(block: &[u8]) -> Result<Self, String> {
+        if block.len() != SECURE_STORAGE_BLOCK_SIZE {
+            return Err("invalid NAND secure storage map size".into());
+        }
+        if is_uniform_byte(block, 0) || is_uniform_byte(block, 0xff) {
+            return Ok(Self::empty());
+        }
+        match check_map_block(block) {
+            MapCheck::Valid => parse_map_entries(&block[..MAP_DATA_LEN]),
+            MapCheck::BadMagic if is_uniform_byte(&block[MAP_MAGIC_OFFSET..], 0) => {
+                let legacy = parse_map_entries(&block[..MAP_DATA_LEN])?;
+                if legacy.entries.is_empty() {
+                    return Err("invalid NAND secure storage map".into());
+                }
+                Ok(legacy)
+            }
+            _ => Err("invalid NAND secure storage map".into()),
+        }
+    }
+
     /// Decode item 0 from its primary (`copy0`) and backup (`copy1`) 4 KiB blocks.
     pub fn decode_pair(copy0: &[u8], copy1: &[u8]) -> Result<Self, String> {
         if copy0.len() != SECURE_STORAGE_BLOCK_SIZE || copy1.len() != SECURE_STORAGE_BLOCK_SIZE {
@@ -314,7 +334,7 @@ impl SecureStorageMap {
         {
             return Ok(parsed);
         }
-        Err("unrecognized or corrupted eMMC secure storage map".into())
+        Err("unrecognized or corrupted secure storage map".into())
     }
 
     /// All entries currently present in the map.
@@ -411,7 +431,7 @@ pub fn decode_store_object_pair(copy0: &[u8], copy1: &[u8]) -> Result<StoreObjec
     decode_store_object_block(copy0).or_else(|_| decode_store_object_block(copy1))
 }
 
-fn decode_store_object_block(block: &[u8]) -> Result<StoreObject, String> {
+pub fn decode_store_object_block(block: &[u8]) -> Result<StoreObject, String> {
     if block.len() < STORE_OBJECT_SIZE {
         return Err("secure object block is shorter than store_object_t".into());
     }
@@ -674,5 +694,29 @@ sunxi_serial      : abcdef0123456789
         assert_eq!(item_block_offset(0).unwrap(), 1536);
         assert_eq!(item_block_offset(1).unwrap(), 1538);
         assert!(item_block_offset(32).is_err());
+    }
+
+    #[test]
+    fn nand_map_uses_a_single_block_and_rejects_corrupt_data() {
+        let mut map = SecureStorageMap::empty();
+        map.upsert(DEFAULT_KEY_NAME, STORE_OBJECT_SIZE).unwrap();
+        let block = map.encode().unwrap();
+        let decoded = SecureStorageMap::decode_nand(&block).unwrap();
+        assert_eq!(decoded.find(DEFAULT_KEY_NAME).unwrap().index, 1);
+        assert!(
+            SecureStorageMap::decode_nand(&[0u8; SECURE_STORAGE_BLOCK_SIZE])
+                .unwrap()
+                .entries()
+                .is_empty()
+        );
+        assert!(
+            SecureStorageMap::decode_nand(&[0xffu8; SECURE_STORAGE_BLOCK_SIZE])
+                .unwrap()
+                .entries()
+                .is_empty()
+        );
+        let mut corrupt = block;
+        corrupt[SECURE_STORAGE_BLOCK_SIZE - 8] ^= 0x55;
+        assert!(SecureStorageMap::decode_nand(&corrupt).is_err());
     }
 }

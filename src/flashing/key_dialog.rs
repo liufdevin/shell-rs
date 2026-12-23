@@ -36,7 +36,7 @@ enum WriteMode {
 
 enum ReviewError {
     DeviceChanged,
-    FetchFailed,
+    FetchFailed(SharedString),
 }
 
 #[derive(Clone)]
@@ -239,7 +239,6 @@ pub fn open_key_manager_dialog(
 
 struct KeyEnableForm {
     settings: Entity<SettingsStore>,
-    access: KeyWriteAccess,
     password: Entity<InputState>,
     error: Option<SharedString>,
 }
@@ -249,8 +248,10 @@ impl KeyEnableForm {
         let entered = Zeroizing::new(self.password.read(cx).value().to_string());
         if entered.is_empty() {
             self.error = Some(t!("flashing.key.enable_empty"));
-        } else if self.access.enable(&entered) {
-            self.settings.update(cx, |_, cx| cx.notify());
+        } else if KeyWriteAccess::verify_enable_password(&entered) {
+            self.settings.update(cx, |store, cx| {
+                store.update(|settings| settings.flashing_key_writing_enabled = true, cx)
+            });
             window.close_dialog(cx);
             return;
         } else {
@@ -297,10 +298,10 @@ pub(crate) fn toggle_key_writing(
     if window.has_active_dialog(cx) {
         return;
     }
-    let access = settings.read(cx).key_write_access.clone();
-    if access.enabled() {
-        access.disable();
-        settings.update(cx, |_, cx| cx.notify());
+    if settings.read(cx).key_write_access.enabled() {
+        settings.update(cx, |store, cx| {
+            store.update(|settings| settings.flashing_key_writing_enabled = false, cx)
+        });
         return;
     }
     let password = cx.new(|cx| {
@@ -310,7 +311,6 @@ pub(crate) fn toggle_key_writing(
     });
     let form = cx.new(|_| KeyEnableForm {
         settings,
-        access,
         password,
         error: None,
     });
@@ -752,9 +752,9 @@ impl KeyManagerView {
                     let key = service
                         .fetch_key(platform.as_deref().unwrap_or_default(), &uid)
                         .map(Zeroizing::new)
-                        .map_err(|_| ReviewError::FetchFailed)?;
+                        .map_err(|error| ReviewError::FetchFailed(error.into()))?;
                     if key.len() != AUTH_KEY_LEN || !key.bytes().all(|b| b.is_ascii_graphic()) {
-                        return Err(ReviewError::FetchFailed);
+                        return Err(ReviewError::FetchFailed(t!("flash_keys.fetch_failed")));
                     }
                     Ok(key)
                 })
@@ -768,10 +768,10 @@ impl KeyManagerView {
                         this.record(&target, KeyOperation::Rejected);
                         this.status = Some(StatusBanner::Error(t!("flash_keys.changed")));
                     }
-                    Err(ReviewError::FetchFailed) => {
+                    Err(ReviewError::FetchFailed(message)) => {
                         // Keep the verified device selection for an offline retry.
                         this.record(&target, KeyOperation::Rejected);
-                        this.status = Some(StatusBanner::Error(t!("flash_keys.fetch_failed")));
+                        this.status = Some(StatusBanner::Error(message));
                     }
                     Ok(key) => this.review_write(target, key, window, cx),
                 }

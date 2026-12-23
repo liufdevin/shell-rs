@@ -52,8 +52,26 @@ flash_keys.comparing:
   zh-CN: "正在核对设备和密钥…"
   en: "Checking device and key…"
 flash_keys.fetch_failed:
-  zh-CN: "未能安全获取密钥。请检查授权服务证书、网络和平台名，或手动输入密钥。"
-  en: "Couldn’t fetch the key securely. Check the server certificate, connection and platform, or enter a key manually."
+  zh-CN: "授权服务未返回有效的密钥。请稍后重试或手动输入密钥。"
+  en: "The authorization service didn’t return a valid key. Retry later or enter a key manually."
+flash_keys.fetch_invalid_platform:
+  zh-CN: 请求平台名无效，应以 a 或 t 开头并仅包含字母、数字、连字符或下划线。
+  en: "Enter a valid platform name starting with a or t, containing only letters, digits, hyphens or underscores."
+flash_keys.fetch_invalid_uid:
+  zh-CN: 未读取到有效的设备 UID，无法从授权服务获取密钥。
+  en: No valid device UID was read, so the key cannot be fetched from the authorization service.
+flash_keys.fetch_connect:
+  zh-CN: HTTPS 和 HTTP 均无法连接授权服务，请检查网络和系统代理后重试。
+  en: Couldn’t connect to the authorization service over HTTPS or HTTP. Check the network and system proxy, then try again.
+flash_keys.fetch_timeout:
+  zh-CN: 连接授权服务超时，请检查网络后重试或手动输入密钥。
+  en: The authorization service timed out. Check the network, then retry or enter a key manually.
+flash_keys.fetch_network:
+  zh-CN: 无法从授权服务获取密钥，请检查网络后重试或手动输入密钥。
+  en: Couldn’t get the key from the authorization service. Check the network, retry, or enter a key manually.
+flash_keys.fetch_server_rejected:
+  zh-CN: 授权服务返回错误（HTTP %{status}），未能获取密钥。请稍后重试或手动输入密钥。
+  en: "The authorization service returned HTTP %{status}, so the key wasn’t issued. Retry later or enter a key manually."
 flash_keys.conflict:
   zh-CN: "此密钥已在其他设备上出现，已阻止写入。请核对密钥来源。"
   en: "This key was seen on another device. Check its origin before writing."

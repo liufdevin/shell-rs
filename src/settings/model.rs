@@ -53,6 +53,7 @@ pub struct AppSettings {
     pub flashing_post_action: crate::flashing::FlashPostAction,
     pub flashing_auto_flash: Option<bool>,
     pub flashing_enabled: bool,
+    pub flashing_key_writing_enabled: bool,
     pub flashing_partition_mode: bool,
     pub flashing_firmware_path: Option<PathBuf>,
     pub flashing_recent_limit: Option<usize>,
