@@ -958,12 +958,23 @@ impl TerminalView {
             .update(cx, |engine, _| engine.enable_reconnect_on_enter());
     }
 
+    pub(super) fn clear_ended_actions(&mut self, cx: &mut Context<Self>) {
+        self.reconnect_action = None;
+        self.close_action = None;
+        self.engine
+            .update(cx, |engine, _| engine.disable_reconnect_on_enter());
+    }
+
     pub(super) fn set_cancel_action(&mut self, cancel: impl Action) {
         self.cancel_action = Some(Box::new(cancel));
     }
 
-    pub(crate) fn resume_command_prompt(&self, message: String, cx: &App) {
-        self.engine.read(cx).resume_command_prompt(message);
+    pub(crate) fn resume_command_prompt(&self, output: Vec<u8>, cx: &App) {
+        self.engine.read(cx).resume_command_prompt(output);
+    }
+
+    pub(crate) fn output_for_command_resume(&self, cx: &App) -> (Option<Vec<u8>>, bool) {
+        self.engine.read(cx).output_for_command_resume()
     }
 
     pub fn restart(&mut self, cx: &mut Context<Self>) {

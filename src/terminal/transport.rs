@@ -19,7 +19,7 @@ use crate::host::{HostConnection, HostLogin, HostOs, SerialLine, TelnetLogin};
 /// Commands accepted by every terminal byte-stream transport.
 pub enum TerminalTransportCommand {
     Write(Vec<u8>),
-    ResumeCommandPrompt(String),
+    ResumeCommandPrompt(Vec<u8>),
     /// A file transfer's bytes (ZMODEM): written as they are, which for
     /// a Telnet terminal means past its local line editing.
     WriteData(Vec<u8>),

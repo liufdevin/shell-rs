@@ -852,6 +852,10 @@ impl TerminalEngine {
         self.reconnect_on_enter = true;
     }
 
+    pub(super) fn disable_reconnect_on_enter(&mut self) {
+        self.reconnect_on_enter = false;
+    }
+
     pub(super) fn set_serial_modes(&self, modes: SerialDataModes) {
         self.io.receive_hex.store(
             self.serial_name.is_some() && modes.receive_hex,
@@ -1121,11 +1125,16 @@ impl TerminalEngine {
         cx.notify();
     }
 
-    pub(super) fn resume_command_prompt(&self, message: String) {
+    pub(super) fn resume_command_prompt(&self, output: Vec<u8>) {
         let _ = self
             .runtime
             .commands
-            .send(TerminalTransportCommand::ResumeCommandPrompt(message));
+            .send(TerminalTransportCommand::ResumeCommandPrompt(output));
+    }
+
+    pub(super) fn output_for_command_resume(&self) -> (Option<Vec<u8>>, bool) {
+        let mut term = self.runtime.term.lock();
+        super::kept_output::output_for_command_resume(&mut term)
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {

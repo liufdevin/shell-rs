@@ -640,6 +640,49 @@ async fn files_dropped_on_a_local_terminal_paste_their_paths(cx: &mut TestAppCon
     .unwrap();
 }
 
+#[gpui_kit::test]
+async fn external_files_dropped_on_background_local_tab_paste_into_that_terminal(
+    cx: &mut TestAppContext,
+) {
+    let factory = Arc::new(FakeTerminalFactory::default());
+    let (handle, _) = open_running_local_terminal(cx, factory.clone()).await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::NewCommandTerminal), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window.try_find(("local-terminal", 2_u64)).is_some()
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        let position = window.find(("local-terminal", 2_u64)).bounds().center();
+        let paths = gpui_kit::ExternalPaths(vec![PathBuf::from("/tmp/on-tab.txt")].into());
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Entered { position, paths }.to_platform_input(),
+            cx,
+        );
+        let position = window.find(("local-terminal-tab", 1_u64)).bounds().center();
+        window.dispatch_event(
+            gpui_kit::FileDropEvent::Submit { position }.to_platform_input(),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {
+        factory
+            .writes_by_run
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(run, data)| *run == 1 && String::from_utf8_lossy(data).contains("on-tab.txt"))
+    })
+    .await;
+    let writes = factory.writes_by_run.lock().unwrap();
+    assert!(
+        !writes
+            .iter()
+            .any(|(run, data)| *run == 2 && String::from_utf8_lossy(data).contains("on-tab.txt"))
+    );
+}
+
 /// With only an image on the clipboard, 粘贴 presses Ctrl+V for the program
 /// (issue #181): Claude Code and Codex read the image from the clipboard
 /// themselves. Text still pastes as text.
@@ -1046,32 +1089,112 @@ async fn command_terminal_accepts_new_input_after_cancelling_ssh(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-async fn command_terminal_keeps_remote_reconnect_after_a_shell_has_started(
+async fn command_terminal_returns_to_prompt_after_remote_session_disconnects(
     cx: &mut TestAppContext,
 ) {
-    let (handle, workspace) =
-        start_command_ssh(cx, Arc::new(FakeTerminalFactory::exit_first())).await;
-    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
-        workspace
-            .read(cx)
-            .remote_terminal(RemoteTerminalId(1))
-            .is_some_and(|panel| {
-                matches!(
-                    panel.read(cx).lifecycle(cx),
-                    TerminalLifecycle::Exited { .. }
-                )
-            })
+    let factory = Arc::new(FakeTerminalFactory::exit_first());
+    let (handle, workspace) = start_command_ssh(cx, factory.clone()).await;
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window
+            .try_find(("local-terminal", 1_u64))
+            .is_some_and(|terminal| terminal.focused() == Some(true))
+            && local_screen(&workspace, cx).contains("alpha.txt 会议纪要.md")
+            && local_screen(&workspace, cx)
+                .trim_end()
+                .ends_with("ShellLF>")
     })
     .await;
     in_frame(cx, handle, |window, cx| {
-        assert!(window.try_find(("local-terminal", 1_u64)).is_none());
+        let screen = local_screen(&workspace, cx);
+        assert!(!screen.contains("按 Enter 重新连接"));
+        assert!(
+            workspace
+                .read(cx)
+                .store()
+                .read(cx)
+                .temporary_hosts()
+                .is_empty()
+        );
+        assert!(
+            workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(1))
+                .is_none()
+        );
+        // Can immediately connect to a completely different SSH host.
+        window.input("ssh admin@192.0.2.20", cx);
         window.press("enter", cx);
     });
     cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
         workspace
             .read(cx)
-            .remote_terminal(RemoteTerminalId(1))
+            .remote_terminal(RemoteTerminalId(2))
             .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
+    })
+    .await;
+    cx.update(|cx| {
+        let workspace = workspace.read(cx);
+        let store = workspace.store().read(cx);
+        assert_eq!(store.temporary_hosts().len(), 1);
+        assert_eq!(store.temporary_hosts()[0].address.as_ref(), "192.0.2.20");
+        assert_eq!(store.temporary_hosts()[0].user.as_ref(), "admin");
+    });
+
+    // Disconnecting a live SSH session also returns to the command prompt,
+    // where pressing Up + Enter can reconnect or another command can be typed.
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(shellrs::app::DisconnectTerminal(RemoteTerminalId(2))),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window
+            .try_find(("local-terminal", 1_u64))
+            .is_some_and(|terminal| terminal.focused() == Some(true))
+            && local_screen(&workspace, cx).contains("已断开连接")
+            && local_screen(&workspace, cx)
+                .trim_end()
+                .ends_with("ShellLF>")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert!(!local_screen(&workspace, cx).contains("按 Enter 重新连接"));
+        window.press("up", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(3))
+            .is_some_and(|panel| panel.read(cx).lifecycle(cx) == TerminalLifecycle::Running)
+    })
+    .await;
+    cx.update(|cx| {
+        let workspace = workspace.read(cx);
+        let store = workspace.store().read(cx);
+        assert_eq!(store.temporary_hosts().len(), 1);
+        assert_eq!(store.temporary_hosts()[0].address.as_ref(), "192.0.2.20");
+        assert_eq!(factory.starts(), 3);
+    });
+
+    // Explicitly closing the connected SSH tab closes it instead of
+    // reopening the command prompt, and cleans up the temporary host.
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(shellrs::app::CloseTerminal(RemoteTerminalId(3))),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.try_find(("terminal", 3_u64)).is_none()
+            && window.try_find(("local-terminal", 1_u64)).is_none()
+            && workspace
+                .read(cx)
+                .store()
+                .read(cx)
+                .temporary_hosts()
+                .is_empty()
     })
     .await;
 }

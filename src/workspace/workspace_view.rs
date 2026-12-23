@@ -163,6 +163,15 @@ pub(super) enum PromptOwner {
     Forward(ForwardId, u64),
 }
 
+/// A parked ShellLF command terminal waiting for its SSH session to end so
+/// the user returns to the `ShellLF> ` prompt instead of getting stuck on a
+/// disconnected remote tab.
+pub(super) struct CommandTerminalSession {
+    id: LocalTerminalId,
+    prompt: Entity<LocalTerminalPanel>,
+    connected: bool,
+}
+
 /// The main window content: title bar above the dock, status bar below.
 ///
 /// Owns the host store, the dock and the registry of open per-host
@@ -255,8 +264,7 @@ pub struct Workspace {
     pub(super) analytics: Option<super::analytics::Reporting>,
     local_terminal_provider: SharedLocalTerminalTransportProvider,
     command_terminal_history: SharedCommandHistory,
-    pub(super) pending_command_terminals:
-        HashMap<RemoteTerminalId, (LocalTerminalId, Entity<LocalTerminalPanel>)>,
+    pub(super) command_terminals: HashMap<RemoteTerminalId, CommandTerminalSession>,
     administrator_launcher:
         Option<Arc<dyn super::local_terminal_window::AdministratorTerminalLauncher>>,
     administrator_launch_pending: bool,
@@ -1014,7 +1022,7 @@ impl Workspace {
             analytics: None,
             local_terminal_provider,
             command_terminal_history: CommandHistory::memory(),
-            pending_command_terminals: HashMap::new(),
+            command_terminals: HashMap::new(),
             administrator_launcher: None,
             administrator_launch_pending: false,
             host_terminals,
@@ -1945,6 +1953,9 @@ impl Workspace {
             window,
             cx,
         );
+        if command_terminal.is_some() {
+            panel.update(cx, |panel, cx| panel.disable_ended_actions(cx));
+        }
         self._subscriptions.push(subscription);
         let focus = panel.read(cx).focus_handle(cx);
         self._subscriptions.push(follow_focus(
@@ -1962,8 +1973,14 @@ impl Workspace {
         {
             self.transfer_out(prompt.clone(), &self.dock_area, window, cx);
             self.finish_detached_tab(CenterTab::LocalTerminal(id), cx);
-            self.pending_command_terminals
-                .insert(terminal_id, (id, prompt));
+            self.command_terminals.insert(
+                terminal_id,
+                CommandTerminalSession {
+                    id,
+                    prompt,
+                    connected: false,
+                },
+            );
         }
     }
 
@@ -1973,26 +1990,71 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(remote) = self.terminals.get(&terminal_id) else {
+        let Some(remote) = self.terminals.get(&terminal_id).cloned() else {
             return;
         };
-        let message = match remote.read(cx).lifecycle(cx) {
-            TerminalLifecycle::Failed(error) => t!("terminal.notice.error", error = error),
-            TerminalLifecycle::Exited { .. } => t!("terminal.notice.cancelled"),
+        let lifecycle = remote.read(cx).lifecycle(cx);
+        if !matches!(
+            lifecycle,
+            TerminalLifecycle::Failed(_) | TerminalLifecycle::Exited { .. }
+        ) {
+            return;
+        }
+        let Some(CommandTerminalSession {
+            id,
+            prompt,
+            connected,
+        }) = self.command_terminals.remove(&terminal_id)
+        else {
+            return;
+        };
+        let fallback_message = match lifecycle {
+            TerminalLifecycle::Failed(error) => {
+                if connected {
+                    t!("terminal.notice.lost", reason = error)
+                } else {
+                    t!("terminal.notice.error", error = error)
+                }
+            }
+            TerminalLifecycle::Exited { code, signal } => {
+                if !connected {
+                    t!("terminal.notice.cancelled")
+                } else if let Some(signal) = signal {
+                    t!(
+                        "terminal.notice.exited_signal",
+                        signal = signal,
+                        code = code
+                    )
+                } else if code != 0 {
+                    t!("terminal.notice.exited", code = code)
+                } else {
+                    t!("terminal.notice.disconnected")
+                }
+            }
             _ => return,
         };
-        let Some((id, prompt)) = self.pending_command_terminals.remove(&terminal_id) else {
-            return;
-        };
+        let (replay, was_alt) = remote
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .output_for_command_resume(cx);
+        let mut output = replay.unwrap_or_default();
+        if was_alt || output.is_empty() {
+            if !output.is_empty() && !output.ends_with(b"\r\n") {
+                output.extend_from_slice(b"\r\n");
+            }
+            output.extend_from_slice(format!("\x1b[2m[{fallback_message}]\x1b[0m\r\n").as_bytes());
+        }
         let previous = self
             .active_tab
             .filter(|tab| *tab != CenterTab::Terminal(terminal_id))
             .and_then(|tab| self.center_tab_location(tab, cx));
+        self.sync_command_candidates(cx);
         prompt
             .read(cx)
             .terminal()
             .read(cx)
-            .resume_command_prompt(message.to_string(), cx);
+            .resume_command_prompt(output, cx);
         self.local_terminals.insert(id, prompt.clone());
         self.dock_area.update(cx, |area, cx| {
             area.add_panel_view(
@@ -4702,7 +4764,14 @@ fn new_terminal_panel(
                 this.set_active_tab(Some(CenterTab::Terminal(*terminal_id)), window, cx)
             }
             TerminalPanelEvent::Closed(terminal_id, host_id) => {
-                this.pending_command_terminals.remove(terminal_id);
+                if let Some(session) = this.command_terminals.remove(terminal_id) {
+                    session
+                        .prompt
+                        .read(cx)
+                        .terminal()
+                        .clone()
+                        .update(cx, |terminal, cx| terminal.shutdown(cx));
+                }
                 this.finish_detached_tab(CenterTab::Terminal(*terminal_id), cx);
                 this.cancel_prompts_for_terminal(*terminal_id, window, cx);
                 this.terminals.remove(terminal_id);
@@ -4719,7 +4788,7 @@ fn new_terminal_panel(
                 this.forget_unused_temporary_host(*host_id, window, cx);
             }
             TerminalPanelEvent::StatusChanged(terminal_id, _) => {
-                if this.pending_command_terminals.contains_key(terminal_id) {
+                if this.command_terminals.contains_key(terminal_id) {
                     this.resume_command_terminal(*terminal_id, window, cx);
                 }
                 this.sync_broadcast(cx);
@@ -4728,7 +4797,9 @@ fn new_terminal_panel(
             }
             TerminalPanelEvent::Connected(terminal_id, host_id) => {
                 this.watch_serial_board(*terminal_id, window, cx);
-                this.pending_command_terminals.remove(terminal_id);
+                if let Some(session) = this.command_terminals.get_mut(terminal_id) {
+                    session.connected = true;
+                }
                 this.count_connection(*host_id, false, cx);
                 this.store
                     .update(cx, |store, cx| store.record_connection(*host_id, cx));

@@ -570,10 +570,15 @@ impl TerminalTransport for CommandTerminal {
         while let Ok(command) = commands.recv() {
             match command {
                 TerminalTransportCommand::Shutdown => break,
-                TerminalTransportCommand::ResumeCommandPrompt(message) if connecting => {
+                TerminalTransportCommand::ResumeCommandPrompt(mut output) if connecting => {
                     connecting = false;
                     previous_cr = false;
-                    let mut output = format!("\x1b[2m[{message}]\x1b[0m\r\n").into_bytes();
+                    escape.clear();
+                    editor.clear();
+                    if !output.is_empty() && !output.ends_with(b"\r\n") {
+                        output.extend_from_slice(b"\r\n");
+                    }
+                    output.extend_from_slice(b"\x1b[0m");
                     output.extend_from_slice(PROMPT);
                     send_event(&events, TerminalTransportEvent::Output(output));
                 }
@@ -871,5 +876,79 @@ mod tests {
         assert_eq!(editor.text(), "ssh root@one");
         history.lock().unwrap().clear().unwrap();
         assert!(history.lock().unwrap().matching("").is_empty());
+    }
+
+    #[test]
+    fn resuming_after_ssh_outputs_replay_and_accepts_another_ssh_command() {
+        let history = Arc::new(Mutex::new(CommandHistory::default()));
+        let transport = Box::new(CommandTerminal { history });
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = async_channel::unbounded();
+        let worker = std::thread::spawn(move || {
+            transport.run(TerminalSize::new(80, 24, 8, 16), cmd_rx, evt_tx)
+        });
+
+        assert!(matches!(
+            evt_rx.recv_blocking().unwrap(),
+            TerminalTransportEvent::Started
+        ));
+        let _welcome = evt_rx.recv_blocking().unwrap();
+
+        cmd_tx
+            .send(TerminalTransportCommand::Write(
+                b"ssh root@board-a\r".to_vec(),
+            ))
+            .unwrap();
+        let mut first = None;
+        while let Ok(event) = evt_rx.recv_blocking() {
+            if let TerminalTransportEvent::ConnectSsh(command) = event {
+                first = Some(command);
+                break;
+            }
+        }
+        assert_eq!(
+            first.unwrap(),
+            SshCommand {
+                address: "board-a".into(),
+                user: "root".into(),
+                port: 22,
+            }
+        );
+
+        cmd_tx
+            .send(TerminalTransportCommand::ResumeCommandPrompt(
+                b"root@board-a:~# reboot\r\n[lost]".to_vec(),
+            ))
+            .unwrap();
+        let resumed = match evt_rx.recv_blocking().unwrap() {
+            TerminalTransportEvent::Output(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+            other => panic!("expected resumed output, got {other:?}"),
+        };
+        assert!(resumed.contains("root@board-a:~# reboot"));
+        assert!(resumed.contains("[lost]\r\n\x1b[0mShellLF> "));
+
+        cmd_tx
+            .send(TerminalTransportCommand::Write(
+                b"ssh admin@board-b\r".to_vec(),
+            ))
+            .unwrap();
+        let mut second = None;
+        while let Ok(event) = evt_rx.recv_blocking() {
+            if let TerminalTransportEvent::ConnectSsh(command) = event {
+                second = Some(command);
+                break;
+            }
+        }
+        assert_eq!(
+            second.unwrap(),
+            SshCommand {
+                address: "board-b".into(),
+                user: "admin".into(),
+                port: 22,
+            }
+        );
+
+        cmd_tx.send(TerminalTransportCommand::Shutdown).unwrap();
+        worker.join().unwrap().unwrap();
     }
 }

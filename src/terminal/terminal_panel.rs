@@ -518,9 +518,21 @@ impl TerminalPanel {
 
     pub fn disconnect(&mut self, cx: &mut Context<Self>) {
         self.revoke_serial_debug(cx);
-        self.terminal.update(cx, |terminal, cx| {
-            terminal.stop(&t!("terminal.notice.disconnected"), cx)
-        });
+        let message = if matches!(self.lifecycle(cx), TerminalLifecycle::Starting) {
+            t!("terminal.notice.cancelled")
+        } else {
+            t!("terminal.notice.disconnected")
+        };
+        self.terminal
+            .update(cx, |terminal, cx| terminal.stop(&message, cx));
+    }
+
+    /// A remote terminal started from the ShellLF command terminal returns to
+    /// the command prompt when it ends, rather than staying stopped with Enter
+    /// to reconnect.
+    pub(crate) fn disable_ended_actions(&mut self, cx: &mut Context<Self>) {
+        self.terminal
+            .update(cx, |terminal, cx| terminal.clear_ended_actions(cx));
     }
 
     pub fn send_hex(&mut self, window: &mut Window, cx: &mut Context<Self>) {

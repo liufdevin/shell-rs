@@ -104,6 +104,18 @@ pub fn output_for_reconnect<T: EventListener>(term: &mut Term<T>) -> Option<Vec<
     kept_output(term, lines).filter(|output| !output.is_empty())
 }
 
+/// Recent output of a remote terminal returning to the command terminal,
+/// together with whether a full-screen program held the alternate screen
+/// (whose disconnect notice was drawn there rather than on the main screen).
+pub fn output_for_command_resume<T: EventListener>(term: &mut Term<T>) -> (Option<Vec<u8>>, bool) {
+    let was_alt = term.mode().contains(TermMode::ALT_SCREEN);
+    if was_alt {
+        term.swap_alt();
+    }
+    let output = kept_output(term, KEPT_LINES).filter(|output| !output.is_empty());
+    (output, was_alt)
+}
+
 /// Whether a cell shows nothing: a space on the default background, with
 /// nothing drawn over it.
 fn is_blank(cell: &Cell) -> bool {
@@ -295,5 +307,24 @@ mod tests {
         ));
 
         assert_eq!(output_for_reconnect(&mut term(10, 4)), None);
+    }
+
+    #[test]
+    fn command_resume_reports_whether_alternate_screen_was_active() {
+        let mut normal = term(20, 5);
+        feed(&mut normal, b"$ reboot\r\n[lost]\r\n");
+        let (kept, was_alt) = output_for_command_resume(&mut normal);
+        assert!(!was_alt);
+        let mut restored = term(20, 5);
+        feed(&mut restored, &kept.unwrap());
+        assert_eq!(text(&restored), ["$ reboot", "[lost]"]);
+
+        let mut alt = term(20, 5);
+        feed(&mut alt, b"$ vim\r\n\x1b[?1049h~ screen\r\n[lost]");
+        let (kept, was_alt) = output_for_command_resume(&mut alt);
+        assert!(was_alt);
+        let mut restored = term(20, 5);
+        feed(&mut restored, &kept.unwrap());
+        assert_eq!(text(&restored), ["$ vim"]);
     }
 }

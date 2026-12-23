@@ -54,12 +54,11 @@ impl Workspace {
             LegacyTab::Terminal(id) => match self.terminals.get(&id) {
                 Some(panel) => {
                     let host = panel.read(cx).host();
-                    let action: Box<dyn Action> =
-                        if self.pending_command_terminals.contains_key(&id) {
-                            Box::new(AllowLegacyAlgorithmsForCommand((id, host.draft())))
-                        } else {
-                            Box::new(AllowLegacyAlgorithms(id))
-                        };
+                    let action: Box<dyn Action> = if self.command_terminals.contains_key(&id) {
+                        Box::new(AllowLegacyAlgorithmsForCommand((id, host.draft())))
+                    } else {
+                        Box::new(AllowLegacyAlgorithms(id))
+                    };
                     (host.name.clone(), action)
                 }
                 None => return,
