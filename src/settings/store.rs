@@ -530,6 +530,33 @@ mod tests {
     }
 
     #[test]
+    fn terminal_start_folders_survive_reload_and_reset_independently() {
+        use crate::terminal::LocalTerminalKind::{Cmder, Shell};
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(path.clone());
+        let shell = root.path().join("PowerShell 项目");
+        let cmder = root.path().join("Cmder project");
+        store
+            .update_unnotified(|settings| {
+                let local = &mut settings.local_terminal;
+                local.start_directory = Some(root.path().to_path_buf());
+                local.remember_start_folder(Shell, shell.clone());
+                local.remember_start_folder(Cmder, cmder.clone());
+            })
+            .unwrap()
+            .unwrap();
+        let (reloaded, problem) = SettingsStore::load(path);
+        assert!(problem.is_none());
+        let mut local = reloaded.settings().local_terminal;
+        assert_eq!(local.start_folder(Shell), Some(shell));
+        local.remember_start_folder(Shell, root.path().to_path_buf());
+        local.start_directory = None;
+        assert_eq!(local.start_folder(Shell), None);
+        assert_eq!(local.start_folder(Cmder), Some(cmder));
+    }
+
+    #[test]
     fn a_change_is_written_and_read_back() {
         let dir = tempfile::tempdir().unwrap();
         // The data directory may not exist yet.

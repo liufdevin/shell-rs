@@ -153,6 +153,9 @@ workspace.local_terminal.options.cmder:
 workspace.local_terminal.options.directory:
   zh-CN: 起始目录
   en: Start folder
+workspace.local_terminal.options.remember_directory:
+  zh-CN: 下次新建同类终端时仍使用此目录。留空恢复默认目录。
+  en: New terminals of this type will use this folder. Clear it to restore the default.
 workspace.local_terminal.options.browse:
   zh-CN: 选择文件夹…
   en: Choose folder…

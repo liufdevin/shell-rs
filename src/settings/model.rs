@@ -15,8 +15,8 @@ use crate::i18n::t;
 use crate::sftp::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
 use crate::terminal::{
     DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, HighlightColor, HighlightRule,
-    LINE_HEIGHT_RANGE, MiddleClick, RightClick, TerminalCursorStyle, TerminalInteraction,
-    TerminalTheme, default_rules,
+    LINE_HEIGHT_RANGE, LocalTerminalKind, MiddleClick, RightClick, TerminalCursorStyle,
+    TerminalInteraction, TerminalTheme, default_rules,
 };
 use crate::update::Channel;
 
@@ -668,6 +668,10 @@ pub struct LocalTerminalSettings {
     /// Where a new local terminal starts when no saved folder applies.
     /// `None` is the home folder.
     pub start_directory: Option<std::path::PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    shell_start_directory: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cmder_start_directory: Option<PathBuf>,
     /// 保留终端内容: a 项目 terminal's last lines of output, kept when it
     /// closes and drawn again when it opens. On until the user turns it off.
     pub keep_output: bool,
@@ -679,7 +683,30 @@ impl Default for LocalTerminalSettings {
             shell: None,
             cmder_directory: None,
             start_directory: None,
+            shell_start_directory: None,
+            cmder_start_directory: None,
             keep_output: true,
+        }
+    }
+}
+
+impl LocalTerminalSettings {
+    pub(crate) fn start_folder(&self, kind: LocalTerminalKind) -> Option<PathBuf> {
+        match kind {
+            LocalTerminalKind::Shell => &self.shell_start_directory,
+            LocalTerminalKind::Cmder => &self.cmder_start_directory,
+        }
+        .as_ref()
+        .or(self.start_directory.as_ref())
+        .cloned()
+    }
+
+    pub(crate) fn remember_start_folder(&mut self, kind: LocalTerminalKind, directory: PathBuf) {
+        let default = self.start_directory.clone().or_else(dirs::home_dir);
+        let folder = (Some(&directory) != default.as_ref()).then_some(directory);
+        match kind {
+            LocalTerminalKind::Shell => self.shell_start_directory = folder,
+            LocalTerminalKind::Cmder => self.cmder_start_directory = folder,
         }
     }
 }

@@ -2153,6 +2153,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let start = &action.0;
+        let remember = start.remember_directory.then_some(start.kind);
         if start.administrator {
             if self.administrator_launch_pending {
                 return;
@@ -2171,12 +2172,18 @@ impl Workspace {
                 return;
             };
             self.administrator_launch_pending = true;
+            let directory = start.directory.clone();
             cx.spawn_in(window, async move |this, cx| {
                 let result = cx
                     .background_spawn(async move { launcher.launch(&request) })
                     .await;
-                this.update(cx, |this, _| {
+                this.update(cx, |this, cx| {
                     this.administrator_launch_pending = false;
+                    if matches!(result, Ok(true))
+                        && let (Some(kind), Some(directory)) = (remember, directory)
+                    {
+                        this.remember_terminal_folder(kind, directory, cx);
+                    }
                 })
                 .ok();
                 cx.update(|window, cx| match result {
@@ -2214,15 +2221,20 @@ impl Workspace {
         launch.directory = start
             .directory
             .clone()
-            .or(settings.local_terminal.start_directory);
+            .or_else(|| settings.local_terminal.start_folder(start.kind));
         let directory = launch.directory.clone();
         if let Some(directory) = directory {
             cx.spawn_in(window, async move |this, cx| {
                 let valid = cx
-                    .background_spawn(async move { directory.is_absolute() && directory.is_dir() })
+                    .background_spawn(async move {
+                        (directory.is_absolute() && directory.is_dir()).then_some(directory)
+                    })
                     .await;
                 this.update_in(cx, |this, window, cx| {
-                    if valid {
+                    if let Some(directory) = valid {
+                        if let Some(kind) = remember {
+                            this.remember_terminal_folder(kind, directory, cx);
+                        }
                         this.open_configured_local_terminal(launch, window, cx);
                     } else {
                         window.push_notification(
@@ -2239,6 +2251,24 @@ impl Workspace {
         } else {
             self.open_configured_local_terminal(launch, window, cx);
         }
+    }
+
+    fn remember_terminal_folder(
+        &self,
+        kind: LocalTerminalKind,
+        directory: std::path::PathBuf,
+        cx: &mut Context<Self>,
+    ) {
+        self.settings.update(cx, |store, cx| {
+            store.update(
+                |settings| {
+                    settings
+                        .local_terminal
+                        .remember_start_folder(kind, directory)
+                },
+                cx,
+            )
+        });
     }
 
     fn on_new_cmder_terminal(

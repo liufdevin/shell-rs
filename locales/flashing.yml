@@ -50,6 +50,9 @@ flashing.native.selection:
 flashing.native.hint:
   zh-CN: 等待 FEL/FES 设备
   en: Waiting for a FEL/FES device
+flashing.native.checking_device:
+  zh-CN: 正在确认 USB 设备的启动模式…
+  en: Checking the USB device’s boot mode…
 flashing.native.review:
   zh-CN: 检测到 FEL/FES 设备，即将自动烧录。
   en: FEL/FES device detected. Flashing will start automatically.
@@ -413,6 +416,9 @@ flashing.native.start_burn:
 flashing.native.start_burn_tooltip:
   zh-CN: 向已选中的 FEL/FES 设备开始烧录当前固件
   en: Flash the current firmware to the selected FEL/FES devices
+flashing.native.refresh_tooltip:
+  zh-CN: 立即扫描并确认已连接的 FEL/FES 设备
+  en: Scan and verify connected FEL/FES devices now
 flashing.native.ports:
   zh-CN: 目标 %{selected}/%{total}
   en: "Targets %{selected}/%{total}"

@@ -446,8 +446,8 @@ settings.local_terminal.start_directory:
   zh-CN: 默认起始目录
   en: Default start folder
 settings.local_terminal.start_directory_description:
-  zh-CN: 新建本地终端和 Cmder 终端默认在这里打开；留空使用用户主目录。已保存的项目终端仍优先回到自己的目录。
-  en: New local and Cmder terminals start here by default; leave it empty for the home folder. Saved project terminals still return to their own folders first.
+  zh-CN: 留空使用用户主目录。本地终端和 Cmder 优先使用各自在「启动选项」中保存的目录。项目终端优先恢复自己的目录。
+  en: Leave empty for the home folder. Local and Cmder terminals prefer their own saved start folders. Project terminals restore their own folders first.
 settings.local_terminal.start_directory_keywords:
   zh-CN: 目录,文件夹,起始,默认,本地终端,Cmder
   en: folder,directory,start,default,local terminal,Cmder

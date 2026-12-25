@@ -73,7 +73,7 @@ impl AdminTerminalRequest {
             directory: start
                 .directory
                 .clone()
-                .or_else(|| settings.local_terminal.start_directory.clone())
+                .or_else(|| settings.local_terminal.start_folder(start.kind))
                 .or_else(dirs::home_dir),
             cmder,
             shell: settings.local_terminal.shell.clone(),

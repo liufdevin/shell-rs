@@ -25,6 +25,7 @@ pub struct LocalTerminalStart {
     pub kind: LocalTerminalKind,
     pub directory: Option<PathBuf>,
     pub administrator: bool,
+    pub(crate) remember_directory: bool,
 }
 
 impl LocalTerminalStart {

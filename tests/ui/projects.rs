@@ -77,7 +77,7 @@ async fn new_local_terminals_use_the_global_start_folder(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-async fn start_options_choose_a_folder_for_one_local_terminal(cx: &mut TestAppContext) {
+async fn start_options_remember_the_folder_for_new_local_terminals(cx: &mut TestAppContext) {
     let chosen = tempfile::tempdir().unwrap();
     let default = tempfile::tempdir().unwrap();
     let local = fake_local_terminals();
@@ -141,6 +141,30 @@ async fn start_options_choose_a_folder_for_one_local_terminal(cx: &mut TestAppCo
         local.launches().last().unwrap().directory.as_deref(),
         Some(chosen.path())
     );
+    let launches = local.launches().len();
+    in_frame(cx, handle, |window, cx| {
+        window.click("new-local-terminal", cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(5), |_, _| {
+        local.launches().len() > launches
+    })
+    .await;
+    assert_eq!(
+        local.launches().last().unwrap().directory.as_deref(),
+        Some(chosen.path())
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(OpenLocalTerminalOptions(LocalTerminalKind::Shell)),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("local-terminal-directory").value(),
+            Some(chosen.path().to_string_lossy().as_ref())
+        );
+    });
 }
 
 #[gpui_kit::test]
@@ -304,6 +328,45 @@ async fn cmder_uses_the_global_start_folder(cx: &mut TestAppContext) {
     assert_eq!(
         local.launches()[0].shell.cmder_directory(),
         Some(&dunce::canonicalize(root.path()).unwrap())
+    );
+    let chosen = tempfile::tempdir().unwrap();
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(OpenLocalTerminalOptions(LocalTerminalKind::Cmder)),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("browse-local-terminal-directory", cx);
+    });
+    cx.simulate_path_prompt_response(|_| Some(vec![chosen.path().to_path_buf()]));
+    cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+        window.render_frame(cx);
+        window.find("local-terminal-directory").value()
+            == Some(chosen.path().to_string_lossy().as_ref())
+    })
+    .await;
+    for (index, button) in [
+        "start-local-terminal",
+        "new-cmder-terminal",
+        "new-local-terminal",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        in_frame(cx, handle, |window, cx| window.click(button, cx));
+        cx.wait_for(handle.into(), Duration::from_secs(5), |_, _| {
+            local.launches().len() == index + 2
+        })
+        .await;
+    }
+    assert_eq!(
+        local.launches()[2].directory.as_deref(),
+        Some(chosen.path())
+    );
+    assert_eq!(
+        local.launches()[3].directory.as_deref(),
+        Some(working.path())
     );
 }
 

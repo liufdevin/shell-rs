@@ -34,6 +34,13 @@ type NativeTargets = Vec<(shellrs_aw::Port, String)>;
 pub(crate) type NativeScanner = Arc<dyn Fn() -> Result<NativeTargets, String> + Send + Sync>;
 
 pub(crate) fn system_scanner() -> NativeScanner {
+    #[cfg(windows)]
+    return Arc::new(|| {
+        let _lease = process::ConsoleLease::acquire()?;
+        tool_conflict::check()?;
+        shellrs_aw::probe_targets()
+    });
+    #[cfg(not(windows))]
     Arc::new(shellrs_aw::scan_targets)
 }
 

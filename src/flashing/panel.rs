@@ -48,6 +48,19 @@ use super::source::{self, Observation, SourceState};
 use super::{EraseMode, FlashProgress, ParsedLine, Phase, Run, RunEvent};
 
 const MAX_LOG_LINES: usize = 4000;
+#[cfg(any(windows, test))]
+const FEL_STABLE_INTERVAL: Duration = Duration::from_millis(3500);
+#[cfg(any(windows, test))]
+const FEL_FAST_SETTLE_INTERVAL: Duration = Duration::from_millis(400);
+#[cfg(any(windows, test))]
+const FEL_ADB_FAST_WINDOW: Duration = Duration::from_secs(20);
+const POST_REBOOT_COOLDOWN: Duration = Duration::from_secs(8);
+#[cfg(any(windows, test))]
+const DETECT_RETRY_INTERVAL: Duration = Duration::from_millis(400);
+#[cfg(any(windows, test))]
+const MAX_DETECT_ATTEMPTS: u8 = 5;
+const DETECT_CACHE_TTL: Duration = Duration::from_secs(3);
+const CONFIG_AUTO_FLASH_DELAY: Duration = Duration::from_millis(1500);
 const DEFAULT_LOG_WIDTH: f32 = 380.;
 const MIN_LOG_WIDTH: f32 = 260.;
 const MAX_LOG_WIDTH: f32 = 760.;
@@ -99,7 +112,15 @@ pub enum FlashingCommand {
 enum NativeWorkEvent {
     Log(String, Tone),
     Progress(ParsedLine),
+    BurnStarted(Instant),
+    TargetsGone(Vec<String>),
     Done(Result<(), String>),
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PendingDevice {
+    deadline: Instant,
+    attempts: u8,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -124,6 +145,7 @@ struct RawPlan {
 
 #[derive(Clone)]
 enum NativeScanIntent {
+    Detect(Instant),
     Burn(NativePlan, BTreeSet<String>),
     BurnRaw(RawPlan),
     Retry(RetryPlan, u32),
@@ -260,6 +282,10 @@ pub struct FlashingPanel {
     #[cfg(windows)]
     device_watch: Option<super::device_monitor::DeviceWatch>,
     fel_devices: BTreeSet<String>,
+    pending_devices: BTreeMap<String, PendingDevice>,
+    adb_reboot_until: Option<Instant>,
+    reboot_cooldowns: BTreeMap<String, Instant>,
+    auto_flash_not_before: Option<Instant>,
     closed: bool,
     adb_run: Option<Run>,
     adb_trigger: Option<Receiver<Result<AdbReboot, String>>>,
@@ -270,7 +296,8 @@ pub struct FlashingPanel {
     native_scan: Option<Receiver<Result<super::NativeTargets, String>>>,
     native_scan_intent: Option<NativeScanIntent>,
     pending_raw: Option<RawPlan>,
-    detected_ports: Vec<shellrs_aw::Port>,
+    detected_targets: super::NativeTargets,
+    detected_targets_at: Option<Instant>,
     excluded_ports: BTreeSet<String>,
     native_attempted: BTreeSet<String>,
     watch_devices: bool,
@@ -378,6 +405,10 @@ impl FlashingPanel {
             #[cfg(windows)]
             device_watch: None,
             fel_devices: BTreeSet::new(),
+            pending_devices: BTreeMap::new(),
+            adb_reboot_until: None,
+            reboot_cooldowns: BTreeMap::new(),
+            auto_flash_not_before: None,
             closed: false,
             adb_run: None,
             adb_trigger: None,
@@ -388,7 +419,8 @@ impl FlashingPanel {
             native_scan: None,
             native_scan_intent: None,
             pending_raw: None,
-            detected_ports: Vec::new(),
+            detected_targets: Vec::new(),
+            detected_targets_at: None,
             excluded_ports: BTreeSet::new(),
             native_attempted: BTreeSet::new(),
             watch_devices,
@@ -448,15 +480,18 @@ impl FlashingPanel {
             || matches!(self.phase, Phase::FirmwareMissing | Phase::FirmwareUpdating)
     }
 
-    fn can_configure(&self) -> bool {
-        !self.is_burning()
+    fn can_scan_devices(&self) -> bool {
+        !self.closed
+            && !self.is_burning()
             && self.pending_raw.is_none()
             && self.native_task.is_none()
             && self.native_scan.is_none()
-            && self.inspection.is_none()
-            && self.phase != Phase::ReadingFirmware
             && !self.is_rebooting()
             && !self.picking
+    }
+
+    fn can_configure(&self) -> bool {
+        self.can_scan_devices() && self.inspection.is_none() && self.phase != Phase::ReadingFirmware
     }
 
     fn can_wait(&self) -> bool {
@@ -517,7 +552,7 @@ impl FlashingPanel {
                 }
                 self.mode = mode;
                 self.partition_mode = false;
-                self.reset_native_auto();
+                self.reset_native_auto_after_config_change();
                 self.settings.update(cx, |store, cx| {
                     store.update(
                         |settings| {
@@ -531,7 +566,7 @@ impl FlashingPanel {
             }
             FlashingCommand::SelectPartitionMode if self.can_configure() => {
                 self.partition_mode = true;
-                self.reset_native_auto();
+                self.reset_native_auto_after_config_change();
                 self.settings.update(cx, |store, cx| {
                     store.update(|settings| settings.flashing_partition_mode = true, cx)
                 });
@@ -543,7 +578,7 @@ impl FlashingPanel {
                 {
                     self.selected_partitions.insert(index);
                 }
-                self.reset_native_auto();
+                self.reset_native_auto_after_config_change();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
@@ -554,7 +589,7 @@ impl FlashingPanel {
                     self.selected_partitions =
                         self.partitions.iter().map(|part| part.index).collect();
                 }
-                self.reset_native_auto();
+                self.reset_native_auto_after_config_change();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
@@ -566,13 +601,13 @@ impl FlashingPanel {
                     .filter(|index| !self.selected_partitions.contains(index))
                     .collect();
                 self.selected_partitions = next;
-                self.reset_native_auto();
+                self.reset_native_auto_after_config_change();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
             FlashingCommand::ClearPartitions if self.can_configure() => {
                 self.selected_partitions.clear();
-                self.reset_native_auto();
+                self.reset_native_auto_after_config_change();
                 self.persist_selected_partitions(cx);
                 self.configure_wait();
             }
@@ -906,7 +941,13 @@ impl FlashingPanel {
     }
 
     fn begin_native_scan(&mut self, intent: NativeScanIntent, cx: &mut Context<Self>) {
-        if self.closed || !self.can_configure() {
+        let allowed = match &intent {
+            NativeScanIntent::Detect(_) | NativeScanIntent::ListOnly => self.can_scan_devices(),
+            NativeScanIntent::Burn(_, _)
+            | NativeScanIntent::BurnRaw(_)
+            | NativeScanIntent::Retry(_, _) => self.can_configure(),
+        };
+        if !allowed {
             return;
         }
         let scanner = self.native_scanner.clone();
@@ -932,13 +973,50 @@ impl FlashingPanel {
         let Some(plan) = self.native_plan() else {
             return;
         };
+        self.auto_flash_not_before = None;
+        self.adb_reboot_until = None;
         self.native_attempted
             .extend(self.fel_devices.iter().cloned());
+        if let Some(selected) = self.fresh_detected_targets(&self.fel_devices) {
+            tracing::info!(
+                trigger = "manual",
+                cache_hit = true,
+                targets = selected.len(),
+                mode = ?plan.mode,
+                "Starting AW firmware burn"
+            );
+            self.start_burn_from_plan(plan, selected, cx);
+            return;
+        }
+        tracing::info!(
+            trigger = "manual",
+            cache_hit = false,
+            mode = ?plan.mode,
+            "Scanning USB targets before AW firmware burn"
+        );
         self.begin_native_scan(NativeScanIntent::Burn(plan, self.fel_devices.clone()), cx);
     }
 
     fn refresh_native_ports(&mut self, cx: &mut Context<Self>) {
+        self.reboot_cooldowns.clear();
+        tracing::info!("Manual AW USB port refresh requested");
         self.begin_native_scan(NativeScanIntent::ListOnly, cx);
+    }
+
+    fn detect_stable_devices(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if self
+            .pending_devices
+            .values()
+            .any(|pending| pending.deadline <= now)
+            && self.phase != Phase::Stopped
+            && !crate::app_lock::is_locked(cx)
+        {
+            tracing::info!(
+                pending = self.pending_devices.len(),
+                "Probing stabilized AW USB device(s)"
+            );
+            self.begin_native_scan(NativeScanIntent::Detect(now), cx);
+        }
     }
 
     fn can_manual_native_flash(&self) -> bool {
@@ -983,8 +1061,80 @@ impl FlashingPanel {
     fn reset_native_auto(&mut self) {
         self.native_attempted.clear();
         self.retry_plan = None;
-        self.native_scan = None;
-        self.native_scan_intent = None;
+        self.auto_flash_not_before = None;
+        if matches!(
+            self.native_scan_intent,
+            Some(
+                NativeScanIntent::Burn(_, _)
+                    | NativeScanIntent::BurnRaw(_)
+                    | NativeScanIntent::Retry(_, _)
+            )
+        ) {
+            self.native_scan_intent = Some(NativeScanIntent::ListOnly);
+        }
+    }
+
+    fn reset_native_auto_after_config_change(&mut self) {
+        self.reset_native_auto();
+        if !self.fel_devices.is_empty() {
+            self.auto_flash_not_before = Some(Instant::now() + CONFIG_AUTO_FLASH_DELAY);
+        }
+    }
+
+    fn fresh_detected_targets(&self, requested: &BTreeSet<String>) -> Option<super::NativeTargets> {
+        let scanned_at = self.detected_targets_at?;
+        if scanned_at.elapsed() > DETECT_CACHE_TTL {
+            return None;
+        }
+        if !requested
+            .iter()
+            .all(|instance| self.detected_targets.iter().any(|(_, id)| id == instance))
+        {
+            return None;
+        }
+        let selected: super::NativeTargets = self
+            .detected_targets
+            .iter()
+            .filter(|(port, instance)| {
+                !self.excluded_ports.contains(&port_label(port))
+                    && requested.contains(instance)
+                    && self.fel_devices.contains(instance)
+            })
+            .cloned()
+            .collect();
+        if selected.is_empty() || selected.len() > super::model::MAX_DEVICES as usize {
+            return None;
+        }
+        Some(selected)
+    }
+
+    fn start_burn_from_plan(
+        &mut self,
+        plan: NativePlan,
+        selected: super::NativeTargets,
+        cx: &mut Context<Self>,
+    ) {
+        let mode = native_history_mode(&plan.mode);
+        self.start_native_work(
+            NativeWork::Burn {
+                revision: plan.revision,
+                numbers: (1..=selected.len() as u32).collect(),
+                targets: selected,
+                image: BurnImage::Firmware(shellrs_aw::Options {
+                    mode: plan.mode,
+                    verify: plan.verify,
+                    post_action: plan.post_action,
+                }),
+                fingerprint: self
+                    .firmware_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.sha256().map(str::to_owned))
+                    .unwrap_or_default(),
+                mode,
+                retrying: false,
+            },
+            cx,
+        );
     }
 
     fn native_auto_ready(&self) -> bool {
@@ -1003,19 +1153,42 @@ impl FlashingPanel {
             || self.native_scan.is_some()
             || crate::app_lock::is_locked(cx)
             || !self.native_auto_ready()
+            || self
+                .auto_flash_not_before
+                .is_some_and(|not_before| Instant::now() < not_before)
         {
             return false;
         }
         let Some(plan) = self.native_plan() else {
             return false;
         };
-        let arrivals = self
+        let arrivals: BTreeSet<String> = self
             .fel_devices
             .difference(&self.native_attempted)
             .cloned()
             .collect();
+        self.auto_flash_not_before = None;
+        self.adb_reboot_until = None;
         self.native_attempted
             .extend(self.fel_devices.iter().cloned());
+        if let Some(selected) = self.fresh_detected_targets(&arrivals) {
+            tracing::info!(
+                trigger = "auto",
+                cache_hit = true,
+                targets = selected.len(),
+                mode = ?plan.mode,
+                "Starting AW firmware burn"
+            );
+            self.start_burn_from_plan(plan, selected, cx);
+            return true;
+        }
+        tracing::info!(
+            trigger = "auto",
+            cache_hit = false,
+            arrivals = arrivals.len(),
+            mode = ?plan.mode,
+            "Scanning USB targets before AW firmware burn"
+        );
         self.begin_native_scan(NativeScanIntent::Burn(plan, arrivals), cx);
         true
     }
@@ -1040,14 +1213,62 @@ impl FlashingPanel {
         if self.closed {
             return true;
         }
+        let is_detect = matches!(intent, NativeScanIntent::Detect(_));
+        if let NativeScanIntent::Detect(at) = &intent {
+            let now = Instant::now();
+            let mut next_pending = BTreeMap::new();
+            for (instance, pending) in std::mem::take(&mut self.pending_devices) {
+                if pending.deadline > *at {
+                    next_pending.insert(instance, pending);
+                    continue;
+                }
+                if result
+                    .as_ref()
+                    .is_ok_and(|targets| targets.iter().any(|(_, id)| id == &instance))
+                {
+                    self.fel_devices.insert(instance);
+                } else if pending.attempts + 1 < MAX_DETECT_ATTEMPTS {
+                    next_pending.insert(
+                        instance,
+                        PendingDevice {
+                            deadline: (*at).max(now) + DETECT_RETRY_INTERVAL,
+                            attempts: pending.attempts + 1,
+                        },
+                    );
+                }
+            }
+            self.pending_devices = next_pending;
+        }
         match result {
             Ok(targets) => {
-                self.detected_ports = targets.iter().map(|(port, _)| port.clone()).collect();
+                tracing::info!(
+                    is_detect,
+                    found = targets.len(),
+                    remaining_pending = self.pending_devices.len(),
+                    "AW USB probe completed"
+                );
+                if matches!(intent, NativeScanIntent::ListOnly) {
+                    for (_, instance) in &targets {
+                        self.pending_devices.remove(instance);
+                        self.fel_devices.insert(instance.clone());
+                    }
+                }
+                self.fel_devices
+                    .retain(|instance| targets.iter().any(|(_, id)| id == instance));
+                self.detected_targets = targets
+                    .iter()
+                    .filter(|(_, id)| self.fel_devices.contains(id))
+                    .cloned()
+                    .collect();
+                self.detected_targets_at = (!self.detected_targets.is_empty()).then(Instant::now);
                 let active_labels: BTreeSet<String> =
-                    self.detected_ports.iter().map(port_label).collect();
+                    targets.iter().map(|(port, _)| port_label(port)).collect();
                 self.excluded_ports
                     .retain(|label| active_labels.contains(label));
-                if matches!(intent, NativeScanIntent::ListOnly) {
+                if matches!(
+                    intent,
+                    NativeScanIntent::ListOnly | NativeScanIntent::Detect(_)
+                ) {
                     return true;
                 }
                 let all_targets = targets.clone();
@@ -1068,7 +1289,7 @@ impl FlashingPanel {
                         _ => !self.excluded_ports.contains(&port_label(port)),
                     })
                     .collect();
-                if self.detected_ports.is_empty() {
+                if all_targets.is_empty() {
                     self.append(
                         t!("flashing.native.log.no_device"),
                         Tone::Danger,
@@ -1089,27 +1310,7 @@ impl FlashingPanel {
                         NativeScanIntent::Burn(plan, _)
                             if self.native_plan().as_ref() == Some(&plan) =>
                         {
-                            let mode = native_history_mode(&plan.mode);
-                            self.start_native_work(
-                                NativeWork::Burn {
-                                    revision: plan.revision,
-                                    numbers: (1..=selected.len() as u32).collect(),
-                                    targets: selected,
-                                    image: BurnImage::Firmware(shellrs_aw::Options {
-                                        mode: plan.mode,
-                                        verify: plan.verify,
-                                        post_action: plan.post_action,
-                                    }),
-                                    fingerprint: self
-                                        .firmware_snapshot
-                                        .as_ref()
-                                        .and_then(|snapshot| snapshot.sha256().map(str::to_owned))
-                                        .unwrap_or_default(),
-                                    mode,
-                                    retrying: false,
-                                },
-                                cx,
-                            );
+                            self.start_burn_from_plan(plan, selected, cx);
                         }
                         NativeScanIntent::BurnRaw(mut plan) if self.raw_plan_current(&plan) => {
                             plan.targets = selected;
@@ -1170,11 +1371,21 @@ impl FlashingPanel {
                     }
                 }
             }
-            Err(error) => self.append(
-                t!("flashing.native.log.failed", error = error),
-                Tone::Danger,
-                Instant::now(),
-            ),
+            Err(error) => {
+                tracing::warn!(
+                    is_detect,
+                    remaining_pending = self.pending_devices.len(),
+                    error = %error,
+                    "AW USB probe failed"
+                );
+                if !is_detect || self.pending_devices.is_empty() {
+                    self.append(
+                        t!("flashing.native.log.failed", error = error),
+                        Tone::Danger,
+                        Instant::now(),
+                    );
+                }
+            }
         }
         true
     }
@@ -1296,6 +1507,31 @@ impl FlashingPanel {
         self.begin_native_scan(NativeScanIntent::Retry(plan, device), cx);
     }
 
+    fn start_burn_progress(&mut self, at: Instant) {
+        self.begin_attempt(at);
+        if let Some(NativeWork::Burn {
+            retrying,
+            numbers,
+            targets,
+            ..
+        }) = &self.native_work
+        {
+            if !retrying {
+                self.retry_plan = None;
+            }
+            for (number, (port, _)) in numbers.iter().zip(targets) {
+                self.progress.start_device(*number, at);
+                self.progress.apply_at(
+                    ParsedLine::DeviceTarget {
+                        device: *number,
+                        target: port_label(port),
+                    },
+                    at,
+                );
+            }
+        }
+    }
+
     fn start_native_work(&mut self, work: NativeWork, cx: &mut Context<Self>) {
         if self.closed
             || !self.can_configure()
@@ -1307,36 +1543,14 @@ impl FlashingPanel {
         let Some(path) = self.firmware.clone() else {
             return;
         };
-        if let NativeWork::Burn {
-            retrying,
-            numbers,
-            targets,
-            ..
-        } = &work
-        {
-            if !retrying {
-                self.retry_plan = None;
-            }
-            let now = Instant::now();
-            self.begin_attempt(now);
-            for (index, number) in numbers.iter().enumerate() {
-                self.progress.start_device(*number, now);
-                if let Some((port, _)) = targets.get(index) {
-                    self.progress.apply_at(
-                        ParsedLine::DeviceTarget {
-                            device: *number,
-                            target: port_label(port),
-                        },
-                        now,
-                    );
-                }
-            }
+        let burning = matches!(&work, NativeWork::Burn { .. });
+        if burning {
             self.phase = Phase::Burning;
+            self.adb_reboot_until = None;
         }
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
         let snapshot = self.firmware_snapshot.clone();
-        let burning = matches!(&work, NativeWork::Burn { .. });
         let (sender, receiver) = std::sync::mpsc::channel();
         let tx = sender.clone();
         self.native_work = Some(work.clone());
@@ -1352,6 +1566,7 @@ impl FlashingPanel {
                     None => shellrs_aw::Firmware::open_for_flash(&path),
                 }
             };
+            let mut missing = Vec::new();
             let result = match work {
                 NativeWork::Inspect => (|| -> Result<(), String> {
                     if cancel_worker.load(Ordering::Acquire) {
@@ -1568,7 +1783,30 @@ impl FlashingPanel {
                 } => (|| -> Result<(), String> {
                     let _lease = super::process::ConsoleLease::acquire()?;
                     super::tool_conflict::check()?;
+                    if snapshot.is_none() {
+                        return Err(t!("flashing.native.changed").to_string());
+                    }
+                    if source::check_revision(&path, &revision).is_err() {
+                        return Err(t!("flashing.native.changed").to_string());
+                    }
+                    let live = shellrs_aw::scan_targets()?;
+                    missing = targets
+                        .iter()
+                        .filter(|target| !live.contains(target))
+                        .map(|(_, instance)| instance.clone())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Ok(());
+                    }
+                    let reopen_started = Instant::now();
                     let firmware = open_inspected()?;
+                    tracing::info!(
+                        reopen_ms = reopen_started.elapsed().as_millis() as u64,
+                        targets = targets.len(),
+                        mode = ?mode,
+                        path = %path.display(),
+                        "AW firmware reopened for burn"
+                    );
                     if matches!(&image, BurnImage::Firmware(_))
                         && snapshot
                             .as_ref()
@@ -1577,12 +1815,22 @@ impl FlashingPanel {
                     {
                         return Err(t!("flashing.native.changed").to_string());
                     }
-                    let live = shellrs_aw::scan_targets()?;
-                    if !targets.iter().all(|target| live.contains(target))
-                        || source::check_revision(&path, &revision).is_err()
-                    {
+                    if source::check_revision(&path, &revision).is_err() {
                         return Err(t!("flashing.native.changed").to_string());
                     }
+                    let live = shellrs_aw::scan_targets()?;
+                    missing = targets
+                        .iter()
+                        .filter(|target| !live.contains(target))
+                        .map(|(_, instance)| instance.clone())
+                        .collect();
+                    if !missing.is_empty() {
+                        return Ok(());
+                    }
+                    if cancel_worker.load(Ordering::Acquire) {
+                        return Err("cancelled".into());
+                    }
+                    let _ = tx.send(NativeWorkEvent::BurnStarted(Instant::now()));
                     let ports: Vec<_> = targets.iter().map(|(port, _)| port.clone()).collect();
                     let mut percentages = vec![None; ports.len()];
                     let mut last_emit: Vec<Option<Instant>> = vec![None; ports.len()];
@@ -1650,7 +1898,12 @@ impl FlashingPanel {
                     }
                 })(),
             };
-            let _ = sender.send(NativeWorkEvent::Done(result));
+            let event = if missing.is_empty() {
+                NativeWorkEvent::Done(result)
+            } else {
+                NativeWorkEvent::TargetsGone(missing)
+            };
+            let _ = sender.send(event);
         });
         self.native_task = Some(receiver);
         self.native_cancel = Some(cancel);
@@ -1669,9 +1922,28 @@ impl FlashingPanel {
             };
             changed = true;
             match event {
+                NativeWorkEvent::BurnStarted(at) => self.start_burn_progress(at),
                 NativeWorkEvent::Progress(parsed) => self.progress.apply_at(parsed, Instant::now()),
                 NativeWorkEvent::Log(text, tone) => {
                     self.append(text, tone, Instant::now());
+                }
+                NativeWorkEvent::TargetsGone(missing) => {
+                    self.native_task = None;
+                    self.native_cancel = None;
+                    self.native_work = None;
+                    for instance in missing {
+                        self.fel_devices.remove(&instance);
+                        self.detected_targets.retain(|(_, id)| id != &instance);
+                    }
+                    if self.detected_targets.is_empty() {
+                        self.detected_targets_at = None;
+                    }
+                    self.phase = Phase::Ready;
+                    self.append(
+                        t!("flashing.log.device_removed"),
+                        Tone::Muted,
+                        Instant::now(),
+                    );
                 }
                 NativeWorkEvent::Done(result) => {
                     self.native_task = None;
@@ -1679,9 +1951,12 @@ impl FlashingPanel {
                         .native_cancel
                         .take()
                         .is_some_and(|cancel| cancel.load(Ordering::Acquire));
-                    let work = self.native_work.take();
-                    let burning = matches!(&work, Some(NativeWork::Burn { .. }));
+                    let burning = matches!(&self.native_work, Some(NativeWork::Burn { .. }));
                     let now = Instant::now();
+                    if burning && self.burn_started.is_none() {
+                        self.start_burn_progress(now);
+                    }
+                    let work = self.native_work.take();
                     if burning {
                         self.last_duration = self
                             .burn_started
@@ -1782,6 +2057,11 @@ impl FlashingPanel {
         let mut succeeded = 0u32;
         let mut failed = 0u32;
         let mut duration_total = 0u64;
+        let reboots_device = match &image {
+            BurnImage::Firmware(options) => options.post_action == shellrs_aw::PostAction::Reboot,
+            BurnImage::Raw(_, options) => options.post_action == shellrs_aw::PostAction::Reboot,
+        };
+        self.adb_reboot_until = None;
         for (index, (port, instance)) in targets.iter().enumerate() {
             let device = numbers.get(index).copied().unwrap_or(index as u32 + 1);
             if !self
@@ -1800,6 +2080,10 @@ impl FlashingPanel {
             let outcome = if success {
                 succeeded += 1;
                 failed_targets.remove(&device);
+                if reboots_device {
+                    self.reboot_cooldowns
+                        .insert(instance.clone(), now + POST_REBOOT_COOLDOWN);
+                }
                 FlashOutcome::Success
             } else {
                 failed += 1;
@@ -1874,6 +2158,15 @@ impl FlashingPanel {
                 );
             });
         }
+        tracing::info!(
+            succeeded,
+            failed,
+            cancelled,
+            duration_ms = fallback_ms,
+            reboots_device,
+            error = ?result.as_ref().err(),
+            "AW burn batch finished"
+        );
         self.append(
             t!(
                 "flashing.native.log.batch_summary",
@@ -1897,7 +2190,11 @@ impl FlashingPanel {
         let adb_ready = self.can_reboot();
         let device_count = self.fel_devices.len();
         let detected = !busy && device_count > 0;
-        let status = if busy {
+        let status = if matches!(self.native_scan_intent, Some(NativeScanIntent::Detect(_)))
+            || (!busy && device_count == 0 && !self.pending_devices.is_empty())
+        {
+            t!("flashing.native.checking_device")
+        } else if busy {
             t!("flashing.native.running")
         } else if device_count > 0 {
             t!("flashing.native.devices", count = device_count)
@@ -1994,7 +2291,7 @@ impl FlashingPanel {
                             .icon(CatalogIcon::Square),
                         )
                     })
-                    .when(!self.auto_flash && !busy, |bar| {
+                    .when(!busy && (!self.auto_flash || self.can_manual_native_flash()), |bar| {
                         bar.content(
                             self.command_button(
                                 "flashing-native-start",
@@ -2006,6 +2303,24 @@ impl FlashingPanel {
                             .primary()
                             .icon(CatalogIcon::Play)
                             .tooltip(t!("flashing.native.start_burn_tooltip")),
+                        )
+                    })
+                    .when(!busy && device_count == 0, |bar| {
+                        let dispatch_refresh = self.dispatch.clone();
+                        bar.content(
+                            Button::new("flashing-native-refresh")
+                                .small()
+                                .ghost()
+                                .icon(CatalogIcon::RefreshCw)
+                                .disabled(!self.can_scan_devices())
+                                .tooltip(t!("flashing.native.refresh_tooltip"))
+                                .on_click(move |_, window, cx| {
+                                    dispatch_refresh.dispatch_action(
+                                        &FlashingAction(FlashingCommand::RefreshNativePorts),
+                                        window,
+                                        cx,
+                                    );
+                                }),
                         )
                     })
                     .when(!busy && (!history.records.is_empty() || self.history_open), |bar| {
@@ -2022,9 +2337,9 @@ impl FlashingPanel {
                         )
                     })
                     .when(
-                        !busy && (self.detected_ports.len() > 1 || (!self.auto_flash && device_count > 0)),
+                        !busy && (self.detected_targets.len() > 1 || (!self.auto_flash && device_count > 0)),
                         |bar| {
-                            let ports = self.detected_ports.clone();
+                            let ports: Vec<_> = self.detected_targets.iter().map(|(port, _)| port.clone()).collect();
                             let excluded = self.excluded_ports.clone();
                             let total = ports.len().max(device_count);
                             let selected = if ports.is_empty() {
@@ -2490,6 +2805,12 @@ impl FlashingPanel {
             self.device_watch = None;
         }
         self.fel_devices.clear();
+        self.pending_devices.clear();
+        self.detected_targets.clear();
+        self.detected_targets_at = None;
+        self.adb_reboot_until = None;
+        self.reboot_cooldowns.clear();
+        self.auto_flash_not_before = None;
     }
 
     fn shutdown(&mut self) {
@@ -2528,7 +2849,16 @@ impl FlashingPanel {
             self.native_scan_intent = None;
             self.native_attempted
                 .extend(self.fel_devices.iter().cloned());
-            self.phase = Phase::Stopped;
+            self.auto_flash_not_before = None;
+            self.phase = if self.firmware.is_none() {
+                Phase::NoFirmware
+            } else if self.partition_error.is_some() {
+                Phase::Failed
+            } else if self.firmware_inspected {
+                Phase::Ready
+            } else {
+                Phase::ReadingFirmware
+            };
             self.append(
                 t!("flashing.native.log.cancelled"),
                 Tone::Muted,
@@ -2556,6 +2886,7 @@ impl FlashingPanel {
         if !self.can_reboot() {
             return;
         }
+        self.reboot_cooldowns.clear();
         self.append(t!("flashing.log.adb_checking"), Tone::Muted, Instant::now());
         let (run, receiver) = start_adb_reboot(target_serial);
         self.adb_run = Some(run);
@@ -2800,6 +3131,7 @@ impl FlashingPanel {
             match receiver.try_recv() {
                 Ok(Ok(AdbReboot::Rebooted { serial, output })) => {
                     changed = true;
+                    self.adb_reboot_until = Some(Instant::now() + FEL_ADB_FAST_WINDOW);
                     self.append(
                         t!("flashing.log.adb_reboot", serial = serial),
                         Tone::Muted,
@@ -2844,6 +3176,7 @@ impl FlashingPanel {
                 changed = true;
             }
         }
+        self.detect_stable_devices(Instant::now(), cx);
         changed |= self.begin_auto_native_burn(cx);
         if changed {
             cx.notify();
@@ -2853,33 +3186,85 @@ impl FlashingPanel {
     fn handle_event(&mut self, event: RunEvent) {
         match event {
             #[cfg(any(windows, test))]
-            RunEvent::DevicesPresent { devices, .. } => {
-                self.fel_devices = devices;
+            RunEvent::DevicesPresent { devices, at } => {
+                if !devices.is_empty() {
+                    tracing::info!(
+                        count = devices.len(),
+                        settle_ms = FEL_STABLE_INTERVAL.as_millis() as u64,
+                        "Initial AW USB device snapshot received"
+                    );
+                }
+                self.fel_devices
+                    .retain(|instance| devices.contains(instance));
                 self.native_attempted
-                    .retain(|instance| self.fel_devices.contains(instance));
+                    .retain(|instance| devices.contains(instance));
+                self.pending_devices = devices
+                    .difference(&self.fel_devices)
+                    .map(|id| {
+                        (
+                            id.clone(),
+                            PendingDevice {
+                                deadline: at + FEL_STABLE_INTERVAL,
+                                attempts: 0,
+                            },
+                        )
+                    })
+                    .collect();
             }
             #[cfg(any(windows, test))]
             RunEvent::DeviceChanged {
-                instance, present, ..
+                instance,
+                present,
+                at,
             } => {
                 if present {
+                    self.reboot_cooldowns.retain(|_, until| *until > at);
                     let active_targets = match &self.native_work {
                         Some(NativeWork::Burn { targets, .. }) => targets.as_slice(),
                         _ => &[],
                     };
                     if active_targets.iter().any(|(_, id)| id == &instance) {
                         self.native_attempted.insert(instance.clone());
-                    } else if self.last_result == Some(false) && self.native_scan.is_none() {
-                        self.native_attempted.remove(&instance);
                     }
-                    self.fel_devices.insert(instance);
+                    let (deadline, reason) = if let Some(&until) = self
+                        .reboot_cooldowns
+                        .get(&instance)
+                        .filter(|&&until| until > at)
+                    {
+                        (until.max(at + FEL_STABLE_INTERVAL), "reboot_cooldown")
+                    } else if self.adb_reboot_until.is_some_and(|until| at <= until) {
+                        (at + FEL_FAST_SETTLE_INTERVAL, "adb_fast")
+                    } else {
+                        (at + FEL_STABLE_INTERVAL, "normal")
+                    };
+                    tracing::info!(
+                        instance = %instance,
+                        reason,
+                        wait_ms = deadline.saturating_duration_since(at).as_millis() as u64,
+                        already_confirmed = self.fel_devices.contains(&instance),
+                        "AW USB device arrived"
+                    );
+                    if !self.fel_devices.contains(&instance) {
+                        self.pending_devices
+                            .entry(instance)
+                            .or_insert(PendingDevice {
+                                deadline,
+                                attempts: 0,
+                            });
+                    }
                 } else {
+                    tracing::info!(instance = %instance, "AW USB device removed");
                     if let Some(plan) = &mut self.pending_raw
                         && plan.targets.iter().any(|(_, id)| id == &instance)
                     {
                         plan.targets.clear();
                     }
                     self.fel_devices.remove(&instance);
+                    self.pending_devices.remove(&instance);
+                    self.detected_targets.retain(|(_, id)| id != &instance);
+                    if self.detected_targets.is_empty() {
+                        self.detected_targets_at = None;
+                    }
                     self.native_attempted.remove(&instance);
                 }
             }
@@ -6765,9 +7150,9 @@ mod tests {
                 cx,
             );
             assert_eq!(panel.mode, super::EraseMode::EraseAll);
-            // FEL arrival updates device count while keeping native mode in Ready.
             panel.handle_event(usb_event(Instant::now(), true));
-            assert_eq!(panel.fel_devices.len(), 1);
+            assert!(panel.fel_devices.is_empty());
+            assert_eq!(panel.pending_devices.len(), 1);
             assert_eq!(panel.phase, Phase::Ready);
             // Warnings stay visible under errors-only log filtering.
             panel.append(
@@ -6945,6 +7330,96 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn transient_usb_arrivals_and_stale_probes_do_not_start_a_batch(cx: &mut TestAppContext) {
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(
+                cx.focus_handle(),
+                settings,
+                crate::flashing::disabled_scanner(),
+                false,
+                cx,
+            )
+        });
+        panel.update(cx, |panel, cx| {
+            let start = Instant::now();
+            let initial_stable = start + super::FEL_STABLE_INTERVAL;
+            let instance = r"USB\VID_1F3A&PID_EFE8\BOARD".to_string();
+            panel.handle_event(RunEvent::DevicesPresent {
+                at: start,
+                devices: [instance.clone()].into(),
+            });
+            panel.detect_stable_devices(initial_stable - Duration::from_millis(1), cx);
+            assert!(panel.native_scan.is_none());
+            panel.handle_event(usb_event(initial_stable, false));
+            panel.detect_stable_devices(initial_stable, cx);
+            assert!(panel.native_scan.is_none());
+            panel.handle_event(usb_event(initial_stable, true));
+            let probe = initial_stable + super::FEL_STABLE_INTERVAL;
+            panel.detect_stable_devices(probe, cx);
+            assert!(panel.native_scan.is_some());
+            panel.handle_event(usb_event(probe, false));
+            panel.handle_event(usb_event(probe, true));
+            let (sender, receiver) = std::sync::mpsc::channel();
+            sender
+                .send(Ok(vec![(
+                    shellrs_aw::Port {
+                        bus: 0,
+                        path: vec![1],
+                    },
+                    instance,
+                )]))
+                .unwrap();
+            panel.native_scan = Some(receiver);
+            assert!(panel.poll_native_scan(cx));
+            assert!(panel.fel_devices.is_empty());
+            assert_eq!(panel.pending_devices.len(), 1);
+            let mut next_probe = probe + super::FEL_STABLE_INTERVAL;
+            for _ in 0..super::MAX_DETECT_ATTEMPTS {
+                panel.detect_stable_devices(next_probe, cx);
+                for _ in 0..200 {
+                    if panel.poll_native_scan(cx) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                next_probe += super::DETECT_RETRY_INTERVAL + Duration::from_millis(10);
+            }
+            assert!(panel.pending_devices.is_empty());
+            assert!(panel.fel_devices.is_empty());
+            assert!(panel.native_task.is_none());
+            assert_eq!(panel.session_stats.batches, 0);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn disconnect_during_firmware_checks_keeps_the_previous_batch(cx: &mut TestAppContext) {
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| FlashingPanel::new(cx.focus_handle(), settings, cx));
+        panel.update(cx, |panel, cx| {
+            let instance = "leaving".to_string();
+            panel.fel_devices.insert(instance.clone());
+            panel.phase = Phase::Burning;
+            panel.last_result = Some(true);
+            panel.session_stats.batches = 1;
+            panel.batch_id = "previous".to_string();
+            let (sender, receiver) = std::sync::mpsc::channel();
+            panel.native_task = Some(receiver);
+            sender
+                .send(super::NativeWorkEvent::TargetsGone(vec![instance]))
+                .unwrap();
+            assert!(panel.poll_native_work(cx));
+            assert_eq!(panel.phase, Phase::Ready);
+            assert!(panel.native_task.is_none());
+            assert!(panel.fel_devices.is_empty());
+            assert_eq!(panel.batch_id, "previous");
+            assert_eq!(panel.last_result, Some(true));
+            assert_eq!(panel.session_stats.batches, 1);
+            assert_eq!(panel.session_stats.failed, 0);
+        });
+    }
+
+    #[gpui_kit::test]
     fn native_mode_flashes_automatically_once_per_connection(cx: &mut TestAppContext) {
         use std::sync::{
             Arc,
@@ -6977,6 +7452,14 @@ mod tests {
             panel.firmware_inspected = true;
             panel.update_source(super::source::observe(panel.firmware.as_ref().unwrap()), at);
             panel.handle_event(usb_event(at, true));
+            assert!(!panel.native_auto_ready());
+            panel.detect_stable_devices(at + super::FEL_STABLE_INTERVAL, cx);
+            for _ in 0..200 {
+                if panel.poll_native_scan(cx) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
             assert!(panel.native_auto_ready());
             assert_eq!(panel.phase_hint(), "检测到 FEL/FES 设备，即将自动烧录。");
             for _ in 0..200 {
@@ -6989,7 +7472,7 @@ mod tests {
             assert_eq!(scans.load(Ordering::SeqCst), 1);
             assert_eq!(panel.phase, Phase::Burning);
             assert!(panel.native_task.is_some());
-            assert!(panel.burn_started.is_some());
+            assert!(panel.burn_started.is_none());
             assert!(!panel.begin_auto_native_burn(cx));
             for _ in 0..200 {
                 panel.tick(cx);
@@ -7005,28 +7488,14 @@ mod tests {
             assert_eq!(scans.load(Ordering::SeqCst), 1);
 
             panel.handle_event(usb_event(Instant::now(), true));
-            for _ in 0..200 {
-                panel.tick(cx);
-                if panel.native_task.is_some() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            assert_eq!(scans.load(Ordering::SeqCst), 2);
-            assert_eq!(panel.phase, Phase::Burning);
-            for _ in 0..200 {
-                panel.tick(cx);
-                if panel.native_task.is_none() {
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            assert_eq!(panel.last_result, Some(false));
             panel.tick(cx);
-            assert_eq!(scans.load(Ordering::SeqCst), 2);
+            assert!(panel.native_scan.is_none());
+            assert!(panel.native_task.is_none());
+            assert_eq!(scans.load(Ordering::SeqCst), 1);
 
             panel.handle_event(usb_event(Instant::now(), false));
             panel.handle_event(usb_event(Instant::now(), true));
+            panel.detect_stable_devices(Instant::now() + super::FEL_STABLE_INTERVAL, cx);
             for _ in 0..200 {
                 panel.tick(cx);
                 if panel.native_task.is_some() {
@@ -7034,11 +7503,220 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            assert_eq!(scans.load(Ordering::SeqCst), 3);
+            assert_eq!(scans.load(Ordering::SeqCst), 2);
             assert_eq!(panel.phase, Phase::Burning);
             panel.stop(cx);
             assert!(!panel.begin_auto_native_burn(cx));
-            assert_eq!(scans.load(Ordering::SeqCst), 3);
+            assert_eq!(scans.load(Ordering::SeqCst), 2);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn transient_probe_failure_retries_and_adb_reboot_uses_fast_settle(cx: &mut TestAppContext) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        let instance = r"USB\VID_1F3A&PID_EFE8\BOARD".to_string();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = calls.clone();
+        let expected_id = instance.clone();
+        let scanner: crate::flashing::NativeScanner = Arc::new(move || {
+            let attempt = counted.fetch_add(1, Ordering::SeqCst);
+            if attempt < 2 {
+                Err("USB device is still initializing".into())
+            } else {
+                Ok(vec![(
+                    shellrs_aw::Port {
+                        bus: 0,
+                        path: b"fast-port".to_vec(),
+                    },
+                    expected_id.clone(),
+                )])
+            }
+        });
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(cx.focus_handle(), settings, scanner, false, cx)
+        });
+        panel.update(cx, |panel, cx| {
+            let now = Instant::now();
+            panel.phase = Phase::ReadingFirmware;
+            panel.adb_reboot_until = Some(now + super::FEL_ADB_FAST_WINDOW);
+            panel.handle_event(usb_event(now, true));
+            // Fast settle (400ms) fires well before normal FEL_STABLE_INTERVAL (1500ms),
+            // and works even while firmware is still ReadingFirmware.
+            let mut probe_at = now + super::FEL_FAST_SETTLE_INTERVAL;
+            for _ in 0..3 {
+                panel.detect_stable_devices(probe_at, cx);
+                assert!(panel.native_scan.is_some());
+                for _ in 0..200 {
+                    if panel.poll_native_scan(cx) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                probe_at += super::DETECT_RETRY_INTERVAL + Duration::from_millis(10);
+            }
+            assert_eq!(calls.load(Ordering::SeqCst), 3);
+            assert!(panel.fel_devices.contains(&instance));
+            assert!(panel.pending_devices.is_empty());
+            assert!(panel.fel_waiting_for_firmware());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn partition_toggling_debounces_auto_flash_while_manual_start_fires_immediately(
+        cx: &mut TestAppContext,
+    ) {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("board.img");
+        std::fs::write(&path, b"firmware").unwrap();
+        let instance = r"USB\VID_1F3A&PID_EFE8\BOARD".to_string();
+        let target_id = instance.clone();
+        let scanner: crate::flashing::NativeScanner = std::sync::Arc::new(move || {
+            Ok(vec![(
+                shellrs_aw::Port {
+                    bus: 0,
+                    path: b"part-port".to_vec(),
+                },
+                target_id.clone(),
+            )])
+        });
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(cx.focus_handle(), settings, scanner, false, cx)
+        });
+        panel.update(cx, |panel, cx| {
+            let now = Instant::now();
+            panel.firmware = Some(path.clone());
+            panel.update_source(super::source::observe(&path), now);
+            panel.firmware_inspected = true;
+            panel.phase = Phase::Ready;
+            panel.partitions = vec![
+                super::FirmwarePartition {
+                    index: 0,
+                    name: "boot".into(),
+                    ..Default::default()
+                },
+                super::FirmwarePartition {
+                    index: 1,
+                    name: "rootfs".into(),
+                    ..Default::default()
+                },
+            ];
+            // RefreshNativePorts (ListOnly) discovers the device and populates fel_devices.
+            panel.command(super::FlashingCommand::RefreshNativePorts, cx);
+            for _ in 0..200 {
+                if panel.poll_native_scan(cx) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(panel.fel_devices.contains(&instance));
+            assert_eq!(panel.detected_targets.len(), 1);
+
+            // Switch to partition mode and check multiple partitions without immediate hijacking.
+            panel.command(super::FlashingCommand::SelectPartitionMode, cx);
+            panel.command(super::FlashingCommand::TogglePartition(0), cx);
+            assert!(!panel.begin_auto_native_burn(cx));
+            panel.command(super::FlashingCommand::TogglePartition(1), cx);
+            assert!(!panel.begin_auto_native_burn(cx));
+            assert!(panel.can_manual_native_flash());
+
+            // Clicking StartNativeFlash starts immediately with both selected partitions.
+            panel.command(super::FlashingCommand::StartNativeFlash, cx);
+            assert_eq!(panel.phase, Phase::Burning);
+            let Some(super::NativeWork::Burn {
+                image: super::BurnImage::Firmware(options),
+                ..
+            }) = &panel.native_work
+            else {
+                panic!("manual start should launch burn immediately");
+            };
+            assert_eq!(
+                options.mode,
+                shellrs_aw::Mode::Selected(vec!["boot".into(), "rootfs".into()])
+            );
+            panel.stop(cx);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn post_reboot_cooldown_prevents_immediate_retrigger_after_burn(cx: &mut TestAppContext) {
+        use super::{BurnImage, FlashMode, NativeWork, ParsedLine};
+
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("board.img");
+        std::fs::write(&path, b"firmware").unwrap();
+        let instance = r"USB\VID_1F3A&PID_EFE8\BOARD".to_string();
+        let settings = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(
+                cx.focus_handle(),
+                settings,
+                crate::flashing::disabled_scanner(),
+                false,
+                cx,
+            )
+        });
+        panel.update(cx, |panel, cx| {
+            let now = Instant::now();
+            panel.update_source(super::source::observe(&path), now);
+            panel.firmware = Some(path.clone());
+            panel.firmware_inspected = true;
+            panel.phase = Phase::Ready;
+            panel.adb_reboot_until = Some(now + super::FEL_ADB_FAST_WINDOW);
+            panel.begin_attempt(now);
+            panel.progress.start_device(1, now);
+            panel.progress.apply_at(
+                ParsedLine::DeviceFinished {
+                    device: 1,
+                    success: true,
+                },
+                now + Duration::from_secs(1),
+            );
+            let done_at = now + Duration::from_secs(1);
+            panel.finish_burn(
+                Some(NativeWork::Burn {
+                    revision: panel.source.revision().unwrap().clone(),
+                    targets: vec![(
+                        shellrs_aw::Port {
+                            bus: 0,
+                            path: b"port-1".to_vec(),
+                        },
+                        instance.clone(),
+                    )],
+                    image: BurnImage::Firmware(shellrs_aw::Options {
+                        post_action: shellrs_aw::PostAction::Reboot,
+                        ..Default::default()
+                    }),
+                    fingerprint: "f".repeat(64),
+                    mode: FlashMode::Selected,
+                    numbers: vec![1],
+                    retrying: false,
+                }),
+                &Ok(()),
+                false,
+                done_at,
+                cx,
+            );
+            // One-shot ADB fast window is cleared and reboot cooldown is armed.
+            assert!(panel.adb_reboot_until.is_none());
+            assert!(panel.reboot_cooldowns.contains_key(&instance));
+
+            // Device disconnects and briefly re-enumerates 2 seconds after reboot.
+            let reboot_seen = done_at + Duration::from_secs(2);
+            panel.handle_event(usb_event(reboot_seen, false));
+            panel.handle_event(usb_event(reboot_seen, true));
+            // Must NOT probe during normal FEL_STABLE_INTERVAL while inside reboot cooldown.
+            panel.detect_stable_devices(reboot_seen + super::FEL_STABLE_INTERVAL, cx);
+            assert!(panel.native_scan.is_none());
+            // Board finishes booting and leaves USB before cooldown expires: no scan, no burn.
+            panel.handle_event(usb_event(reboot_seen + Duration::from_secs(4), false));
+            assert!(panel.pending_devices.is_empty());
+            assert!(panel.fel_devices.is_empty());
         });
     }
 

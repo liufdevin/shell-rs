@@ -189,7 +189,7 @@ impl FirmwareCheck {
                 if let Some(image) = loading.as_ref().filter(|image| image.path() == path) {
                     return Ok((**image).clone());
                 }
-                return snapshot.reopen(path, cancel);
+                return snapshot.reopen_fast(path, cancel);
             }
             if (loading.is_none() || self.finished.load(Ordering::Acquire))
                 && self.checked.get().is_none()

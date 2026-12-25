@@ -8,10 +8,14 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::image::{Entry, Firmware, MbrPartition, Partition, RawImage, parse_mbr};
+use crate::image::{
+    ConvertTarget, Entry, Firmware, GPT_READ_SIZE, MBR_SIZE, MbrPartition, Partition, RawImage,
+    parse_gpt, parse_mbr,
+};
 use crate::sparse;
 
 pub const CRC_VALID_FLAG: u32 = 0x6a61_7603;
+const FES_UP: u32 = 0x0207;
 const FES_QUERY_STORAGE: u32 = 0x0209;
 const FES_QUERY_SECURE: u32 = 0x0230;
 const FES_FLASH_SIZE: u32 = 0x020e;
@@ -552,22 +556,12 @@ pub(crate) fn run_with_wire(
     }
     check_cancel(cancel)?;
     let mut written = 0u64;
-    if preserve_layout && !selected.is_empty() {
-        if !supports_logical_fes_up(storage) {
-            return Err(format!(
-                "live partition layout verification is not supported on {} storage",
-                storage_name(storage)
-            ));
-        }
+    let combined_partition_session = preserve_layout && !write_boot && !selected.is_empty();
+    if preserve_layout && !selected.is_empty() && !combined_partition_session {
+        let target = logical_fes_target(storage)?;
         wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
-        let validation = (|| -> Result<(), String> {
-            let mut args = [0u8; 12];
-            args[4..8].copy_from_slice(&16384u32.to_le_bytes());
-            args[8..].copy_from_slice(&(TAG_FLASH | 0x10000).to_le_bytes());
-            let live = wire.fes_query(0x0207, &args, 16384)?;
-            validate_live_mbr(&live, parts, &selected, is_keep_data)?;
-            Ok(())
-        })();
+        let validation = read_live_layout(wire, target, sectors, emit)
+            .and_then(|live| validate_live_layout(&live, parts, &selected, is_keep_data));
         let close = wire.fes_query(FES_FLASH_SET_OFF, &[0u8; 4], 0);
         validation?;
         close?;
@@ -590,9 +584,18 @@ pub(crate) fn run_with_wire(
         }
     }
     if !selected.is_empty() {
-        emit(Event::Stage(Stage::WritePartitions));
+        let live_target = if combined_partition_session {
+            Some(logical_fes_target(storage)?)
+        } else {
+            None
+        };
         wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
         let result = (|| -> Result<(), String> {
+            if let Some(target) = live_target {
+                let live = read_live_layout(wire, target, sectors, emit)?;
+                validate_live_layout(&live, parts, &selected, is_keep_data)?;
+            }
+            emit(Event::Stage(Stage::WritePartitions));
             for part in &selected {
                 check_cancel(cancel)?;
                 emit(Event::Partition(part.name.clone()));
@@ -857,11 +860,16 @@ fn validate_device(storage: u32, secure: u32) -> Result<(), String> {
     Ok(())
 }
 
-fn supports_logical_fes_up(storage: u32) -> bool {
-    matches!(
-        storage,
-        STORAGE_SDCARD | STORAGE_EMMC | STORAGE_EMMC3 | STORAGE_SD1 | STORAGE_EMMC0 | STORAGE_UFS
-    )
+fn logical_fes_target(storage: u32) -> Result<ConvertTarget, String> {
+    match storage {
+        STORAGE_EMMC | STORAGE_EMMC3 | STORAGE_EMMC0 => Ok(ConvertTarget::Emmc),
+        STORAGE_SDCARD | STORAGE_SD1 => Ok(ConvertTarget::SdCard),
+        STORAGE_UFS => Ok(ConvertTarget::Ufs),
+        _ => Err(format!(
+            "live partition layout verification is not supported on {} storage",
+            storage_name(storage)
+        )),
+    }
 }
 
 fn storage_name(storage: u32) -> &'static str {
@@ -888,21 +896,57 @@ fn boot_mode_name(secure: u32) -> &'static str {
     }
 }
 
-fn validate_live_mbr(
-    live: &[u8],
+fn read_live_layout(
+    wire: &mut dyn Wire,
+    target: ConvertTarget,
+    sectors: u32,
+    emit: &mut dyn FnMut(Event),
+) -> Result<Vec<MbrPartition>, String> {
+    let mut args = [0u8; 12];
+    args[4..8].copy_from_slice(&(GPT_READ_SIZE as u32).to_le_bytes());
+    args[8..].copy_from_slice(&(TAG_FLASH | 0x10000).to_le_bytes());
+    let live = wire.fes_query(FES_UP, &args, GPT_READ_SIZE)?;
+    if live.len() != GPT_READ_SIZE {
+        return Err(format!(
+            "short device partition table read: {} bytes",
+            live.len()
+        ));
+    }
+    if &live[8..16] == b"softw411" {
+        let mbr = &live[..MBR_SIZE];
+        if crc32fast::hash(&mbr[4..]) != u32::from_le_bytes(mbr[..4].try_into().unwrap()) {
+            return Err("device Sunxi MBR checksum mismatch".into());
+        }
+        let parts = parse_mbr(mbr)?;
+        emit(Event::Info(format!(
+            "device layout=Sunxi MBR partitions={}",
+            parts.len()
+        )));
+        return Ok(parts);
+    }
+    if live.iter().all(|byte| *byte == 0) || live.iter().all(|byte| *byte == 0xff) {
+        return Err(format!(
+            "empty device partition table at FES sector 0 (all {:#04x})",
+            live[0]
+        ));
+    }
+    let offset = target.logic_offset_sectors();
+    let parts = parse_gpt(&live, offset, u64::from(sectors))?;
+    emit(Event::Info(format!(
+        "device layout=GPT partitions={} logical_offset={offset} sectors",
+        parts.len()
+    )));
+    Ok(parts)
+}
+
+fn validate_live_layout(
+    live_parts: &[MbrPartition],
     firmware_parts: &[Partition],
     selected: &[&Partition],
     is_keep_data: bool,
 ) -> Result<(), String> {
-    if live.len() != 16384
-        || crc32fast::hash(&live[4..]) != u32::from_le_bytes(live[..4].try_into().unwrap())
-    {
-        return Err("device partition layout is unreadable or has an invalid MBR checksum".into());
-    }
-    let live_parts: Vec<MbrPartition> = parse_mbr(live)
-        .map_err(|_| "device partition layout is unreadable or differs from the firmware")?;
     let mut names = std::collections::HashSet::new();
-    for part in &live_parts {
+    for part in live_parts {
         if !names.insert(part.name.to_ascii_lowercase()) {
             return Err(format!("duplicate device partition name: {}", part.name));
         }
@@ -953,7 +997,7 @@ fn validate_live_mbr(
             .start_sector
             .checked_add(write_sectors)
             .ok_or("partition sector range overflow")?;
-        for other in &live_parts {
+        for other in live_parts {
             if other.name.eq_ignore_ascii_case(&part.name) || other.sectors == 0 {
                 continue;
             }
@@ -1118,7 +1162,7 @@ fn init_dram(wire: &mut dyn Wire, firmware: &Firmware, cancel: &AtomicBool) -> R
                 None => "DRAM initialization timed out".into(),
             });
         }
-        sleep_cancellable(Duration::from_millis(500), cancel)?;
+        sleep_cancellable(Duration::from_millis(50), cancel)?;
     }
 }
 
@@ -1427,12 +1471,12 @@ fn confirm_status(
     attempts: usize,
     cancel: &AtomicBool,
 ) -> Result<(), String> {
-    let delay = if cfg!(test) {
-        Duration::ZERO
+    let (delay, max_attempts) = if cfg!(test) {
+        (Duration::ZERO, attempts)
     } else {
-        Duration::from_millis(100)
+        (Duration::from_millis(40), attempts.saturating_mul(3))
     };
-    for _ in 0..attempts {
+    for _ in 0..max_attempts {
         check_cancel(cancel)?;
         let resp = wire.fes_verify_status(tag)?;
         if resp.flag == CRC_VALID_FLAG {
@@ -1583,6 +1627,43 @@ mod tests {
         test_mbr_entries(&[("boot", start, 16, 0, 0)])
     }
 
+    const EMMC_SECTORS: u32 = 0xe90000;
+
+    fn test_gpt(entries: &[(&str, u64, u64, u64)], count: u32) -> Vec<u8> {
+        let mut disk = vec![0u8; 34 * 512];
+        disk[450] = 0xee;
+        disk[510..512].copy_from_slice(&[0x55, 0xaa]);
+        let (prefix, table) = disk.split_at_mut(1024);
+        let header = &mut prefix[512..604];
+        header[..8].copy_from_slice(b"EFI PART");
+        header[8..12].copy_from_slice(&0x10000u32.to_le_bytes());
+        header[12..16].copy_from_slice(&92u32.to_le_bytes());
+        header[24..32].copy_from_slice(&1u64.to_le_bytes());
+        let backup = u64::from(EMMC_SECTORS) - 1;
+        header[32..40].copy_from_slice(&backup.to_le_bytes());
+        header[40..48].copy_from_slice(&0xa080u64.to_le_bytes());
+        header[48..56].copy_from_slice(&(backup - 33).to_le_bytes());
+        header[72..80].copy_from_slice(&2u64.to_le_bytes());
+        header[80..84].copy_from_slice(&count.to_le_bytes());
+        header[84..88].copy_from_slice(&128u32.to_le_bytes());
+        for (entry, &(name, start, length, attributes)) in
+            table.as_chunks_mut::<128>().0.iter_mut().zip(entries)
+        {
+            entry[0] = 1;
+            entry[32..40].copy_from_slice(&start.to_le_bytes());
+            entry[40..48].copy_from_slice(&(start + length - 1).to_le_bytes());
+            entry[48..56].copy_from_slice(&attributes.to_le_bytes());
+            for (unit, slot) in name.encode_utf16().zip(entry[56..].as_chunks_mut::<2>().0) {
+                slot.copy_from_slice(&unit.to_le_bytes());
+            }
+        }
+        let table_crc = crc32fast::hash(&table[..count as usize * 128]);
+        header[88..92].copy_from_slice(&table_crc.to_le_bytes());
+        let header_crc = crc32fast::hash(header);
+        header[16..20].copy_from_slice(&header_crc.to_le_bytes());
+        disk
+    }
+
     fn build_firmware_image(entries: &[(&str, &str, &str, Vec<u8>)]) -> (NamedTempFile, Firmware) {
         let stride = 1024usize;
         let mut bytes = vec![0u8; stride * (entries.len() + 1)];
@@ -1660,6 +1741,7 @@ mod tests {
         live_mbr: Option<Vec<u8>>,
         written: WrittenChunks,
         verify_calls: Arc<Mutex<Vec<(u32, u64)>>>,
+        query_log: Arc<Mutex<Vec<u32>>>,
         fel_reads: VecDeque<Result<Vec<u8>, String>>,
         fail_verify: bool,
     }
@@ -1692,12 +1774,18 @@ mod tests {
             self.mode = 2;
             Ok(())
         }
-        fn fes_query(&mut self, cmd: u32, _: &[u8], len: usize) -> Result<Vec<u8>, String> {
+        fn fes_query(&mut self, cmd: u32, args: &[u8], len: usize) -> Result<Vec<u8>, String> {
+            self.query_log.lock().unwrap().push(cmd);
             if cmd == 0x0207 {
-                if let Some(mbr) = &self.live_mbr {
-                    return Ok(mbr.clone());
-                }
-                return Ok(test_mbr(*self.queries.get(&cmd).unwrap_or(&128)));
+                assert_eq!(&args[..4], &0u32.to_le_bytes());
+                assert_eq!(&args[4..8], &(len as u32).to_le_bytes());
+                assert_eq!(&args[8..], &(TAG_FLASH | 0x10000).to_le_bytes());
+                let mut data = self
+                    .live_mbr
+                    .clone()
+                    .unwrap_or_else(|| test_mbr(*self.queries.get(&cmd).unwrap_or(&128)));
+                data.resize(len, 0);
+                return Ok(data);
             }
             let value = *self.queries.get(&cmd).unwrap_or(&0);
             Ok((0..len)
@@ -1763,6 +1851,7 @@ mod tests {
             live_mbr: None,
             written: Arc::default(),
             verify_calls: Arc::default(),
+            query_log: Arc::default(),
             fel_reads: VecDeque::new(),
             fail_verify,
         }
@@ -1847,6 +1936,98 @@ mod tests {
             event,
             Event::Stage(Stage::Erase | Stage::WriteMbr | Stage::WriteBoot)
         )));
+        let set_on_count = mock
+            .query_log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|&&cmd| cmd == FES_FLASH_SET_ON)
+            .count();
+        assert_eq!(
+            set_on_count, 1,
+            "partition-only flash should reuse one FES_FLASH_SET_ON session"
+        );
+    }
+
+    #[test]
+    fn selected_mode_verifies_emmc_gpt_and_writes_logical_sector() {
+        let (_file, firmware) = firmware_file();
+        for count in [2, 128] {
+            let mut device = mock(false);
+            device.queries.insert(FES_QUERY_SECURE, BOOT_MODE_PKG);
+            device.queries.insert(FES_FLASH_SIZE, EMMC_SECTORS);
+            device.live_mbr = Some(test_gpt(
+                &[
+                    ("boot", 0xa080, 16, 0x6000 << 48),
+                    ("UDISK", 0xa090, 2048, 0),
+                ],
+                count,
+            ));
+            run_with_wire(
+                &mut device,
+                &firmware,
+                &Options {
+                    mode: Mode::Selected(vec!["boot".into()]),
+                    ..Options::default()
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(
+                *device.written.lock().unwrap(),
+                [(TAG_FLASH, 128, b"BOOTDATA".to_vec())]
+            );
+            assert_eq!(*device.verify_calls.lock().unwrap(), [(128, 8)]);
+        }
+    }
+
+    #[test]
+    fn selected_mode_rejects_corrupt_or_mismatched_live_tables_before_writing() {
+        let (_file, firmware) = firmware_file();
+        let mut bad_mbr = test_mbr(128);
+        bad_mbr[0] ^= 1;
+        let mut bad_header = test_gpt(&[("boot", 0xa080, 16, 0)], 1);
+        let mut bad_entries = bad_header.clone();
+        bad_header[512 + 16] ^= 1;
+        bad_entries[1024 + 48] ^= 1;
+        for (layout, reason) in [
+            (bad_mbr, "MBR checksum"),
+            (bad_header, "GPT header checksum"),
+            (bad_entries, "GPT partition array checksum"),
+            (vec![0; GPT_READ_SIZE], "empty device partition table"),
+            (
+                test_gpt(&[("boot", 0xa081, 16, 0)], 1),
+                "starts at sector 129",
+            ),
+            (test_gpt(&[("boot", 0xa080, 15, 0)], 1), "has 15 sectors"),
+            (
+                test_gpt(&[("boot", 0xa080, 0xe90000, 0)], 1),
+                "invalid device GPT range",
+            ),
+            (
+                test_gpt(&[("boot", 0xa080, 16, 0), ("data", 0xa080, 1, 0)], 2),
+                "overlaps",
+            ),
+        ] {
+            let mut device = mock(false);
+            device.queries.insert(FES_FLASH_SIZE, EMMC_SECTORS);
+            device.live_mbr = Some(layout);
+            let error = run_with_wire(
+                &mut device,
+                &firmware,
+                &Options {
+                    mode: Mode::Selected(vec!["boot".into()]),
+                    verify: false,
+                    ..Options::default()
+                },
+                &AtomicBool::new(false),
+                &mut |_| {},
+            )
+            .unwrap_err();
+            assert!(error.contains(reason), "{error}");
+            assert!(device.written.lock().unwrap().is_empty());
+        }
     }
 
     #[test]
@@ -2161,6 +2342,7 @@ mod tests {
                     live_mbr: None,
                     written: target,
                     verify_calls: Arc::default(),
+                    query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
                 }))
@@ -2197,6 +2379,7 @@ mod tests {
                     live_mbr: None,
                     written: Arc::default(),
                     verify_calls: Arc::default(),
+                    query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
                 }))
@@ -2217,10 +2400,16 @@ mod tests {
         let parts = firmware.partitions().unwrap();
         let selected = [&parts[0]];
         let protected = test_mbr_entries(&[("boot", 128, 16, 1, 0)]);
-        assert!(validate_live_mbr(&protected, &parts, &selected, true).is_err());
-        assert!(validate_live_mbr(&protected, &parts, &selected, false).is_ok());
+        let protected = parse_mbr(&protected).unwrap();
+        assert!(validate_live_layout(&protected, &parts, &selected, true).is_err());
+        assert!(validate_live_layout(&protected, &parts, &selected, false).is_ok());
+        let gpt = test_gpt(&[("boot", 0xa080, 16, 1 << 47)], 1);
+        let protected_gpt = parse_gpt(&gpt, 40960, u64::from(EMMC_SECTORS)).unwrap();
+        assert_eq!(protected_gpt, protected);
+        assert!(validate_live_layout(&protected_gpt, &parts, &selected, true).is_err());
         let duplicate = test_mbr_entries(&[("boot", 128, 16, 0, 0), ("BOOT", 128, 16, 1, 0)]);
-        assert!(validate_live_mbr(&duplicate, &parts, &selected, false).is_err());
+        let duplicate = parse_mbr(&duplicate).unwrap();
+        assert!(validate_live_layout(&duplicate, &parts, &selected, false).is_err());
     }
 
     #[test]
@@ -2374,6 +2563,7 @@ mod tests {
                     live_mbr: None,
                     written: written.clone(),
                     verify_calls: Arc::default(),
+                    query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
                 }))
@@ -2463,6 +2653,7 @@ mod tests {
                     live_mbr: None,
                     written: written.clone(),
                     verify_calls: Arc::default(),
+                    query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
                 }))

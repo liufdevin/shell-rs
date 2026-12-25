@@ -34,7 +34,7 @@ use windows_sys::Win32::{
     },
     System::{
         IO::{CancelIoEx, DeviceIoControl, GetOverlappedResult, OVERLAPPED},
-        Threading::{CreateEventW, WaitForSingleObject},
+        Threading::{CreateEventW, ResetEvent, WaitForSingleObject},
     },
 };
 
@@ -44,6 +44,9 @@ const VID: u16 = 0x1f3a;
 const PID: u16 = 0xefe8;
 const BULK_CHUNK: usize = 64 * 1024;
 const USB_TIMEOUT: Duration = Duration::from_secs(15);
+const USB_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const FES_RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(400);
+const FES_RECONNECT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const CANCEL_POLL_MS: u32 = 50;
 
 /// Allwinner official USBDrv bulk OUT IOCTL:
@@ -66,6 +69,25 @@ pub fn scan_targets() -> Result<Vec<(Port, String)>, String> {
         .into_iter()
         .map(|(port, interface)| (port, interface.instance))
         .collect())
+}
+
+pub fn probe_targets() -> Result<Vec<(Port, String)>, String> {
+    let interfaces = interface_paths()?;
+    let cancel = AtomicBool::new(false);
+    let mut verified = Vec::new();
+    let mut last_error = None;
+    for (port, interface) in interfaces {
+        match Device::open_verified_with_timeout(&port, &interface, USB_PROBE_TIMEOUT, &cancel) {
+            Ok(_) => verified.push((port, interface.instance)),
+            Err(error) => last_error = Some(error),
+        }
+    }
+    if verified.is_empty()
+        && let Some(error) = last_error
+    {
+        return Err(error);
+    }
+    Ok(verified)
 }
 
 #[derive(PartialEq, Eq)]
@@ -293,6 +315,8 @@ pub(crate) struct UsbWire {
 
 struct Device {
     transport: Transport,
+    event: EventHandle,
+    ioctl_buffer: Vec<u8>,
     mode: u32,
     platform_id: u32,
 }
@@ -370,10 +394,11 @@ fn find_pipes(winusb: WINUSB_INTERFACE_HANDLE) -> Result<(u8, u8), String> {
 fn wait_overlapped(
     file: HANDLE,
     overlapped: &mut OVERLAPPED,
+    timeout: Duration,
     cancel: &AtomicBool,
     label: &str,
 ) -> Result<u32, String> {
-    let deadline = Instant::now() + USB_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     loop {
         if cancel.load(Ordering::Acquire) {
             unsafe {
@@ -414,10 +439,15 @@ fn wait_overlapped(
     }
 }
 
-fn bulk_write(transport: &Transport, data: &[u8], cancel: &AtomicBool) -> Result<(), String> {
-    let event = EventHandle::new()?;
+fn bulk_write(
+    transport: &Transport,
+    event: &EventHandle,
+    ioctl_buffer: &mut Vec<u8>,
+    data: &[u8],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let file = transport.file_handle();
-    let mut ioctl_buffer = Vec::new();
     for chunk in data.chunks(BULK_CHUNK) {
         let mut offset = 0usize;
         while offset < chunk.len() {
@@ -425,6 +455,9 @@ fn bulk_write(transport: &Transport, data: &[u8], cancel: &AtomicBool) -> Result
                 return Err("cancelled".into());
             }
             let part = &chunk[offset..];
+            unsafe {
+                ResetEvent(event.0);
+            }
             let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
             overlapped.hEvent = event.0;
             let mut transferred = 0u32;
@@ -459,7 +492,13 @@ fn bulk_write(transport: &Transport, data: &[u8], cancel: &AtomicBool) -> Result
             let written = if ok != 0 {
                 transferred
             } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
-                wait_overlapped(file, &mut overlapped, cancel, "USB bulk write failed")?
+                wait_overlapped(
+                    file,
+                    &mut overlapped,
+                    timeout,
+                    cancel,
+                    "USB bulk write failed",
+                )?
             } else {
                 return Err(last_error("USB bulk write failed"));
             };
@@ -472,8 +511,13 @@ fn bulk_write(transport: &Transport, data: &[u8], cancel: &AtomicBool) -> Result
     Ok(())
 }
 
-fn bulk_read(transport: &Transport, buffer: &mut [u8], cancel: &AtomicBool) -> Result<(), String> {
-    let event = EventHandle::new()?;
+fn bulk_read(
+    transport: &Transport,
+    event: &EventHandle,
+    buffer: &mut [u8],
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<(), String> {
     let file = transport.file_handle();
     let mut filled = 0usize;
     while filled < buffer.len() {
@@ -481,6 +525,9 @@ fn bulk_read(transport: &Transport, buffer: &mut [u8], cancel: &AtomicBool) -> R
             return Err("cancelled".into());
         }
         let length = (buffer.len() - filled).min(BULK_CHUNK) as u32;
+        unsafe {
+            ResetEvent(event.0);
+        }
         let mut overlapped: OVERLAPPED = unsafe { std::mem::zeroed() };
         overlapped.hEvent = event.0;
         let mut transferred = 0u32;
@@ -511,7 +558,13 @@ fn bulk_read(transport: &Transport, buffer: &mut [u8], cancel: &AtomicBool) -> R
         let read = if ok != 0 {
             transferred
         } else if unsafe { GetLastError() } == ERROR_IO_PENDING {
-            wait_overlapped(file, &mut overlapped, cancel, "USB bulk read failed")?
+            wait_overlapped(
+                file,
+                &mut overlapped,
+                timeout,
+                cancel,
+                "USB bulk read failed",
+            )?
         } else {
             return Err(last_error("USB bulk read failed"));
         };
@@ -546,9 +599,9 @@ impl Device {
         header
     }
 
-    fn usb_response(&mut self, cancel: &AtomicBool) -> Result<(), String> {
+    fn usb_response(&mut self, timeout: Duration, cancel: &AtomicBool) -> Result<(), String> {
         let mut response = [0u8; 13];
-        bulk_read(&self.transport, &mut response, cancel)?;
+        bulk_read(&self.transport, &self.event, &mut response, timeout, cancel)?;
         if &response[..4] != b"AWUS" {
             return Err("invalid AWUSB response magic".into());
         }
@@ -559,24 +612,63 @@ impl Device {
     }
 
     fn awusb_write(&mut self, data: &[u8], cancel: &AtomicBool) -> Result<(), String> {
+        self.awusb_write_with_timeout(data, USB_TIMEOUT, cancel)
+    }
+
+    fn awusb_write_with_timeout(
+        &mut self,
+        data: &[u8],
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         let len = u32::try_from(data.len()).map_err(|_| "AWUSB write length overflow")?;
         let header = Self::awusb_header(0x12, len);
-        bulk_write(&self.transport, &header, cancel)?;
+        bulk_write(
+            &self.transport,
+            &self.event,
+            &mut self.ioctl_buffer,
+            &header,
+            timeout,
+            cancel,
+        )?;
         if !data.is_empty() {
-            bulk_write(&self.transport, data, cancel)?;
+            bulk_write(
+                &self.transport,
+                &self.event,
+                &mut self.ioctl_buffer,
+                data,
+                timeout,
+                cancel,
+            )?;
         }
-        self.usb_response(cancel)
+        self.usb_response(timeout, cancel)
     }
 
     fn awusb_read(&mut self, len: usize, cancel: &AtomicBool) -> Result<Vec<u8>, String> {
+        self.awusb_read_with_timeout(len, USB_TIMEOUT, cancel)
+    }
+
+    fn awusb_read_with_timeout(
+        &mut self,
+        len: usize,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
         let len_u32 = u32::try_from(len).map_err(|_| "AWUSB read length overflow")?;
         let header = Self::awusb_header(0x11, len_u32);
-        bulk_write(&self.transport, &header, cancel)?;
+        bulk_write(
+            &self.transport,
+            &self.event,
+            &mut self.ioctl_buffer,
+            &header,
+            timeout,
+            cancel,
+        )?;
         let mut data = vec![0u8; len];
         if !data.is_empty() {
-            bulk_read(&self.transport, &mut data, cancel)?;
+            bulk_read(&self.transport, &self.event, &mut data, timeout, cancel)?;
         }
-        self.usb_response(cancel)?;
+        self.usb_response(timeout, cancel)?;
         Ok(data)
     }
 
@@ -587,36 +679,99 @@ impl Device {
         len: u32,
         cancel: &AtomicBool,
     ) -> Result<(), String> {
+        self.efex_request_with_timeout(cmd, addr, len, USB_TIMEOUT, cancel)
+    }
+
+    fn efex_request_with_timeout(
+        &mut self,
+        cmd: u16,
+        addr: u32,
+        len: u32,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
         let mut request = [0u8; 16];
         request[..2].copy_from_slice(&cmd.to_le_bytes());
         request[4..8].copy_from_slice(&addr.to_le_bytes());
         request[8..12].copy_from_slice(&len.to_le_bytes());
-        self.awusb_write(&request, cancel)
+        self.awusb_write_with_timeout(&request, timeout, cancel)
     }
 
     fn efex_status(&mut self, cancel: &AtomicBool) -> Result<(), String> {
-        let response = self.awusb_read(8, cancel)?;
+        self.efex_status_with_timeout(USB_TIMEOUT, cancel)
+    }
+
+    fn efex_status_with_timeout(
+        &mut self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(), String> {
+        let response = self.awusb_read_with_timeout(8, timeout, cancel)?;
         if response.get(4).copied().unwrap_or(1) != 0 {
             return Err(format!("EFEX request failed with status {}", response[4]));
         }
         Ok(())
     }
 
-    fn verify_and_read(&mut self, cancel: &AtomicBool) -> Result<(u32, u32), String> {
-        self.efex_request(0x0001, 0, 0, cancel).map_err(|error| {
-            format!(
-                "{error} ({} backend; ensure Allwinner USBDrv or WinUSB driver is installed)",
-                self.transport.backend_name()
-            )
-        })?;
-        let response = self.awusb_read(32, cancel)?;
-        self.efex_status(cancel)?;
-        if !response.starts_with(b"AWUSBFEX") && !response.starts_with(b"AWUSBEFE") {
+    fn verify_and_read(
+        &mut self,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<(u32, u32), String> {
+        self.efex_request_with_timeout(0x0001, 0, 0, timeout, cancel)
+            .map_err(|error| {
+                format!(
+                    "{error} ({} backend; ensure Allwinner USBDrv or WinUSB driver is installed)",
+                    self.transport.backend_name()
+                )
+            })?;
+        let response = self.awusb_read_with_timeout(32, timeout, cancel)?;
+        self.efex_status_with_timeout(timeout, cancel)?;
+        Self::parse_identity(&response)
+    }
+
+    fn parse_identity(response: &[u8]) -> Result<(u32, u32), String> {
+        if response.len() != 32
+            || (!response.starts_with(b"AWUSBFEX") && !response.starts_with(b"AWUSBEFE"))
+        {
             return Err("Invalid Allwinner device signature".into());
         }
         let mode = u16::from_le_bytes(response[16..18].try_into().unwrap()) as u32;
+        if !matches!(mode, 1 | 2) {
+            return Err(format!("unsupported mode {mode}"));
+        }
         let id = u32::from_le_bytes(response[8..12].try_into().unwrap());
         Ok((mode, id))
+    }
+
+    fn open_verified(
+        port: &Port,
+        interface: &Interface,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        Self::open_verified_with_timeout(port, interface, USB_TIMEOUT, cancel)
+    }
+
+    fn open_verified_with_timeout(
+        port: &Port,
+        interface: &Interface,
+        timeout: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Self, String> {
+        let transport = open_transport(&interface.path)?;
+        if interface_paths()?.get(port) != Some(interface) {
+            return Err("USB device changed".into());
+        }
+        let event = EventHandle::new()?;
+        let mut device = Self {
+            transport,
+            event,
+            ioctl_buffer: Vec::new(),
+            mode: 0,
+            platform_id: 0,
+        };
+        (device.mode, device.platform_id) = device.verify_and_read(timeout, cancel)?;
+        Ok(device)
     }
 
     fn fes_xfer(
@@ -632,22 +787,52 @@ impl Device {
         let copy = arg.len().min(12);
         packet[4..4 + copy].copy_from_slice(&arg[..copy]);
         packet[16..20].copy_from_slice(b"AWUC");
-        bulk_write(&self.transport, &packet, cancel)?;
+        bulk_write(
+            &self.transport,
+            &self.event,
+            &mut self.ioctl_buffer,
+            &packet,
+            USB_TIMEOUT,
+            cancel,
+        )?;
         if let Some(data) = send
             && !data.is_empty()
         {
-            bulk_write(&self.transport, data, cancel)?;
+            bulk_write(
+                &self.transport,
+                &self.event,
+                &mut self.ioctl_buffer,
+                data,
+                USB_TIMEOUT,
+                cancel,
+            )?;
         }
         let mut data = vec![0u8; recv];
         if recv > 0 {
-            bulk_read(&self.transport, &mut data, cancel)?;
+            bulk_read(&self.transport, &self.event, &mut data, USB_TIMEOUT, cancel)?;
         }
-        self.usb_response(cancel)?;
+        self.usb_response(USB_TIMEOUT, cancel)?;
         Ok(data)
     }
 }
 
 impl UsbWire {
+    fn open_with_timeout(
+        port: Port,
+        timeout: Duration,
+        cancel: Arc<AtomicBool>,
+    ) -> Result<Self, String> {
+        let interface = interface_paths()?
+            .remove(&port)
+            .ok_or("USB port disconnected")?;
+        let device = Device::open_verified_with_timeout(&port, &interface, timeout, &cancel)?;
+        Ok(Self {
+            port,
+            cancel,
+            device: Some(device),
+        })
+    }
+
     pub(crate) fn open(port: Port, cancel: Arc<AtomicBool>) -> Result<Self, String> {
         let mut wire = Self {
             port,
@@ -662,24 +847,7 @@ impl UsbWire {
         let interface = interface_paths()?
             .remove(&self.port)
             .ok_or("USB port disconnected")?;
-        let transport = open_transport(&interface.path)?;
-        if interface_paths()?.get(&self.port) != Some(&interface) {
-            return Err("USB device changed".into());
-        }
-        let mut device = Device {
-            transport,
-            mode: 0,
-            platform_id: 0,
-        };
-        let (mode, platform_id) = device.verify_and_read(&self.cancel)?;
-        if mode != 1 && mode != 2 {
-            return Err(format!(
-                "device at the selected port is in unsupported mode {mode}"
-            ));
-        }
-        device.mode = mode;
-        device.platform_id = platform_id;
-        self.device = Some(device);
+        self.device = Some(Device::open_verified(&self.port, &interface, &self.cancel)?);
         Ok(())
     }
 }
@@ -746,13 +914,14 @@ impl Wire for UsbWire {
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         self.device = None;
-        sleep_cancellable(Duration::from_secs(2), cancel)?;
+        sleep_cancellable(FES_RECONNECT_INITIAL_DELAY, cancel)?;
         let deadline = Instant::now() + timeout;
         loop {
             if cancel.load(Ordering::Acquire) {
                 return Err("cancelled".into());
             }
-            if let Ok(mut candidate) = UsbWire::open(port.clone(), self.cancel.clone())
+            if let Ok(mut candidate) =
+                UsbWire::open_with_timeout(port.clone(), USB_PROBE_TIMEOUT, self.cancel.clone())
                 && candidate.mode()? == 2
             {
                 self.device = candidate.device.take();
@@ -761,7 +930,7 @@ impl Wire for UsbWire {
             if Instant::now() >= deadline {
                 return Err("timed out waiting for the same USB port to enter FES mode".into());
             }
-            sleep_cancellable(Duration::from_millis(500), cancel)?;
+            sleep_cancellable(FES_RECONNECT_POLL_INTERVAL, cancel)?;
         }
     }
 
@@ -831,6 +1000,24 @@ impl Wire for UsbWire {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_complete_fel_or_fes_identity_replies_are_accepted() {
+        let mut reply = [0u8; 32];
+        reply[16] = 1;
+        assert!(Device::parse_identity(&reply).is_err());
+        for signature in [b"AWUSBFEX", b"AWUSBEFE"] {
+            reply[..8].copy_from_slice(signature);
+            for mode in [0, 1, 2, 3, 255] {
+                reply[16] = mode;
+                assert_eq!(
+                    Device::parse_identity(&reply).is_ok(),
+                    matches!(mode, 1 | 2)
+                );
+                assert!(Device::parse_identity(&reply[..18]).is_err());
+            }
+        }
+    }
 
     #[test]
     #[ignore = "requires one idle Allwinner board in FEL or FES mode"]

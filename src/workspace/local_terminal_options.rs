@@ -24,17 +24,18 @@ pub(super) fn open_local_terminal_options(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let directory = settings
-        .read(cx)
-        .settings()
-        .local_terminal
-        .start_directory
-        .clone()
+    let local = settings.read(cx).settings().local_terminal;
+    let directory = local
+        .start_folder(kind)
         .or_else(dirs::home_dir)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_default();
     let form = cx.new(|cx| TerminalOptionsForm {
         kind,
+        default_directory: local
+            .start_directory
+            .or_else(dirs::home_dir)
+            .unwrap_or_default(),
         directory: cx.new(|cx| InputState::new(window, cx).default_value(directory)),
         administrator: false,
         inherited_elevation: super::local_terminal_window::is_administrator(),
@@ -98,6 +99,7 @@ impl Render for TerminalOptionsFooter {
 
 struct TerminalOptionsForm {
     kind: LocalTerminalKind,
+    default_directory: PathBuf,
     directory: Entity<InputState>,
     administrator: bool,
     inherited_elevation: bool,
@@ -144,7 +146,7 @@ impl TerminalOptionsForm {
     fn directory(&self, cx: &App) -> PathBuf {
         let value = self.directory.read(cx).value().trim().to_owned();
         if value.is_empty() {
-            dirs::home_dir().unwrap_or_default()
+            self.default_directory.clone()
         } else {
             PathBuf::from(value)
         }
@@ -159,6 +161,7 @@ impl TerminalOptionsForm {
             kind: self.kind,
             directory: Some(directory),
             administrator: self.administrator,
+            remember_directory: true,
         })
     }
 
@@ -215,6 +218,12 @@ impl Render for TerminalOptionsForm {
                             .label(t!("workspace.local_terminal.options.browse"))
                             .on_click(browse),
                     ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(cx.theme().muted_foreground)
+                    .child(t!("workspace.local_terminal.options.remember_directory")),
             )
             .when_some(
                 (!valid && !self.validating)

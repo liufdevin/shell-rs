@@ -7,6 +7,7 @@ use std::{
         Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
+    time::SystemTime,
 };
 
 use sha2::{Digest, Sha256};
@@ -15,7 +16,11 @@ use crate::crypto::{EntryCipher, ImageCrypto};
 use crate::sparse;
 
 const SECTOR: u64 = 512;
-const MBR_SIZE: usize = 16 * 1024;
+pub(crate) const MBR_SIZE: usize = 16 * 1024;
+const GPT_ENTRIES_OFFSET: usize = 2 * SECTOR as usize;
+const GPT_ENTRY_SIZE: usize = 128;
+const GPT_MAX_ENTRIES: usize = 128;
+pub(crate) const GPT_READ_SIZE: usize = GPT_ENTRIES_OFFSET + GPT_MAX_ENTRIES * GPT_ENTRY_SIZE;
 const MAX_ENTRIES: u32 = 4096;
 
 fn word(bytes: &[u8], at: usize) -> Result<u32, String> {
@@ -171,12 +176,54 @@ impl std::ops::Deref for Firmware {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileIdentity {
+    size: u64,
+    modified: Option<SystemTime>,
+    created: Option<SystemTime>,
+    #[cfg(windows)]
+    windows_id: Option<(u32, u64)>,
+}
+
+impl FileIdentity {
+    fn of(file: &File) -> Result<Self, String> {
+        let meta = file.metadata().map_err(|error| error.to_string())?;
+        #[cfg(windows)]
+        let windows_id = windows_file_id(file);
+        Ok(Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            created: meta.created().ok(),
+            #[cfg(windows)]
+            windows_id,
+        })
+    }
+}
+
+#[cfg(windows)]
+fn windows_file_id(file: &File) -> Option<(u32, u64)> {
+    use std::os::windows::io::AsRawHandle as _;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
+    if ok == 0 {
+        return None;
+    }
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    Some((info.dwVolumeSerialNumber, index))
+}
+
 /// A single inspected image. A new read-only handle must prove it contains
 /// the same bytes before the parsed metadata can be reused.
 #[derive(Clone, Debug)]
 pub struct FirmwareSnapshot {
     index: Arc<FirmwareIndex>,
     sha256: String,
+    identity: FileIdentity,
+    table_len: usize,
+    table_sha256: [u8; 32],
 }
 
 impl FirmwareSnapshot {
@@ -198,9 +245,17 @@ impl FirmwareSnapshot {
         }
         check_cancel(cancel)?;
         preview(&firmware)?;
+        let identity = FileIdentity::of(&firmware.file)?;
+        let table_len = (firmware.stride as usize)
+            .saturating_mul(firmware.entries.len().saturating_add(1))
+            .min(firmware.size as usize);
+        let table_sha256 = hash_prefix(&firmware.file, table_len)?;
         let snapshot = Self {
             index: firmware.index.clone(),
             sha256: hash_file(&firmware.file, firmware.size, cancel)?,
+            identity,
+            table_len,
+            table_sha256,
         };
         Ok((snapshot, firmware))
     }
@@ -214,6 +269,38 @@ impl FirmwareSnapshot {
         let file = open_flash_file(path)?;
         let size = file.metadata().map_err(|e| e.to_string())?.len();
         if size != self.index.size || hash_file(&file, size, cancel)? != self.sha256 {
+            return Err("firmware changed since inspection".into());
+        }
+        Ok(Firmware {
+            path: path.to_owned(),
+            file: Arc::new(file),
+            index: self.index.clone(),
+        })
+    }
+
+    /// Reopen an already-inspected firmware without re-hashing multi-GB payloads
+    /// when file identity (size, timestamps, Windows volume/file index) and the
+    /// IMAGEWTY header/entry table hash are unchanged. Falls back to full SHA-256
+    /// verification whenever any metadata differs.
+    pub fn reopen_fast(&self, path: &Path, cancel: &AtomicBool) -> Result<Firmware, String> {
+        check_cancel(cancel)?;
+        let file = open_flash_file(path)?;
+        let current = FileIdentity::of(&file)?;
+        if current.size != self.index.size {
+            return Err("firmware changed since inspection".into());
+        }
+        let metadata_matches = current == self.identity && current.modified.is_some();
+        if metadata_matches
+            && self.table_len > 0
+            && hash_prefix(&file, self.table_len)? == self.table_sha256
+        {
+            return Ok(Firmware {
+                path: path.to_owned(),
+                file: Arc::new(file),
+                index: self.index.clone(),
+            });
+        }
+        if hash_file(&file, current.size, cancel)? != self.sha256 {
             return Err("firmware changed since inspection".into());
         }
         Ok(Firmware {
@@ -304,14 +391,22 @@ fn open_flash_file(path: &Path) -> Result<File, String> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt as _;
-        options.share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ);
+        options
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_SEQUENTIAL_SCAN);
     }
     options.open(path).map_err(|error| error.to_string())
 }
 
+fn hash_prefix(file: &File, len: usize) -> Result<[u8; 32], String> {
+    let mut buffer = vec![0u8; len];
+    read_exact_at(file, &mut buffer, 0).map_err(|error| error.to_string())?;
+    Ok(Sha256::digest(&buffer).into())
+}
+
 fn hash_file(file: &File, size: u64, cancel: &AtomicBool) -> Result<String, String> {
     let mut hasher = Sha256::new();
-    let mut buffer = vec![0u8; 1024 * 1024];
+    let mut buffer = vec![0u8; 4 * 1024 * 1024];
     let mut at = 0u64;
     while at < size {
         check_cancel(cancel)?;
@@ -1513,6 +1608,91 @@ struct PartitionConfig {
     keep_data: bool,
 }
 
+pub(crate) fn parse_gpt(
+    bytes: &[u8],
+    logical_offset: u64,
+    device_sectors: u64,
+) -> Result<Vec<MbrPartition>, String> {
+    let header = bytes
+        .get(SECTOR as usize..GPT_ENTRIES_OFFSET)
+        .ok_or("truncated device GPT header")?;
+    if &header[..8] != b"EFI PART" {
+        return Err("device partition table at FES sector 0 is neither Sunxi MBR nor GPT".into());
+    }
+    let size = word(header, 12)? as usize;
+    if !(92..=header.len()).contains(&size) {
+        return Err("invalid device GPT header".into());
+    }
+    let mut crc = crc32fast::Hasher::new();
+    crc.update(&header[..16]);
+    crc.update(&[0; 4]);
+    crc.update(&header[20..size]);
+    if crc.finalize() != word(header, 16)? {
+        return Err("device GPT header checksum mismatch".into());
+    }
+    let count = word(header, 80)? as usize;
+    if dword(header, 24)? != 1
+        || dword(header, 72)? != 2
+        || !(1..=GPT_MAX_ENTRIES).contains(&count)
+        || word(header, 84)? as usize != GPT_ENTRY_SIZE
+    {
+        return Err("unsupported device GPT partition table layout".into());
+    }
+    let entries = bytes
+        .get(GPT_ENTRIES_OFFSET..GPT_ENTRIES_OFFSET + count * GPT_ENTRY_SIZE)
+        .ok_or("truncated device GPT entries")?;
+    if crc32fast::hash(entries) != word(header, 88)? {
+        return Err("device GPT partition array checksum mismatch".into());
+    }
+    let first = dword(header, 40)?;
+    let last = dword(header, 48)?;
+    let backup = dword(header, 32)?;
+    let table_sectors = (GPT_ENTRIES_OFFSET + entries.len()).div_ceil(SECTOR as usize) as u64;
+    if first > last || last >= backup || backup >= device_sectors {
+        return Err("device GPT usable range is outside device capacity".into());
+    }
+    let mut parts = Vec::with_capacity(count);
+    for entry in entries.as_chunks::<GPT_ENTRY_SIZE>().0 {
+        if entry[..16] == [0; 16] {
+            continue;
+        }
+        let name_units = entry[56..]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|unit| u16::from_le_bytes(*unit))
+            .take_while(|unit| *unit != 0);
+        let name = char::decode_utf16(name_units)
+            .collect::<Result<String, _>>()
+            .map_err(|_| "invalid device GPT partition name")?;
+        if name.is_empty() {
+            return Err("device GPT partition has no name".into());
+        }
+        let start = dword(entry, 32)?;
+        let end = dword(entry, 40)?;
+        let start_sector = start
+            .checked_sub(logical_offset)
+            .filter(|sector| *sector >= table_sectors)
+            .ok_or_else(|| {
+                format!("device GPT partition {name} starts inside the reserved area")
+            })?;
+        if start < first || start > end || end > last {
+            return Err(format!(
+                "invalid device GPT range for {name}: {start}..={end}"
+            ));
+        }
+        let attributes = dword(entry, 48)?;
+        parts.push(MbrPartition {
+            name,
+            start_sector,
+            sectors: end - start + 1,
+            keydata: attributes & (1 << 47) != 0,
+            ro: attributes & (1 << 46) != 0 || attributes >> 48 == 0x6000,
+        });
+    }
+    Ok(parts)
+}
+
 pub(crate) fn parse_mbr(bytes: &[u8]) -> Result<Vec<MbrPartition>, String> {
     if bytes.len() < MBR_SIZE || &bytes[8..16] != b"softw411" {
         return Err("invalid Allwinner MBR".into());
@@ -1743,21 +1923,29 @@ mod tests {
             firmware.partition_slice().unwrap(),
             reopened.partition_slice().unwrap()
         ));
+        let fast = snapshot.reopen_fast(&file, &cancel).unwrap();
+        assert!(std::ptr::eq(
+            firmware.partition_slice().unwrap(),
+            fast.partition_slice().unwrap()
+        ));
         assert_eq!(
             reopened
                 .read_entry(reopened.entry("boot.fex").unwrap())
                 .unwrap(),
             b"image"
         );
-        drop((firmware, reopened));
+        drop((firmware, reopened, fast));
         let mut bytes = fs::read(&file).unwrap();
         assert_eq!(snapshot.sha256(), format!("{:x}", Sha256::digest(&bytes)));
         assert!(snapshot.reopen(&file, &AtomicBool::new(true)).is_err());
+        assert!(snapshot.reopen_fast(&file, &AtomicBool::new(true)).is_err());
         bytes[0] ^= 1;
         fs::write(&file, bytes).unwrap();
         assert!(snapshot.reopen(&file, &cancel).is_err());
+        assert!(snapshot.reopen_fast(&file, &cancel).is_err());
         fs::write(&file, b"truncated").unwrap();
         assert!(snapshot.reopen(&file, &cancel).is_err());
+        assert!(snapshot.reopen_fast(&file, &cancel).is_err());
     }
 
     #[test]

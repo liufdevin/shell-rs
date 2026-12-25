@@ -8,7 +8,7 @@ mod sparse;
 mod usb;
 
 #[cfg(windows)]
-pub use usb::scan_targets;
+pub use usb::{probe_targets, scan_targets};
 
 #[cfg(not(windows))]
 pub fn scan_targets() -> Result<Vec<(Port, String)>, String> {

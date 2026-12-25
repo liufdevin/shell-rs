@@ -7,11 +7,11 @@ use std::{
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
     CM_GETIDLIST_FILTER_ENUMERATOR, CM_GETIDLIST_FILTER_PRESENT, CM_Get_Device_ID_List_SizeW,
-    CM_Get_Device_ID_ListW, CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINSTANCEENUMERATED,
-    CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED, CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED,
-    CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER, CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES,
-    CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE, CM_Register_Notification, CM_Unregister_Notification,
-    CR_BUFFER_SMALL, CR_SUCCESS, HCMNOTIFICATION,
+    CM_Get_Device_ID_ListW, CM_NOTIFY_ACTION, CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED,
+    CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED, CM_NOTIFY_EVENT_DATA, CM_NOTIFY_FILTER,
+    CM_NOTIFY_FILTER_FLAG_ALL_DEVICE_INSTANCES, CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE,
+    CM_Register_Notification, CM_Unregister_Notification, CR_BUFFER_SMALL, CR_SUCCESS,
+    HCMNOTIFICATION,
 };
 
 use super::process::RunEvent;
@@ -121,9 +121,9 @@ fn fel_instance(instance: &str) -> Option<String> {
         return None;
     }
     let hardware = parts.next()?;
-    if !hardware.split('&').any(|part| part == "VID_1F3A")
-        || !hardware.split('&').any(|part| part == "PID_EFE8")
+    if hardware != "VID_1F3A&PID_EFE8"
         || parts.next().is_none_or(str::is_empty)
+        || parts.next().is_some()
     {
         return None;
     }
@@ -177,9 +177,7 @@ unsafe extern "system" fn device_changed(
         || unsafe { (*data).FilterType } != CM_NOTIFY_FILTER_TYPE_DEVICEINSTANCE
         || !matches!(
             action,
-            CM_NOTIFY_ACTION_DEVICEINSTANCEENUMERATED
-                | CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED
-                | CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED
+            CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED | CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED
         )
     {
         return 0;
@@ -216,6 +214,8 @@ mod tests {
         );
         for instance in [
             r"USB\VID_1F3A&PID_1007\adb",
+            r"USB\VID_1F3A&PID_EFE8&MI_01\adb",
+            r"USB\VID_1F3A&PID_EFE8\BOARD\child",
             r"USB\VID_1F3A&PID_EFE80\other",
             r"USB\VID_18D1&PID_EFE8\other",
             r"HID\VID_1F3A&PID_EFE8\other",
@@ -226,7 +226,8 @@ mod tests {
     }
 
     #[test]
-    fn notification_callback_emits_fel_arrival_without_waiting_for_tool_progress() {
+    fn notification_callback_ignores_enumeration_until_the_device_starts() {
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::CM_NOTIFY_ACTION_DEVICEINSTANCEENUMERATED;
         let (sender, receiver) = mpsc::channel();
         let instance: Vec<u16> = "USB\\VID_1F3A&PID_EFE8\\BOARD\0".encode_utf16().collect();
         let offset = std::mem::offset_of!(CM_NOTIFY_EVENT_DATA, u);
@@ -242,6 +243,7 @@ mod tests {
             );
             for action in [
                 CM_NOTIFY_ACTION_DEVICEINSTANCEENUMERATED,
+                CM_NOTIFY_ACTION_DEVICEINSTANCESTARTED,
                 CM_NOTIFY_ACTION_DEVICEINSTANCEREMOVED,
             ] {
                 device_changed(
