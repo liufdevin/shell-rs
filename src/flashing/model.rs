@@ -156,6 +156,7 @@ pub struct DeviceProgress {
     pub stage: Option<String>,
     pub current_partition: Option<String>,
     pub verifying_partition: bool,
+    pub verify_percent: Option<u8>,
     pub completed_partitions: Vec<String>,
     pub failed_partition: Option<String>,
     pub planned_partitions: usize,
@@ -206,6 +207,7 @@ impl DeviceProgress {
                 self.speed_bps = None;
             }
             self.verifying_partition = false;
+            self.verify_percent = None;
             let (since, bytes) = *self.speed_sample.get_or_insert((at, written));
             let elapsed = at.saturating_duration_since(since);
             if elapsed >= Duration::from_millis(500) {
@@ -264,6 +266,7 @@ impl DeviceProgress {
             self.completed_partitions.push(previous);
         }
         self.verifying_partition = false;
+        self.verify_percent = None;
     }
 }
 
@@ -311,6 +314,10 @@ pub enum ParsedLine {
     DeviceVerifying {
         device: u32,
     },
+    DeviceVerifyProgress {
+        device: u32,
+        percent: u8,
+    },
     DevicePartitionsDone {
         device: u32,
     },
@@ -347,6 +354,7 @@ impl FlashProgress {
                 state.finished_at = Some(at);
                 state.failed_partition = state.current_partition.take();
                 state.verifying_partition = false;
+                state.verify_percent = None;
             }
             state.interrupted = interrupted && !state.success;
         }
@@ -419,6 +427,7 @@ impl FlashProgress {
                     }
                     entry.current_partition = Some(partition.clone());
                     entry.verifying_partition = false;
+                    entry.verify_percent = None;
                     entry.stage = Some(partition);
                 }
             }
@@ -427,6 +436,14 @@ impl FlashProgress {
                     && entry.current_partition.is_some()
                 {
                     entry.verifying_partition = true;
+                    entry.verify_percent = None;
+                }
+            }
+            ParsedLine::DeviceVerifyProgress { device, percent } => {
+                if let Some(entry) = self.active_entry(device, at)
+                    && entry.verifying_partition
+                {
+                    entry.verify_percent = Some(percent.min(100));
                 }
             }
             ParsedLine::DevicePartitionsDone { device } => {
@@ -445,6 +462,7 @@ impl FlashProgress {
                     } else {
                         entry.failed_partition = entry.current_partition.take();
                         entry.verifying_partition = false;
+                        entry.verify_percent = None;
                     }
                 }
             }
@@ -478,6 +496,7 @@ impl FlashProgress {
             state.interrupted = true;
             state.current_partition = None;
             state.verifying_partition = false;
+            state.verify_percent = None;
             state.finished_at = Some(at);
         }
     }
@@ -873,11 +892,28 @@ mod tests {
             progress.partition_status("boot"),
             Some(PartitionStatus::Verifying)
         );
+        assert_eq!(progress.device(1).unwrap().verify_percent, None);
+        progress.apply(ParsedLine::DeviceVerifyProgress {
+            device: 1,
+            percent: 45,
+        });
+        assert_eq!(progress.device(1).unwrap().verify_percent, Some(45));
+        progress.apply(ParsedLine::DeviceVerifyProgress {
+            device: 1,
+            percent: 150,
+        });
+        assert_eq!(progress.device(1).unwrap().verify_percent, Some(100));
 
         progress.apply(ParsedLine::DevicePartition {
             device: 1,
             partition: "super".into(),
         });
+        assert_eq!(progress.device(1).unwrap().verify_percent, None);
+        progress.apply(ParsedLine::DeviceVerifyProgress {
+            device: 1,
+            percent: 50,
+        });
+        assert_eq!(progress.device(1).unwrap().verify_percent, None);
         assert_eq!(
             progress.partition_status("boot"),
             Some(PartitionStatus::Done)

@@ -27,7 +27,22 @@ const TAG_BOOT0: u32 = 0x7f03;
 const TAG_ERASE: u32 = 0x7f04;
 const TAG_PREBOOT: u32 = 0x7f08;
 const TAG_FLASH: u32 = 0x8000;
-const RAW_VERIFY_BYTES: u64 = 16 * 1024 * 1024;
+const FLASH_CHUNK_BYTES: usize = 64 * 1024;
+const VERIFY_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+const SPINOR_VERIFY_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
+const _: () = assert!(
+    VERIFY_WINDOW_BYTES.is_multiple_of(FLASH_CHUNK_BYTES as u64)
+        && SPINOR_VERIFY_WINDOW_BYTES.is_multiple_of(FLASH_CHUNK_BYTES as u64)
+        && FLASH_CHUNK_BYTES.is_multiple_of(512)
+);
+
+fn verify_window_bytes(storage: u32) -> u64 {
+    if storage == STORAGE_SPINOR {
+        SPINOR_VERIFY_WINDOW_BYTES
+    } else {
+        VERIFY_WINDOW_BYTES
+    }
+}
 
 const STORAGE_NAND: u32 = 0;
 const STORAGE_SDCARD: u32 = 1;
@@ -136,6 +151,10 @@ pub enum Event {
     Partition(String),
     Progress {
         written: u64,
+        total: u64,
+    },
+    VerifyProgress {
+        verified: u64,
         total: u64,
     },
     Finished(bool),
@@ -615,6 +634,7 @@ pub(crate) fn run_with_wire(
                     entry,
                     max_bytes,
                     options.verify,
+                    verify_window_bytes(storage),
                     &mut written,
                     total,
                     cancel,
@@ -748,9 +768,10 @@ fn run_raw_with_wire(
     emit(Event::Stage(Stage::WritePartitions));
     emit(Event::PartitionPlan(vec!["raw".into()]));
     emit(Event::Partition("raw".into()));
+    let verify_window = verify_window_bytes(storage);
     wire.fes_query(FES_FLASH_SET_ON, &[0u8; 4], 0)?;
     let write_result = (|| -> Result<(), String> {
-        let mut buf = vec![0u8; 64 * 1024];
+        let mut buf = vec![0u8; FLASH_CHUNK_BYTES];
         let mut written = 0u64;
         let mut checksum = Checksum::default();
         let mut checksums = Vec::new();
@@ -768,7 +789,7 @@ fn run_raw_with_wire(
             written += got as u64;
             if options.verify {
                 checksum.update(&buf[..padded]);
-                if finish || written.is_multiple_of(RAW_VERIFY_BYTES) {
+                if finish || written.is_multiple_of(verify_window) {
                     checksums.push(std::mem::take(&mut checksum).finalize());
                 }
             }
@@ -779,14 +800,22 @@ fn run_raw_with_wire(
         }
         if options.verify {
             emit(Event::Stage(Stage::Verify));
+            let verify_total = raw_sectors * 512;
+            let multi_segment = checksums.len() > 1;
             let mut offset = 0;
             for expected in checksums {
                 check_cancel(cancel)?;
-                let bytes = (raw_sectors * 512 - offset).min(RAW_VERIFY_BYTES);
+                let bytes = (verify_total - offset).min(verify_window);
                 let sector = (offset / 512) as u32;
                 let response = wire.fes_verify(sector, bytes)?;
                 verify_response(response, expected, &format!("raw sector {sector}"))?;
                 offset += bytes;
+                if multi_segment {
+                    emit(Event::VerifyProgress {
+                        verified: offset,
+                        total: verify_total,
+                    });
+                }
             }
         } else {
             emit(Event::Warning(
@@ -1246,6 +1275,13 @@ fn write_tag(
     Ok(())
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerifySegment {
+    offset: u64,
+    len: u64,
+    expected: u32,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn stream_partition(
     wire: &mut dyn Wire,
@@ -1254,6 +1290,7 @@ fn stream_partition(
     entry: &Entry,
     max_bytes: u64,
     verify: bool,
+    verify_window: u64,
     written: &mut u64,
     total: u64,
     cancel: &AtomicBool,
@@ -1262,20 +1299,40 @@ fn stream_partition(
     let base_sector =
         u32::try_from(part.start_sector).map_err(|_| "partition address exceeds FES limit")?;
     let mut reader = firmware.open_entry(entry)?;
-    let mut pending: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut pending: Vec<u8> = Vec::with_capacity(FLASH_CHUNK_BYTES);
     let mut chunk_start = 0u64;
     let mut stream_offset = 0u64;
-    let mut run_start: Option<u64> = None;
-    let mut run_bytes = 0u64;
-    let mut run_checksum = Checksum::default();
-    let mut verified_stage_emitted = false;
+    let mut window_start: Option<u64> = None;
+    let mut window_bytes = 0u64;
+    let mut window_checksum = Checksum::default();
+    let mut verify_segments: Vec<VerifySegment> = Vec::new();
+
+    let close_verify_window =
+        |window_start: &mut Option<u64>,
+         window_bytes: &mut u64,
+         window_checksum: &mut Checksum,
+         verify_segments: &mut Vec<VerifySegment>| {
+            let expected = std::mem::take(window_checksum).finalize();
+            let len = std::mem::take(window_bytes);
+            if let Some(offset) = window_start.take()
+                && len > 0
+            {
+                verify_segments.push(VerifySegment {
+                    offset,
+                    len,
+                    expected,
+                });
+            }
+        };
 
     let flush_pending = |wire: &mut dyn Wire,
                          pending: &mut Vec<u8>,
                          chunk_start: u64,
                          finish: bool,
-                         run_bytes: &mut u64,
-                         run_checksum: &mut Checksum,
+                         window_start: &mut Option<u64>,
+                         window_bytes: &mut u64,
+                         window_checksum: &mut Checksum,
+                         verify_segments: &mut Vec<VerifySegment>,
                          written: &mut u64,
                          emit: &mut dyn FnMut(Event)|
      -> Result<(), String> {
@@ -1290,8 +1347,16 @@ fn stream_partition(
             .checked_add(u32::try_from(chunk_start / 512).map_err(|_| "sector overflow")?)
             .ok_or("partition sector address overflow")?;
         wire.fes_chunk(pending, addr, TAG_FLASH, finish)?;
-        run_checksum.update(pending);
-        *run_bytes += pending.len() as u64;
+        if verify {
+            if window_start.is_none() {
+                *window_start = Some(chunk_start);
+            }
+            window_checksum.update(pending);
+            *window_bytes += pending.len() as u64;
+            if *window_bytes >= verify_window {
+                close_verify_window(window_start, window_bytes, window_checksum, verify_segments);
+            }
+        }
         *written += pending.len() as u64;
         emit(Event::Progress {
             written: *written,
@@ -1301,41 +1366,30 @@ fn stream_partition(
         Ok(())
     };
 
-    let mut finish_run = |wire: &mut dyn Wire,
-                          pending: &mut Vec<u8>,
-                          chunk_start: u64,
-                          run_start: &mut Option<u64>,
-                          run_bytes: &mut u64,
-                          run_checksum: &mut Checksum,
-                          written: &mut u64,
-                          emit: &mut dyn FnMut(Event)|
+    let finish_run = |wire: &mut dyn Wire,
+                      pending: &mut Vec<u8>,
+                      chunk_start: u64,
+                      window_start: &mut Option<u64>,
+                      window_bytes: &mut u64,
+                      window_checksum: &mut Checksum,
+                      verify_segments: &mut Vec<VerifySegment>,
+                      written: &mut u64,
+                      emit: &mut dyn FnMut(Event)|
      -> Result<(), String> {
         flush_pending(
             wire,
             pending,
             chunk_start,
             true,
-            run_bytes,
-            run_checksum,
+            window_start,
+            window_bytes,
+            window_checksum,
+            verify_segments,
             written,
             emit,
         )?;
-        let expected = std::mem::take(run_checksum).finalize();
-        let bytes = std::mem::take(run_bytes);
-        if let Some(start) = run_start.take()
-            && bytes > 0
-            && verify
-        {
-            check_cancel(cancel)?;
-            if !verified_stage_emitted {
-                emit(Event::Stage(Stage::Verify));
-                verified_stage_emitted = true;
-            }
-            let verify_sector = base_sector
-                .checked_add(u32::try_from(start / 512).map_err(|_| "sector overflow")?)
-                .ok_or("partition sector address overflow")?;
-            let resp = wire.fes_verify(verify_sector, bytes)?;
-            verify_response(resp, expected, &part.name)?;
+        if verify {
+            close_verify_window(window_start, window_bytes, window_checksum, verify_segments);
         }
         Ok(())
     };
@@ -1347,28 +1401,27 @@ fn stream_partition(
                 mut data,
             } => {
                 check_cancel(cancel)?;
-                if run_start.is_none() {
-                    run_start = Some(at);
-                }
                 if pending.is_empty() {
                     chunk_start = at;
                     stream_offset = at;
                 }
                 while !data.is_empty() {
-                    if pending.len() == 64 * 1024 {
+                    if pending.len() == FLASH_CHUNK_BYTES {
                         flush_pending(
                             wire,
                             &mut pending,
                             chunk_start,
                             false,
-                            &mut run_bytes,
-                            &mut run_checksum,
+                            &mut window_start,
+                            &mut window_bytes,
+                            &mut window_checksum,
+                            &mut verify_segments,
                             written,
                             emit,
                         )?;
                         chunk_start = stream_offset;
                     }
-                    let take = data.len().min(64 * 1024 - pending.len());
+                    let take = data.len().min(FLASH_CHUNK_BYTES - pending.len());
                     pending.extend_from_slice(&data[..take]);
                     stream_offset += take as u64;
                     data = &data[take..];
@@ -1381,9 +1434,10 @@ fn stream_partition(
                     wire,
                     &mut pending,
                     chunk_start,
-                    &mut run_start,
-                    &mut run_bytes,
-                    &mut run_checksum,
+                    &mut window_start,
+                    &mut window_bytes,
+                    &mut window_checksum,
+                    &mut verify_segments,
                     written,
                     emit,
                 )
@@ -1397,13 +1451,44 @@ fn stream_partition(
         wire,
         &mut pending,
         chunk_start,
-        &mut run_start,
-        &mut run_bytes,
-        &mut run_checksum,
+        &mut window_start,
+        &mut window_bytes,
+        &mut window_checksum,
+        &mut verify_segments,
         written,
         emit,
     )?;
-    if !verify {
+    if verify {
+        if !verify_segments.is_empty() {
+            emit(Event::Stage(Stage::Verify));
+            let verify_total: u64 = verify_segments.iter().map(|seg| seg.len).sum();
+            let multi_segment = verify_segments.len() > 1;
+            let mut verified = 0u64;
+            for seg in verify_segments {
+                check_cancel(cancel)?;
+                let verify_sector = base_sector
+                    .checked_add(u32::try_from(seg.offset / 512).map_err(|_| "sector overflow")?)
+                    .ok_or("partition sector address overflow")?;
+                let resp = wire.fes_verify(verify_sector, seg.len)?;
+                if multi_segment {
+                    verify_response(
+                        resp,
+                        seg.expected,
+                        &format!("{} (sector {verify_sector})", part.name),
+                    )?;
+                } else {
+                    verify_response(resp, seg.expected, &part.name)?;
+                }
+                verified = verified.saturating_add(seg.len);
+                if multi_segment {
+                    emit(Event::VerifyProgress {
+                        verified,
+                        total: verify_total,
+                    });
+                }
+            }
+        }
+    } else {
         emit(Event::Warning(format!(
             "{} written without verification",
             part.name
@@ -1744,6 +1829,7 @@ mod tests {
         query_log: Arc<Mutex<Vec<u32>>>,
         fel_reads: VecDeque<Result<Vec<u8>, String>>,
         fail_verify: bool,
+        cancel_after_verify: Option<Arc<AtomicBool>>,
     }
 
     impl Wire for Mock {
@@ -1814,6 +1900,9 @@ mod tests {
                 }
             }
             let crc = sum.finalize();
+            if let Some(cancel) = &self.cancel_after_verify {
+                cancel.store(true, Ordering::Release);
+            }
             Ok(VerifyResp {
                 flag: CRC_VALID_FLAG,
                 fes_crc: 0,
@@ -1854,6 +1943,7 @@ mod tests {
             query_log: Arc::default(),
             fel_reads: VecDeque::new(),
             fail_verify,
+            cancel_after_verify: None,
         }
     }
 
@@ -2345,6 +2435,7 @@ mod tests {
                     query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
+                    cancel_after_verify: None,
                 }))
             },
             &mut |_, _| {},
@@ -2382,6 +2473,7 @@ mod tests {
                     query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
+                    cancel_after_verify: None,
                 }))
             },
             &mut |_, event| {
@@ -2431,7 +2523,7 @@ mod tests {
     fn raw_flash_checks_padded_sections_and_stops_before_reboot_on_mismatch() {
         let folder = tempfile::tempdir().unwrap();
         let path = folder.path().join("disk.raw");
-        std::fs::write(&path, vec![0x5b; RAW_VERIFY_BYTES as usize + 513]).unwrap();
+        std::fs::write(&path, vec![0x5b; VERIFY_WINDOW_BYTES as usize + 513]).unwrap();
         let image = RawImage::open(&path).unwrap();
         let (_file, firmware) = firmware_file();
         let mut device = mock(false);
@@ -2452,7 +2544,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             *device.verify_calls.lock().unwrap(),
-            vec![(0, RAW_VERIFY_BYTES), (32768, 1024)]
+            vec![(0, VERIFY_WINDOW_BYTES), (32768, 1024)]
         );
         assert!(events.contains(&Event::Stage(Stage::Verify)));
         assert!(events.contains(&Event::Stage(Stage::Done)));
@@ -2566,6 +2658,7 @@ mod tests {
                     query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
+                    cancel_after_verify: None,
                 }))
             },
             &mut |_, event| match event {
@@ -2656,6 +2749,7 @@ mod tests {
                     query_log: Arc::default(),
                     fel_reads: VecDeque::new(),
                     fail_verify: false,
+                    cancel_after_verify: None,
                 }))
             },
             &mut |_, event| match event {
@@ -2676,5 +2770,276 @@ mod tests {
         assert!(!chunks.iter().any(|(tag, _, _)| *tag == TAG_BOOT0));
         assert!(!chunks.iter().any(|(tag, _, _)| *tag == TAG_FLASH));
         assert!(!chunks.iter().any(|(tag, _, _)| *tag == TAG_MBR));
+    }
+
+    fn large_sparse_payload(run1_bytes: u64, hole_bytes: u64, run2_bytes: u64) -> Vec<u8> {
+        let block = 4096u32;
+        let run1_blocks = (run1_bytes / u64::from(block)) as u32;
+        let hole_blocks = (hole_bytes / u64::from(block)) as u32;
+        let run2_blocks = (run2_bytes / u64::from(block)) as u32;
+        let total_blocks = run1_blocks + hole_blocks + run2_blocks;
+        let mut bytes = vec![0u8; 28];
+        bytes[..4].copy_from_slice(&0xed26_ff3au32.to_le_bytes());
+        bytes[4..6].copy_from_slice(&1u16.to_le_bytes());
+        bytes[8..10].copy_from_slice(&28u16.to_le_bytes());
+        bytes[10..12].copy_from_slice(&12u16.to_le_bytes());
+        bytes[12..16].copy_from_slice(&block.to_le_bytes());
+        bytes[16..20].copy_from_slice(&total_blocks.to_le_bytes());
+        bytes[20..24].copy_from_slice(&3u32.to_le_bytes());
+        let mut chunk = |kind: u16, blocks: u32, data: &[u8]| {
+            bytes.extend_from_slice(&kind.to_le_bytes());
+            bytes.extend_from_slice(&0u16.to_le_bytes());
+            bytes.extend_from_slice(&blocks.to_le_bytes());
+            bytes.extend_from_slice(&((12 + data.len()) as u32).to_le_bytes());
+            bytes.extend_from_slice(data);
+        };
+        chunk(0xcac2, run1_blocks, &0x1122_3344u32.to_le_bytes());
+        chunk(0xcac3, hole_blocks, &[]);
+        chunk(0xcac2, run2_blocks, &0x5566_7788u32.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn large_partition_verifies_in_bounded_windows_after_writing() {
+        let payload_len = VERIFY_WINDOW_BYTES + 1024;
+        let sectors = payload_len.div_ceil(512) as u32;
+        let fw_mbr = test_mbr_entries(&[("rootfs", 128, sectors, 0, 0)]);
+        let config = b"[partition]\nname=rootfs\ndownloadfile=rootfs.fex\n";
+        let (_file, fw) = build_firmware_image(&[
+            (
+                "sunxi_mbr.fex",
+                "12345678",
+                "1234567890___MBR",
+                fw_mbr.clone(),
+            ),
+            (
+                "sys_partition.fex",
+                "COMMON",
+                "SYS_CONFIG000000",
+                config.to_vec(),
+            ),
+            (
+                "rootfs.fex",
+                "RFSFAT16",
+                "ROOTFS_FEX000000",
+                vec![0x5a; payload_len as usize],
+            ),
+        ]);
+        let mut device = mock(false);
+        device.queries.insert(FES_FLASH_SIZE, 200_000);
+        device.live_mbr = Some(fw_mbr.clone());
+        let mut events = Vec::new();
+        run_with_wire(
+            &mut device,
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["rootfs".into()]),
+                verify: true,
+                post_action: PostAction::KeepInFes,
+            },
+            &AtomicBool::new(false),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+
+        let window_sectors = (VERIFY_WINDOW_BYTES / 512) as u32;
+        assert_eq!(
+            *device.verify_calls.lock().unwrap(),
+            vec![(128, VERIFY_WINDOW_BYTES), (128 + window_sectors, 1024)]
+        );
+        let verify_stage_ix = events
+            .iter()
+            .position(|event| *event == Event::Stage(Stage::Verify))
+            .expect("verify stage emitted");
+        let last_write_progress_ix = events
+            .iter()
+            .rposition(|event| matches!(event, Event::Progress { .. }))
+            .expect("write progress emitted");
+        assert!(
+            verify_stage_ix > last_write_progress_ix,
+            "verification must begin after all chunks are flushed"
+        );
+        let verify_progress: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::VerifyProgress { verified, total } => Some((*verified, *total)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            verify_progress,
+            vec![
+                (VERIFY_WINDOW_BYTES, payload_len),
+                (payload_len, payload_len),
+            ]
+        );
+
+        let mut failing = mock(true);
+        failing.queries.insert(FES_FLASH_SIZE, 200_000);
+        failing.live_mbr = Some(fw_mbr);
+        let err = run_with_wire(
+            &mut failing,
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["rootfs".into()]),
+                verify: true,
+                post_action: PostAction::KeepInFes,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("rootfs (sector 128)") && err.contains("checksum mismatch"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn spinor_uses_smaller_verify_windows_and_honors_cancel_between_windows() {
+        let payload_len = SPINOR_VERIFY_WINDOW_BYTES + 4096;
+        let sectors = payload_len.div_ceil(512) as u32;
+        let fw_mbr = test_mbr_entries(&[("rootfs", 64, sectors, 0, 0)]);
+        let config = b"[partition]\nname=rootfs\ndownloadfile=rootfs.fex\n";
+        let (_file, fw) = build_firmware_image(&[
+            ("sunxi_mbr.fex", "12345678", "1234567890___MBR", fw_mbr),
+            (
+                "sys_partition.fex",
+                "COMMON",
+                "SYS_CONFIG000000",
+                config.to_vec(),
+            ),
+            (
+                "boot0_nor.fex",
+                "12345678",
+                "1234567890BNOR_0",
+                b"BOOT0".to_vec(),
+            ),
+            (
+                "uboot.fex",
+                "12345678",
+                "UBOOT_0000000000",
+                b"UBOOT".to_vec(),
+            ),
+            (
+                "rootfs.fex",
+                "RFSFAT16",
+                "ROOTFS_FEX000000",
+                vec![0x3c; payload_len as usize],
+            ),
+        ]);
+
+        let mut device = mock(false);
+        device.queries.insert(FES_QUERY_STORAGE, STORAGE_SPINOR);
+        device.queries.insert(FES_FLASH_SIZE, 65_536);
+        run_with_wire(
+            &mut device,
+            &fw,
+            &Options {
+                mode: Mode::EraseLogical,
+                verify: true,
+                post_action: PostAction::KeepInFes,
+            },
+            &AtomicBool::new(false),
+            &mut |_| {},
+        )
+        .unwrap();
+        let spinor_sectors = (SPINOR_VERIFY_WINDOW_BYTES / 512) as u32;
+        assert_eq!(
+            *device.verify_calls.lock().unwrap(),
+            vec![
+                (64, SPINOR_VERIFY_WINDOW_BYTES),
+                (64 + spinor_sectors, 4096),
+            ]
+        );
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut cancellable = mock(false);
+        cancellable
+            .queries
+            .insert(FES_QUERY_STORAGE, STORAGE_SPINOR);
+        cancellable.queries.insert(FES_FLASH_SIZE, 65_536);
+        cancellable.cancel_after_verify = Some(cancel.clone());
+        let err = run_with_wire(
+            &mut cancellable,
+            &fw,
+            &Options {
+                mode: Mode::EraseLogical,
+                verify: true,
+                post_action: PostAction::KeepInFes,
+            },
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        assert_eq!(err, "cancelled");
+        assert_eq!(cancellable.verify_calls.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sparse_large_run_splits_verify_windows_and_verifies_once_after_all_runs() {
+        let run1 = VERIFY_WINDOW_BYTES + 4096;
+        let hole = 8192u64;
+        let run2 = 4096u64;
+        let total_sectors = (run1 + hole + run2).div_ceil(512) as u32;
+        let fw_mbr = test_mbr_entries(&[("system", 32, total_sectors, 0, 0)]);
+        let config = b"[partition]\nname=system\ndownloadfile=system.fex\n";
+        let (_file, fw) = build_firmware_image(&[
+            (
+                "sunxi_mbr.fex",
+                "12345678",
+                "1234567890___MBR",
+                fw_mbr.clone(),
+            ),
+            (
+                "sys_partition.fex",
+                "COMMON",
+                "SYS_CONFIG000000",
+                config.to_vec(),
+            ),
+            (
+                "system.fex",
+                "RFSFAT16",
+                "SYSTEM_FEX000000",
+                large_sparse_payload(run1, hole, run2),
+            ),
+        ]);
+        let mut device = mock(false);
+        device.queries.insert(FES_FLASH_SIZE, 200_000);
+        device.live_mbr = Some(fw_mbr);
+        let mut events = Vec::new();
+        run_with_wire(
+            &mut device,
+            &fw,
+            &Options {
+                mode: Mode::Selected(vec!["system".into()]),
+                verify: true,
+                post_action: PostAction::KeepInFes,
+            },
+            &AtomicBool::new(false),
+            &mut |event| events.push(event),
+        )
+        .unwrap();
+        let window_sectors = (VERIFY_WINDOW_BYTES / 512) as u32;
+        assert_eq!(
+            *device.verify_calls.lock().unwrap(),
+            vec![
+                (32, VERIFY_WINDOW_BYTES),
+                (32 + window_sectors, 4096),
+                (32 + window_sectors + 8 + 16, 4096),
+            ]
+        );
+        let verify_stages: Vec<_> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, event)| **event == Event::Stage(Stage::Verify))
+            .map(|(ix, _)| ix)
+            .collect();
+        let last_write_ix = events
+            .iter()
+            .rposition(|event| matches!(event, Event::Progress { .. }))
+            .unwrap();
+        assert_eq!(verify_stages.len(), 1);
+        assert!(verify_stages[0] > last_write_ix);
     }
 }

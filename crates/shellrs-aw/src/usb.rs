@@ -1,9 +1,11 @@
 use std::{
+    collections::BTreeSet,
     mem::size_of,
     ptr::{null, null_mut},
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicBool, Ordering},
+        mpsc,
     },
     thread,
     time::{Duration, Instant},
@@ -44,9 +46,8 @@ const VID: u16 = 0x1f3a;
 const PID: u16 = 0xefe8;
 const BULK_CHUNK: usize = 64 * 1024;
 const USB_TIMEOUT: Duration = Duration::from_secs(15);
+const USB_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 const USB_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const FES_RECONNECT_INITIAL_DELAY: Duration = Duration::from_millis(400);
-const FES_RECONNECT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const CANCEL_POLL_MS: u32 = 50;
 
 /// Allwinner official USBDrv bulk OUT IOCTL:
@@ -319,6 +320,29 @@ struct Device {
     ioctl_buffer: Vec<u8>,
     mode: u32,
     platform_id: u32,
+}
+
+struct VerifiedFes(Device);
+
+unsafe impl Send for VerifiedFes {}
+
+static PROBING_PORTS: Mutex<BTreeSet<Port>> = Mutex::new(BTreeSet::new());
+
+struct ProbeLease<'a>(&'a Port);
+
+impl<'a> ProbeLease<'a> {
+    fn acquire(port: &'a Port) -> Result<Self, String> {
+        if !PROBING_PORTS.lock().unwrap().insert(port.clone()) {
+            return Err("previous USB identity query is still pending on this port".into());
+        }
+        Ok(Self(port))
+    }
+}
+
+impl Drop for ProbeLease<'_> {
+    fn drop(&mut self) {
+        PROBING_PORTS.lock().unwrap().remove(self.0);
+    }
 }
 
 fn last_error(prefix: &str) -> String {
@@ -744,12 +768,11 @@ impl Device {
         Ok((mode, id))
     }
 
-    fn open_verified(
-        port: &Port,
-        interface: &Interface,
-        cancel: &AtomicBool,
-    ) -> Result<Self, String> {
-        Self::open_verified_with_timeout(port, interface, USB_TIMEOUT, cancel)
+    fn open_port(port: &Port, cancel: &AtomicBool) -> Result<Self, String> {
+        let interface = interface_paths()?
+            .remove(port)
+            .ok_or("USB port disconnected")?;
+        Self::open_verified_with_timeout(port, &interface, USB_TIMEOUT, cancel)
     }
 
     fn open_verified_with_timeout(
@@ -758,6 +781,10 @@ impl Device {
         timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<Self, String> {
+        let _lease = ProbeLease::acquire(port)?;
+        if cancel.load(Ordering::Acquire) {
+            return Err("cancelled".into());
+        }
         let transport = open_transport(&interface.path)?;
         if interface_paths()?.get(port) != Some(interface) {
             return Err("USB device changed".into());
@@ -780,6 +807,18 @@ impl Device {
         arg: &[u8],
         recv: usize,
         send: Option<&[u8]>,
+        cancel: &AtomicBool,
+    ) -> Result<Vec<u8>, String> {
+        self.fes_xfer_with_timeout(cmd, arg, recv, send, USB_TIMEOUT, cancel)
+    }
+
+    fn fes_xfer_with_timeout(
+        &mut self,
+        cmd: u32,
+        arg: &[u8],
+        recv: usize,
+        send: Option<&[u8]>,
+        timeout: Duration,
         cancel: &AtomicBool,
     ) -> Result<Vec<u8>, String> {
         let mut packet = [0u8; 20];
@@ -809,46 +848,104 @@ impl Device {
         }
         let mut data = vec![0u8; recv];
         if recv > 0 {
-            bulk_read(&self.transport, &self.event, &mut data, USB_TIMEOUT, cancel)?;
+            bulk_read(&self.transport, &self.event, &mut data, timeout, cancel)?;
         }
-        self.usb_response(USB_TIMEOUT, cancel)?;
+        self.usb_response(timeout, cancel)?;
         Ok(data)
     }
 }
 
 impl UsbWire {
-    fn open_with_timeout(
-        port: Port,
-        timeout: Duration,
-        cancel: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
-        let interface = interface_paths()?
-            .remove(&port)
-            .ok_or("USB port disconnected")?;
-        let device = Device::open_verified_with_timeout(&port, &interface, timeout, &cancel)?;
+    pub(crate) fn open(port: Port, cancel: Arc<AtomicBool>) -> Result<Self, String> {
+        let device = Device::open_port(&port, &cancel)?;
         Ok(Self {
             port,
             cancel,
             device: Some(device),
         })
     }
+}
 
-    pub(crate) fn open(port: Port, cancel: Arc<AtomicBool>) -> Result<Self, String> {
-        let mut wire = Self {
-            port,
-            cancel,
-            device: None,
-        };
-        wire.connect()?;
-        Ok(wire)
-    }
+fn wait_for_fes<T: Send + 'static>(
+    port: &Port,
+    timeout: Duration,
+    initial_delay: Duration,
+    poll_interval: Duration,
+    cancel: &AtomicBool,
+    mut probe: impl FnMut(&Port, &AtomicBool) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let label = String::from_utf8_lossy(&port.path);
+    tracing::info!(port = %label, "Waiting for AW FES after U-Boot");
+    sleep_cancellable(initial_delay.min(timeout), cancel)?;
+    let target = port.clone();
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let (sender, receiver) = mpsc::channel();
+    thread::Builder::new()
+        .name("aw-fes-probe".into())
+        .spawn(move || {
+            while !worker_stop.load(Ordering::Acquire) && Instant::now() < deadline {
+                let result = probe(&target, &worker_stop);
+                let ready = result.is_ok();
+                if sender.send(result).is_err() || ready {
+                    break;
+                }
+                if sleep_cancellable(poll_interval, &worker_stop).is_err() {
+                    break;
+                }
+            }
+        })
+        .map_err(|error| format!("start FES probe: {error}"))?;
 
-    fn connect(&mut self) -> Result<(), String> {
-        let interface = interface_paths()?
-            .remove(&self.port)
-            .ok_or("USB port disconnected")?;
-        self.device = Some(Device::open_verified(&self.port, &interface, &self.cancel)?);
-        Ok(())
+    let mut last_error = String::from("USB open or identity query still pending");
+    let mut last_attempt = Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            stop.store(true, Ordering::Release);
+            return Err("cancelled".into());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            stop.store(true, Ordering::Release);
+            let pending = last_attempt.elapsed();
+            if pending > poll_interval + USB_PROBE_TIMEOUT {
+                last_error = format!(
+                    "USB probe has not returned for {}s, last status: {last_error}",
+                    pending.as_secs()
+                );
+            }
+            return Err(format!(
+                "timed out waiting for the same USB port to enter FES mode ({last_error})"
+            ));
+        }
+        let wait = remaining.min(Duration::from_millis(u64::from(CANCEL_POLL_MS)));
+        match receiver.recv_timeout(wait) {
+            Ok(Ok(device)) => {
+                if cancel.load(Ordering::Acquire) {
+                    return Err("cancelled".into());
+                }
+                tracing::info!(
+                    port = %label,
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    "AW FES ready"
+                );
+                return Ok(device);
+            }
+            Ok(Err(error)) => {
+                last_attempt = Instant::now();
+                if error != last_error {
+                    tracing::info!(port = %label, %error, "AW FES probe will retry");
+                    last_error = error;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) if Instant::now() < deadline => {
+                return Err("FES probe worker stopped unexpectedly".into());
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {}
+        }
     }
 }
 
@@ -914,24 +1011,22 @@ impl Wire for UsbWire {
         cancel: &AtomicBool,
     ) -> Result<(), String> {
         self.device = None;
-        sleep_cancellable(FES_RECONNECT_INITIAL_DELAY, cancel)?;
-        let deadline = Instant::now() + timeout;
-        loop {
-            if cancel.load(Ordering::Acquire) {
-                return Err("cancelled".into());
-            }
-            if let Ok(mut candidate) =
-                UsbWire::open_with_timeout(port.clone(), USB_PROBE_TIMEOUT, self.cancel.clone())
-                && candidate.mode()? == 2
-            {
-                self.device = candidate.device.take();
-                return Ok(());
-            }
-            if Instant::now() >= deadline {
-                return Err("timed out waiting for the same USB port to enter FES mode".into());
-            }
-            sleep_cancellable(FES_RECONNECT_POLL_INTERVAL, cancel)?;
-        }
+        let VerifiedFes(device) = wait_for_fes(
+            port,
+            timeout,
+            Duration::from_secs(2),
+            Duration::from_millis(500),
+            cancel,
+            |target, stop| {
+                let device = Device::open_port(target, stop)?;
+                if device.mode != 2 {
+                    return Err("device still in FEL mode".into());
+                }
+                Ok(VerifiedFes(device))
+            },
+        )?;
+        self.device = Some(device);
+        Ok(())
     }
 
     fn fes_query(&mut self, cmd: u32, arg: &[u8], len: usize) -> Result<Vec<u8>, String> {
@@ -962,7 +1057,7 @@ impl Wire for UsbWire {
             .device
             .as_mut()
             .ok_or("USB device is closed")?
-            .fes_xfer(0x020c, &arg, 12, None, &cancel)?;
+            .fes_xfer_with_timeout(0x020c, &arg, 12, None, USB_VERIFY_TIMEOUT, &cancel)?;
         Ok(VerifyResp {
             flag: u32::from_le_bytes(data[..4].try_into().unwrap()),
             fes_crc: u32::from_le_bytes(data[4..8].try_into().unwrap()),
@@ -1054,5 +1149,117 @@ mod tests {
         let err = sleep_cancellable(Duration::from_secs(10), &cancel).unwrap_err();
         assert_eq!(err, "cancelled");
         assert!(start.elapsed() < Duration::from_secs(1));
+    }
+
+    fn test_port() -> Port {
+        Port {
+            bus: 0,
+            path: b"PCIROOT(0)#USB(2)".to_vec(),
+        }
+    }
+
+    #[test]
+    fn fes_wait_accepts_a_late_same_port_transition_after_retries() {
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let count = attempts.clone();
+        let result = wait_for_fes(
+            &test_port(),
+            Duration::from_secs(1),
+            Duration::from_millis(5),
+            Duration::from_millis(5),
+            &AtomicBool::new(false),
+            move |port, _| {
+                assert_eq!(port, &test_port());
+                let attempt = count.fetch_add(1, Ordering::Acquire);
+                if attempt < 5 {
+                    Err("USB port disconnected".into())
+                } else {
+                    Ok(attempt)
+                }
+            },
+        );
+        assert_eq!(result, Ok(5));
+        assert_eq!(attempts.load(Ordering::Acquire), 6);
+    }
+
+    #[test]
+    fn fes_wait_timeout_includes_last_probe_error() {
+        let started = Instant::now();
+        let err = wait_for_fes(
+            &test_port(),
+            Duration::from_millis(70),
+            Duration::from_millis(5),
+            Duration::from_millis(10),
+            &AtomicBool::new(false),
+            |_, _| Err::<(), _>("USB port disconnected".into()),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("timed out waiting for the same USB port"),
+            "{err}"
+        );
+        assert!(err.contains("USB port disconnected"), "{err}");
+        assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn fes_wait_times_out_while_driver_is_blocked_and_isolates_the_port() {
+        let (release, blocked) = mpsc::channel();
+        let (finished, stopped) = mpsc::channel();
+        let port = test_port();
+        let err = wait_for_fes(
+            &port,
+            Duration::from_millis(250),
+            Duration::ZERO,
+            Duration::from_millis(10),
+            &AtomicBool::new(false),
+            move |target, stop| {
+                let lease = ProbeLease::acquire(target)?;
+                blocked.recv_timeout(Duration::from_secs(3)).unwrap();
+                drop(lease);
+                finished.send(stop.load(Ordering::Acquire)).unwrap();
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("still pending"), "{err}");
+        assert!(ProbeLease::acquire(&port).is_err());
+        let other = Port {
+            bus: 0,
+            path: b"PCIROOT(0)#USB(3)".to_vec(),
+        };
+        let _other = ProbeLease::acquire(&other).unwrap();
+        release.send(()).unwrap();
+        assert!(stopped.recv_timeout(Duration::from_secs(1)).unwrap());
+        assert!(ProbeLease::acquire(&port).is_ok());
+    }
+
+    #[test]
+    fn fes_wait_cancels_during_initial_delay_without_probing() {
+        let cancel = AtomicBool::new(false);
+        let attempted = Arc::new(AtomicBool::new(false));
+        let attempt = attempted.clone();
+        let started = Instant::now();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(30));
+                cancel.store(true, Ordering::Release);
+            });
+            let err = wait_for_fes(
+                &test_port(),
+                Duration::from_secs(5),
+                Duration::from_secs(2),
+                Duration::from_millis(20),
+                &cancel,
+                move |_, _| {
+                    attempt.store(true, Ordering::Release);
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(err, "cancelled");
+        });
+        assert!(!attempted.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 }

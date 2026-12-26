@@ -2248,7 +2248,7 @@ impl FlashingPanel {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_xs()
+                            .text_sm()
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(t!("flashing.native.title")),
                     )
@@ -2260,7 +2260,7 @@ impl FlashingPanel {
                             .aria_label(status.clone())
                             .min_w_0()
                             .truncate()
-                            .text_xs()
+                            .text_sm()
                             .text_color(if detected {
                                 cx.theme().success
                             } else if busy {
@@ -6145,6 +6145,15 @@ fn forward_aw_event(
             }
             return;
         }
+        shellrs_aw::Event::VerifyProgress { verified, total } => {
+            if let Some(percent) = verified.saturating_mul(100).checked_div(total) {
+                let percent = percent.min(100) as u8;
+                let _ = tx.send(NativeWorkEvent::Progress(
+                    ParsedLine::DeviceVerifyProgress { device, percent },
+                ));
+            }
+            return;
+        }
         shellrs_aw::Event::Finished(success) => {
             if success {
                 let _ = tx.send(NativeWorkEvent::Progress(ParsedLine::Progress {
@@ -6258,7 +6267,7 @@ fn device_stage_text(state: &DeviceProgress) -> Option<(SharedString, Tone)> {
     if let Some(part) = &state.current_partition {
         let current = state.completed_partitions.len() + 1;
         let total = state.planned_partitions;
-        let text = match (state.verifying_partition, total > 0) {
+        let base = match (state.verifying_partition, total > 0) {
             (true, true) => t!(
                 "flashing.partition.verifying_of",
                 partition = part,
@@ -6273,6 +6282,10 @@ fn device_stage_text(state: &DeviceProgress) -> Option<(SharedString, Tone)> {
                 total = total
             ),
             (false, false) => t!("flashing.partition.writing", partition = part),
+        };
+        let text = match state.verify_percent.filter(|_| state.verifying_partition) {
+            Some(percent) => SharedString::from(format!("{base} · {percent}%")),
+            None => base,
         };
         return Some((text, Tone::Normal));
     }
