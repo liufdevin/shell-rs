@@ -346,7 +346,17 @@ impl Drop for ProbeLease<'_> {
 }
 
 fn last_error(prefix: &str) -> String {
-    format!("{prefix}: {}", unsafe { GetLastError() })
+    let code = unsafe { GetLastError() };
+    format_win32_error(prefix, code)
+}
+
+fn format_win32_error(prefix: &str, code: u32) -> String {
+    match code {
+        5 | 32 | 170 => format!(
+            "{prefix}: {code} (USB device is busy or access denied — close PhoenixSuit / LiveSuit / other Allwinner flashing tools or check USB driver permissions)"
+        ),
+        _ => format!("{prefix}: {code}"),
+    }
 }
 
 fn open_transport(path: &str) -> Result<Transport, String> {
@@ -1261,5 +1271,18 @@ mod tests {
         });
         assert!(!attempted.load(Ordering::Acquire));
         assert!(started.elapsed() < Duration::from_secs(1));
+    }
+
+    #[test]
+    fn win32_busy_errors_mention_competing_allwinner_tools() {
+        for code in [5, 32, 170] {
+            let msg = format_win32_error("open Allwinner USB device", code);
+            assert!(msg.contains("PhoenixSuit"), "{msg}");
+            assert!(msg.contains(&code.to_string()), "{msg}");
+        }
+        assert_eq!(
+            format_win32_error("open Allwinner USB device", 2),
+            "open Allwinner USB device: 2"
+        );
     }
 }

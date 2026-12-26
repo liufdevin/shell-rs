@@ -107,6 +107,11 @@ pub enum FlashingCommand {
     ToggleFlashHistory,
     ClearFlashHistory,
     ToggleFlashHistoryRetention,
+    ToggleSoundOnComplete,
+    OpenLogDirectory,
+    OpenArchivedLog(PathBuf),
+    RecheckToolConflict,
+    ToggleIgnoreToolConflict,
 }
 
 enum NativeWorkEvent {
@@ -237,6 +242,7 @@ pub struct FlashingPanel {
     verify: bool,
     post_action: FlashPostAction,
     auto_flash: bool,
+    sound_on_complete: bool,
     firmware_encrypted: bool,
     firmware_snapshot: Option<super::process::FirmwareCheck>,
     fingerprinting: Option<Run>,
@@ -278,6 +284,12 @@ pub struct FlashingPanel {
     exporting: bool,
     retry_plan: Option<RetryPlan>,
     history_open: bool,
+    last_archived_log: Option<PathBuf>,
+    external_tool_conflicts: Vec<String>,
+    conflict_check: Option<Receiver<Result<Vec<String>, String>>>,
+    next_conflict_check: Instant,
+    ignore_tool_conflict: bool,
+    conflict_standby_logged: bool,
     picking: bool,
     #[cfg(windows)]
     device_watch: Option<super::device_monitor::DeviceWatch>,
@@ -334,6 +346,7 @@ impl FlashingPanel {
         let verify = saved.flashing_verify.unwrap_or(true);
         let post_action = saved.flashing_post_action;
         let auto_flash = saved.flashing_auto_flash.unwrap_or(true);
+        let sound_on_complete = saved.flashing_sound_on_complete.unwrap_or(true);
         let firmware = saved.flashing_firmware_path.clone();
         let phase = if firmware.is_some() {
             Phase::ReadingFirmware
@@ -360,6 +373,7 @@ impl FlashingPanel {
             verify,
             post_action,
             auto_flash,
+            sound_on_complete,
             firmware_encrypted: false,
             firmware_snapshot: None,
             fingerprinting: None,
@@ -401,6 +415,12 @@ impl FlashingPanel {
             exporting: false,
             retry_plan: None,
             history_open: false,
+            last_archived_log: None,
+            external_tool_conflicts: Vec::new(),
+            conflict_check: None,
+            next_conflict_check: Instant::now(),
+            ignore_tool_conflict: false,
+            conflict_standby_logged: false,
             picking: false,
             #[cfg(windows)]
             device_watch: None,
@@ -687,6 +707,21 @@ impl FlashingPanel {
                     );
                 });
             }
+            FlashingCommand::ToggleSoundOnComplete if self.can_configure() => {
+                self.sound_on_complete = !self.sound_on_complete;
+                let enabled = self.sound_on_complete;
+                self.settings.update(cx, |store, cx| {
+                    store.update(
+                        |settings| settings.flashing_sound_on_complete = Some(enabled),
+                        cx,
+                    );
+                });
+            }
+            FlashingCommand::OpenLogDirectory => self.open_log_directory(),
+            FlashingCommand::OpenArchivedLog(path) => self.open_archived_log(&path),
+            FlashingCommand::RecheckToolConflict => self.recheck_tool_conflict(),
+            FlashingCommand::ToggleIgnoreToolConflict => self.toggle_ignore_tool_conflict(),
+            FlashingCommand::ToggleSoundOnComplete => {}
             FlashingCommand::SelectFirmwarePath(_)
             | FlashingCommand::SelectPartitionMode
             | FlashingCommand::TogglePartition(_)
@@ -940,7 +975,117 @@ impl FlashingPanel {
         .detach();
     }
 
+    fn tool_conflict_active(&self) -> bool {
+        !self.external_tool_conflicts.is_empty() && !self.ignore_tool_conflict
+    }
+
+    fn apply_tool_conflicts(&mut self, conflicts: Vec<String>, now: Instant) -> bool {
+        if conflicts == self.external_tool_conflicts {
+            return false;
+        }
+        if conflicts.is_empty() {
+            self.external_tool_conflicts.clear();
+            self.ignore_tool_conflict = false;
+            if self.conflict_standby_logged {
+                self.conflict_standby_logged = false;
+                self.append(t!("flashing.tool.resumed"), Tone::Success, now);
+            }
+            for pending in self.pending_devices.values_mut() {
+                pending.deadline = now;
+            }
+            return true;
+        }
+        let was_empty = self.external_tool_conflicts.is_empty();
+        self.external_tool_conflicts = conflicts;
+        if was_empty && !self.ignore_tool_conflict {
+            self.conflict_standby_logged = true;
+            self.append(
+                t!(
+                    "flashing.tool.standby_log",
+                    programs = self.external_tool_conflicts.join(", ")
+                ),
+                Tone::Warning,
+                now,
+            );
+        }
+        true
+    }
+
+    fn recheck_tool_conflict(&mut self) {
+        self.next_conflict_check = Instant::now();
+        if self.conflict_check.is_none() {
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(super::tool_conflict::conflict_names());
+            });
+            self.conflict_check = Some(receiver);
+        }
+    }
+
+    fn toggle_ignore_tool_conflict(&mut self) {
+        if self.external_tool_conflicts.is_empty() {
+            self.ignore_tool_conflict = false;
+            return;
+        }
+        self.ignore_tool_conflict = !self.ignore_tool_conflict;
+        let now = Instant::now();
+        if self.ignore_tool_conflict {
+            self.append(
+                t!(
+                    "flashing.tool.ignored_log",
+                    programs = self.external_tool_conflicts.join(", ")
+                ),
+                Tone::Warning,
+                now,
+            );
+            for pending in self.pending_devices.values_mut() {
+                pending.deadline = now;
+            }
+        } else {
+            self.conflict_standby_logged = true;
+            self.append(
+                t!(
+                    "flashing.tool.standby_log",
+                    programs = self.external_tool_conflicts.join(", ")
+                ),
+                Tone::Warning,
+                now,
+            );
+        }
+    }
+
+    fn poll_tool_conflict(&mut self) -> bool {
+        let mut changed = false;
+        if let Some(receiver) = self.conflict_check.take() {
+            match receiver.try_recv() {
+                Ok(Ok(conflicts)) => {
+                    changed |= self.apply_tool_conflicts(conflicts, Instant::now());
+                }
+                Ok(Err(_)) | Err(TryRecvError::Disconnected) => {}
+                Err(TryRecvError::Empty) => {
+                    self.conflict_check = Some(receiver);
+                }
+            }
+        }
+        if self.watch_devices
+            && !self.is_burning()
+            && self.conflict_check.is_none()
+            && Instant::now() >= self.next_conflict_check
+        {
+            self.next_conflict_check = Instant::now() + Duration::from_millis(1500);
+            let (sender, receiver) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = sender.send(super::tool_conflict::conflict_names());
+            });
+            self.conflict_check = Some(receiver);
+        }
+        changed
+    }
+
     fn begin_native_scan(&mut self, intent: NativeScanIntent, cx: &mut Context<Self>) {
+        if self.tool_conflict_active() {
+            return;
+        }
         let allowed = match &intent {
             NativeScanIntent::Detect(_) | NativeScanIntent::ListOnly => self.can_scan_devices(),
             NativeScanIntent::Burn(_, _)
@@ -950,6 +1095,13 @@ impl FlashingPanel {
         if !allowed {
             return;
         }
+        #[cfg(windows)]
+        let scanner = if self.ignore_tool_conflict && self.watch_devices {
+            super::system_scanner_ignoring_conflict()
+        } else {
+            self.native_scanner.clone()
+        };
+        #[cfg(not(windows))]
         let scanner = self.native_scanner.clone();
         let (sender, receiver) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -1004,6 +1156,9 @@ impl FlashingPanel {
     }
 
     fn detect_stable_devices(&mut self, now: Instant, cx: &mut Context<Self>) {
+        if self.tool_conflict_active() {
+            return;
+        }
         if self
             .pending_devices
             .values()
@@ -1020,7 +1175,7 @@ impl FlashingPanel {
     }
 
     fn can_manual_native_flash(&self) -> bool {
-        self.native_plan().is_some() && !self.fel_devices.is_empty()
+        !self.tool_conflict_active() && self.native_plan().is_some() && !self.fel_devices.is_empty()
     }
 
     fn native_plan(&self) -> Option<NativePlan> {
@@ -1149,6 +1304,7 @@ impl FlashingPanel {
     fn begin_auto_native_burn(&mut self, cx: &mut Context<Self>) -> bool {
         if self.closed
             || self.picking
+            || self.tool_conflict_active()
             || self.native_task.is_some()
             || self.native_scan.is_some()
             || crate::app_lock::is_locked(cx)
@@ -1551,6 +1707,7 @@ impl FlashingPanel {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = cancel.clone();
         let snapshot = self.firmware_snapshot.clone();
+        let ignore_conflict = self.ignore_tool_conflict;
         let (sender, receiver) = std::sync::mpsc::channel();
         let tx = sender.clone();
         self.native_work = Some(work.clone());
@@ -1782,7 +1939,9 @@ impl FlashingPanel {
                     ..
                 } => (|| -> Result<(), String> {
                     let _lease = super::process::ConsoleLease::acquire()?;
-                    super::tool_conflict::check()?;
+                    if !ignore_conflict {
+                        super::tool_conflict::check()?;
+                    }
                     if snapshot.is_none() {
                         return Err(t!("flashing.native.changed").to_string());
                     }
@@ -2097,6 +2256,20 @@ impl FlashingPanel {
                 }
             };
             let id = format!("{:016x}-{device}", rand::random::<u64>());
+            let failed_partition = state.and_then(|s| s.failed_partition.clone());
+            let device_error = if success {
+                None
+            } else {
+                state
+                    .and_then(|s| s.error.clone())
+                    .or_else(|| result.as_ref().err().cloned())
+            };
+            let failure_summary = match (&failed_partition, &device_error) {
+                (Some(part), Some(err)) => Some(format!("{part}: {err}")),
+                (None, Some(err)) => Some(err.clone()),
+                (Some(part), None) => Some(part.clone()),
+                (None, None) => None,
+            };
             let record = FlashRecord {
                 id,
                 batch_id: self.batch_id.clone(),
@@ -2109,6 +2282,8 @@ impl FlashingPanel {
                 outcome,
                 duration_ms,
                 finished_at: finished_at.clone(),
+                log_path: None,
+                failure_summary,
             };
             self.batch_rows.push(BatchRow {
                 record: record.clone(),
@@ -2120,17 +2295,47 @@ impl FlashingPanel {
                 compatibility: state.and_then(|s| s.compatibility.clone()),
                 storage: state.and_then(|s| s.storage_summary.clone()),
                 written_bytes: state.map_or(0, |s| s.written_bytes),
-                failed_partition: state.and_then(|s| s.failed_partition.clone()),
-                error: if success {
-                    None
-                } else {
-                    state
-                        .and_then(|s| s.error.clone())
-                        .or_else(|| result.as_ref().err().cloned())
-                },
+                failed_partition,
+                error: device_error,
             });
             records.push(record);
         }
+        let archived_path = if self.watch_devices && !records.is_empty() {
+            let outcome_tag = if failed == 0 {
+                "ok"
+            } else if cancelled {
+                "cancelled"
+            } else {
+                "failed"
+            };
+            let batch_short = &self.batch_id[..self.batch_id.len().min(8)];
+            let filename = format!(
+                "aw-{}-{}-{}.log",
+                chrono::Local::now().format("%Y%m%d-%H%M%S"),
+                batch_short,
+                outcome_tag
+            );
+            let logs_dir = crate::app::flashing_logs_dir();
+            let target_path = logs_dir.join(&filename);
+            let content = self.format_burn_archive(&records, &self.batch_rows);
+            let target_display = target_path.display().to_string();
+            for record in &mut records {
+                record.log_path = Some(target_display.clone());
+            }
+            for row in &mut self.batch_rows {
+                row.record.log_path = Some(target_display.clone());
+            }
+            self.last_archived_log = Some(target_path.clone());
+            cx.background_spawn(async move {
+                if let Err(error) = write_archived_log(&logs_dir, &filename, &content) {
+                    tracing::warn!(error = %error, "Failed to auto-archive AW burn log");
+                }
+            })
+            .detach();
+            Some(target_display)
+        } else {
+            None
+        };
         self.session_stats.batches += 1;
         self.session_stats.succeeded += succeeded;
         self.session_stats.failed += failed;
@@ -2182,15 +2387,27 @@ impl FlashingPanel {
             },
             now,
         );
+        if let Some(path) = archived_path {
+            self.append(t!("flashing.log.archived", path = path), Tone::Muted, now);
+        }
+        if self.sound_on_complete && self.watch_devices && !cancelled {
+            play_completion_sound(failed == 0);
+        }
     }
 
     fn native_toolbar(&self, cx: &App) -> impl IntoElement {
         let busy = self.native_task.is_some() || self.native_scan.is_some();
         let history = self.settings.read(cx).settings().flashing_history;
         let adb_ready = self.can_reboot();
+        let conflict_standby = self.tool_conflict_active();
         let device_count = self.fel_devices.len();
-        let detected = !busy && device_count > 0;
-        let status = if matches!(self.native_scan_intent, Some(NativeScanIntent::Detect(_)))
+        let detected = !busy && !conflict_standby && device_count > 0;
+        let status = if conflict_standby {
+            t!(
+                "flashing.tool.standby_status",
+                programs = self.external_tool_conflicts.join(", ")
+            )
+        } else if matches!(self.native_scan_intent, Some(NativeScanIntent::Detect(_)))
             || (!busy && device_count == 0 && !self.pending_devices.is_empty())
         {
             t!("flashing.native.checking_device")
@@ -2215,14 +2432,18 @@ impl FlashingPanel {
                     .px_2p5()
                     .rounded_md()
                     .border_1()
-                    .border_color(if busy {
+                    .border_color(if conflict_standby {
+                        cx.theme().warning.opacity(0.50)
+                    } else if busy {
                         cx.theme().info.opacity(0.35)
                     } else if detected {
                         cx.theme().success.opacity(0.45)
                     } else {
                         cx.theme().border
                     })
-                    .bg(if busy {
+                    .bg(if conflict_standby {
+                        cx.theme().warning.opacity(0.10)
+                    } else if busy {
                         cx.theme().info.opacity(0.08)
                     } else if detected {
                         cx.theme().success.opacity(0.08)
@@ -2238,7 +2459,9 @@ impl FlashingPanel {
                             .size_1p5()
                             .flex_shrink_0()
                             .rounded_full()
-                            .bg(if detected {
+                            .bg(if conflict_standby {
+                                cx.theme().warning
+                            } else if detected {
                                 cx.theme().success
                             } else {
                                 cx.theme().muted_foreground.opacity(0.6)
@@ -2261,7 +2484,9 @@ impl FlashingPanel {
                             .min_w_0()
                             .truncate()
                             .text_sm()
-                            .text_color(if detected {
+                            .text_color(if conflict_standby {
+                                cx.theme().warning
+                            } else if detected {
                                 cx.theme().success
                             } else if busy {
                                 cx.theme().foreground
@@ -2533,6 +2758,89 @@ impl FlashingPanel {
             });
         })
         .detach();
+    }
+
+    fn format_burn_archive(&self, records: &[FlashRecord], batch_rows: &[BatchRow]) -> String {
+        let mut out = String::new();
+        out.push_str("=== ShellLF AW Firmware Flash Log ===\n");
+        if let Some(first) = records.first() {
+            out.push_str(&format!("Batch ID: {}\n", first.batch_id));
+            out.push_str(&format!("Finished At: {}\n", first.finished_at));
+            out.push_str(&format!("Firmware: {}\n", first.firmware_path));
+            if !first.fingerprint.is_empty() {
+                out.push_str(&format!("SHA-256: {}\n", first.fingerprint));
+            }
+            out.push_str(&format!(
+                "Mode: {:?} | Verify: {}\n",
+                first.mode, first.verify
+            ));
+        }
+        out.push_str("\n--- Device Summary ---\n");
+        for row in batch_rows {
+            out.push_str(&format!(
+                "Device #{} ({}) -> {:?}, duration={}ms, written={}B",
+                row.record.device,
+                row.record.port,
+                row.record.outcome,
+                row.record.duration_ms,
+                row.written_bytes
+            ));
+            if let Some(storage) = &row.storage {
+                out.push_str(&format!(", storage={storage}"));
+            }
+            if let Some(part) = &row.failed_partition {
+                out.push_str(&format!(", failed_partition={part}"));
+            }
+            if let Some(err) = &row.error {
+                out.push_str(&format!(", error={err}"));
+            }
+            out.push('\n');
+        }
+        out.push_str("\n--- Log Output ---\n");
+        let start = self.burn_log_started;
+        for line in &self.logs {
+            if start.is_none_or(|since| line.at >= since) {
+                out.push_str(&self.format_log_line(line));
+            }
+        }
+        out
+    }
+
+    fn open_log_directory(&mut self) {
+        let dir = crate::app::flashing_logs_dir();
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.append(
+                t!("flashing.log.open_failed", error = error.to_string()),
+                Tone::Danger,
+                Instant::now(),
+            );
+            return;
+        }
+        if let Err(error) = open_path_in_os(&dir) {
+            self.append(
+                t!("flashing.log.open_failed", error = error.to_string()),
+                Tone::Danger,
+                Instant::now(),
+            );
+        }
+    }
+
+    fn open_archived_log(&mut self, path: &std::path::Path) {
+        if !path.exists() {
+            self.append(
+                t!("flashing.log.archive_missing", path = path.display()),
+                Tone::Warning,
+                Instant::now(),
+            );
+            return;
+        }
+        if let Err(error) = open_path_in_os(path) {
+            self.append(
+                t!("flashing.log.open_failed", error = error.to_string()),
+                Tone::Danger,
+                Instant::now(),
+            );
+        }
     }
 
     fn save_log(&mut self, cx: &mut Context<Self>) {
@@ -2882,6 +3190,126 @@ impl FlashingPanel {
         cx.notify();
     }
 
+    fn tool_conflict_banner(&self, cx: &App) -> impl IntoElement {
+        let programs = self.external_tool_conflicts.join(", ");
+        let ignored = self.ignore_tool_conflict;
+        let dispatch_recheck = self.dispatch.clone();
+        let dispatch_ignore = self.dispatch.clone();
+        let title = if ignored {
+            t!("flashing.tool.ignored_title", programs = programs.clone())
+        } else {
+            t!("flashing.tool.standby_title", programs = programs.clone())
+        };
+        let desc = if ignored {
+            t!("flashing.tool.ignored_desc")
+        } else {
+            t!("flashing.tool.standby_desc")
+        };
+        h_flex()
+            .id("flashing-tool-conflict-banner")
+            .test_support()
+            .flex_shrink_0()
+            .items_center()
+            .justify_between()
+            .flex_wrap()
+            .gap_3()
+            .px_3()
+            .py_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(if ignored {
+                cx.theme().danger.opacity(0.45)
+            } else {
+                cx.theme().warning.opacity(0.50)
+            })
+            .bg(if ignored {
+                cx.theme().danger.opacity(0.08)
+            } else {
+                cx.theme().warning.opacity(0.10)
+            })
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .items_start()
+                    .gap_2()
+                    .child(
+                        Icon::new(if ignored {
+                            CatalogIcon::ShieldAlert
+                        } else {
+                            CatalogIcon::CircleAlert
+                        })
+                        .small()
+                        .mt_0p5()
+                        .text_color(if ignored {
+                            cx.theme().danger
+                        } else {
+                            cx.theme().warning
+                        }),
+                    )
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .gap_0p5()
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(if ignored {
+                                        cx.theme().danger
+                                    } else {
+                                        cx.theme().warning
+                                    })
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(cx.theme().muted_foreground)
+                                    .child(desc),
+                            ),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .flex_shrink_0()
+                    .items_center()
+                    .gap_1p5()
+                    .child(
+                        Button::new("flashing-tool-recheck")
+                            .xsmall()
+                            .outline()
+                            .icon(CatalogIcon::RefreshCw)
+                            .label(t!("flashing.tool.recheck"))
+                            .on_click(move |_, window, cx| {
+                                dispatch_recheck.dispatch_action(
+                                    &FlashingAction(FlashingCommand::RecheckToolConflict),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    )
+                    .child(
+                        Button::new("flashing-tool-ignore")
+                            .xsmall()
+                            .ghost()
+                            .label(if ignored {
+                                t!("flashing.tool.restore_standby")
+                            } else {
+                                t!("flashing.tool.ignore_conflict")
+                            })
+                            .on_click(move |_, window, cx| {
+                                dispatch_ignore.dispatch_action(
+                                    &FlashingAction(FlashingCommand::ToggleIgnoreToolConflict),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                    ),
+            )
+    }
+
     fn start_via_adb(&mut self, target_serial: Option<String>, cx: &mut Context<Self>) {
         if !self.can_reboot() {
             return;
@@ -3028,6 +3456,7 @@ impl FlashingPanel {
             return;
         }
         let mut changed = false;
+        changed |= self.poll_tool_conflict();
         changed |= self.poll_native_work(cx);
         #[cfg(windows)]
         if self.watch_devices && self.phase != Phase::Stopped {
@@ -3894,6 +4323,7 @@ impl FlashingPanel {
                     .child({
                         let d_auto = self.dispatch.clone();
                         let d_verify = self.dispatch.clone();
+                        let d_sound = self.dispatch.clone();
                         let d_post = self.dispatch.clone();
                         let current_post = self.post_action;
                         h_flex()
@@ -3925,6 +4355,21 @@ impl FlashingPanel {
                                     .on_click(move |_, window, cx| {
                                         d_verify.dispatch_action(
                                             &FlashingAction(FlashingCommand::ToggleVerify),
+                                            window,
+                                            cx,
+                                        );
+                                    }),
+                            )
+                            .child(
+                                Checkbox::new("flashing-sound-on-complete")
+                                    .small()
+                                    .label(t!("flashing.options.sound"))
+                                    .checked(self.sound_on_complete)
+                                    .disabled(!configurable)
+                                    .tooltip(t!("flashing.options.sound_tooltip"))
+                                    .on_click(move |_, window, cx| {
+                                        d_sound.dispatch_action(
+                                            &FlashingAction(FlashingCommand::ToggleSoundOnComplete),
                                             window,
                                             cx,
                                         );
@@ -5284,6 +5729,10 @@ impl FlashingPanel {
                     history_mode_label(record.mode),
                     record.port
                 );
+                let failure_summary = record.failure_summary.clone();
+                let log_path = record.log_path.clone();
+                let row_id = record.id.clone();
+                let open_log_dispatch = self.dispatch.clone();
                 v_flex()
                     .id(SharedString::from(format!(
                         "flashing-history-row-{}",
@@ -5298,10 +5747,16 @@ impl FlashingPanel {
                     .border_color(cx.theme().border)
                     .bg(cx.theme().background)
                     .tooltip({
-                        let full = format!(
+                        let mut full = format!(
                             "{}\n{}\nSHA-256: {}",
                             record.firmware_path, record.port, record.fingerprint
                         );
+                        if let Some(summary) = &failure_summary {
+                            full.push_str(&format!("\n{summary}"));
+                        }
+                        if let Some(path) = &log_path {
+                            full.push_str(&format!("\nLog: {path}"));
+                        }
                         move |window, cx| Tooltip::new(full.clone()).build(window, cx)
                     })
                     .child(
@@ -5332,10 +5787,39 @@ impl FlashingPanel {
                                     ),
                             )
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(cx.theme().muted_foreground)
-                                    .child(record.finished_at.clone()),
+                                h_flex()
+                                    .items_center()
+                                    .gap_1p5()
+                                    .when_some(log_path, move |row, path| {
+                                        let open_dispatch = open_log_dispatch.clone();
+                                        let open_path = PathBuf::from(path);
+                                        row.child(
+                                            Button::new(SharedString::from(format!(
+                                                "flashing-history-open-log-{row_id}"
+                                            )))
+                                            .xsmall()
+                                            .ghost()
+                                            .icon(CatalogIcon::FileText)
+                                            .label(t!("flashing.history.open_log"))
+                                            .on_click(move |_, window, cx| {
+                                                open_dispatch.dispatch_action(
+                                                    &FlashingAction(
+                                                        FlashingCommand::OpenArchivedLog(
+                                                            open_path.clone(),
+                                                        ),
+                                                    ),
+                                                    window,
+                                                    cx,
+                                                );
+                                            }),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(cx.theme().muted_foreground)
+                                            .child(record.finished_at.clone()),
+                                    ),
                             ),
                     )
                     .child(
@@ -5361,6 +5845,16 @@ impl FlashingPanel {
                                     .child(format!("{}…", short_hash(&record.fingerprint))),
                             ),
                     )
+                    .when_some(failure_summary, |row, summary| {
+                        row.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(cx.theme().danger)
+                                .child(summary),
+                        )
+                    })
             }))
     }
 
@@ -5419,6 +5913,24 @@ impl FlashingPanel {
                         h_flex()
                             .gap_1p5()
                             .items_center()
+                            .child(
+                                Button::new("flashing-open-log-dir")
+                                    .xsmall()
+                                    .ghost()
+                                    .icon(CatalogIcon::ExternalLink)
+                                    .label(t!("flashing.log.open_dir"))
+                                    .tooltip(t!("flashing.log.open_dir_tooltip"))
+                                    .on_click({
+                                        let dispatch = dispatch.clone();
+                                        move |_, window, cx| {
+                                            dispatch.dispatch_action(
+                                                &FlashingAction(FlashingCommand::OpenLogDirectory),
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    }),
+                            )
                             .child(
                                 Button::new("flashing-save-log")
                                     .xsmall()
@@ -5742,6 +6254,9 @@ impl Render for FlashingPanel {
                 }
             })
             .child(self.native_toolbar(cx))
+            .when(!self.external_tool_conflicts.is_empty(), |panel| {
+                panel.child(self.tool_conflict_banner(cx))
+            })
             .child(
                 div().flex_1().min_h_0().min_w_0().child(
                     h_resizable("flashing-split")
@@ -6515,6 +7030,59 @@ fn recent_firmware_tooltip(path: &std::path::Path) -> SharedString {
         cwd.join(path).display().to_string().into()
     } else {
         path.display().to_string().into()
+    }
+}
+
+pub(crate) fn write_archived_log(
+    dir: &std::path::Path,
+    filename: &str,
+    content: &str,
+) -> std::io::Result<PathBuf> {
+    std::fs::create_dir_all(dir)?;
+    let path = dir.join(filename);
+    std::fs::write(&path, content)?;
+    Ok(path)
+}
+
+pub(crate) fn open_path_in_os(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("explorer")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+    }
+}
+
+fn play_completion_sound(success: bool) {
+    #[cfg(windows)]
+    {
+        const MB_OK: u32 = 0x0000_0000;
+        const MB_ICONHAND: u32 = 0x0000_0010;
+        unsafe extern "system" {
+            fn MessageBeep(u_type: u32) -> i32;
+        }
+        unsafe {
+            MessageBeep(if success { MB_OK } else { MB_ICONHAND });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = success;
     }
 }
 
@@ -8463,5 +9031,77 @@ mod tests {
             assert!(*retrying);
             panel.stop(cx);
         });
+    }
+
+    #[gpui_kit::test]
+    fn external_tool_conflict_enters_standby_and_auto_recovers_on_exit(cx: &mut TestAppContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("board.img");
+        std::fs::write(&path, b"firmware").unwrap();
+        let store = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(
+                cx.focus_handle(),
+                store.clone(),
+                super::super::disabled_scanner(),
+                false,
+                cx,
+            )
+        });
+        panel.update(cx, |panel, cx| {
+            let now = Instant::now();
+            panel.update_source(super::source::observe(&path), now);
+            panel.firmware = Some(path.clone());
+            panel.phase = Phase::Ready;
+            panel.firmware_inspected = true;
+            panel.fel_devices.insert("USB\\VID_1F3A&PID_EFE8\\1".into());
+            assert!(panel.can_manual_native_flash());
+
+            assert!(panel.apply_tool_conflicts(vec!["PhoenixSuit.exe".into()], now));
+            assert!(panel.tool_conflict_active());
+            assert!(!panel.can_manual_native_flash());
+            assert!(!panel.begin_auto_native_burn(cx));
+
+            panel.toggle_ignore_tool_conflict();
+            assert!(!panel.tool_conflict_active());
+            assert!(panel.can_manual_native_flash());
+
+            assert!(panel.apply_tool_conflicts(Vec::new(), now + Duration::from_secs(2)));
+            assert!(!panel.tool_conflict_active());
+            assert!(!panel.ignore_tool_conflict);
+            assert!(panel.can_manual_native_flash());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn sound_on_complete_setting_toggles_and_persists(cx: &mut TestAppContext) {
+        let store = cx.new(|_| crate::settings::SettingsStore::in_memory());
+        let panel = cx.new(|cx| {
+            FlashingPanel::new_with_scanner(
+                cx.focus_handle(),
+                store.clone(),
+                super::super::disabled_scanner(),
+                false,
+                cx,
+            )
+        });
+        panel.update(cx, |panel, cx| {
+            assert!(panel.sound_on_complete);
+            panel.command(super::FlashingCommand::ToggleSoundOnComplete, cx);
+            assert!(!panel.sound_on_complete);
+        });
+        assert_eq!(
+            store.read_with(cx, |s, _| s.settings().flashing_sound_on_complete),
+            Some(false)
+        );
+    }
+
+    #[test]
+    fn write_archived_log_creates_directory_and_persists_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let logs_dir = dir.path().join("logs").join("flashing");
+        let saved = super::write_archived_log(&logs_dir, "aw-test.log", "line1\nline2\n").unwrap();
+        assert_eq!(saved, logs_dir.join("aw-test.log"));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "line1\nline2\n");
     }
 }

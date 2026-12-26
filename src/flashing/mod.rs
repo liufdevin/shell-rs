@@ -27,6 +27,7 @@ pub use model::{
 };
 use model::{FlashProgress, ParsedLine, Phase};
 pub use panel::{FlashingCommand, FlashingPanel, FlashingPanelEvent};
+pub(crate) use panel::{open_path_in_os, write_archived_log};
 pub use process::AdbDeviceCandidate;
 use process::{Run, RunEvent};
 
@@ -42,6 +43,14 @@ pub(crate) fn system_scanner() -> NativeScanner {
     });
     #[cfg(not(windows))]
     Arc::new(shellrs_aw::scan_targets)
+}
+
+#[cfg(windows)]
+pub(crate) fn system_scanner_ignoring_conflict() -> NativeScanner {
+    Arc::new(|| {
+        let _lease = process::ConsoleLease::acquire()?;
+        shellrs_aw::probe_targets()
+    })
 }
 
 pub(crate) fn disabled_scanner() -> NativeScanner {

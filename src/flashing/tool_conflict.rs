@@ -34,9 +34,14 @@ pub(super) fn conflict_names() -> Result<Vec<String>, String> {
 fn conflicting(name: &str) -> bool {
     [
         "PhoenixSuit.exe",
+        "PhoenixSuit_CN.exe",
+        "PhoenixSuitCN.exe",
         "LiveSuit.exe",
+        "LiveSuitPack.exe",
         "PhoenixUSBPro.exe",
         "PhoenixConsole.exe",
+        "xfel.exe",
+        "sunxi-fel.exe",
     ]
     .iter()
     .any(|candidate| name.eq_ignore_ascii_case(candidate))
@@ -104,9 +109,14 @@ mod tests {
         for name in [
             "PhoenixSuit.exe",
             "phoenixsuit.EXE",
+            "PhoenixSuit_CN.exe",
+            "PhoenixSuitCN.exe",
             "LiveSuit.exe",
+            "LiveSuitPack.exe",
             "PhoenixUSBPro.exe",
             "PhoenixConsole.exe",
+            "xfel.exe",
+            "sunxi-fel.exe",
         ] {
             assert!(conflicting(name));
         }

@@ -1085,3 +1085,60 @@ flashing.key.write_success:
 flashing.key.close:
   zh-CN: 关闭
   en: Close
+flashing.options.sound:
+  zh-CN: 完成提示音
+  en: Sound on complete
+flashing.options.sound_tooltip:
+  zh-CN: 烧录成功或失败时播放系统提示音
+  en: Play a system sound when flashing succeeds or fails
+flashing.history.open_log:
+  zh-CN: 打开日志
+  en: Open log
+flashing.log.open_dir:
+  zh-CN: 日志目录
+  en: Logs folder
+flashing.log.open_dir_tooltip:
+  zh-CN: 打开自动归档的烧录日志目录
+  en: Open the automatically archived flashing logs folder
+flashing.log.archived:
+  zh-CN: "已自动归档烧录日志：%{path}"
+  en: "Flash log archived: %{path}"
+flashing.log.archive_missing:
+  zh-CN: "归档日志文件不存在或已被移走：%{path}"
+  en: "Archived log file was not found: %{path}"
+flashing.log.open_failed:
+  zh-CN: "无法打开日志路径：%{error}"
+  en: "Could not open log path: %{error}"
+flashing.tool.standby_status:
+  zh-CN: "外部全志工具运行中（%{programs}）· 已避让"
+  en: "External Allwinner tool running (%{programs}) · Standby"
+flashing.tool.standby_title:
+  zh-CN: "检测到外部全志烧录工具正在运行：%{programs}"
+  en: "External Allwinner flasher detected: %{programs}"
+flashing.tool.standby_desc:
+  zh-CN: 为避免争用 USB / FEL 设备句柄，ShellLF 已自动暂停 USB 探测与自动烧录。你可以继续在外部工具中烧录，关闭外部工具后本页面会自动恢复就绪，无需重选固件。
+  en: ShellLF has paused USB probing and auto-flash to avoid contending for the USB/FEL handle. You can keep using the external tool; ShellLF will resume automatically once it closes.
+flashing.tool.standby_log:
+  zh-CN: "检测到外部全志烧录工具正在运行（%{programs}），已自动暂停 USB 探测与自动烧录以避免争用设备。"
+  en: "External Allwinner flasher detected (%{programs}); paused USB probing and auto-flash to avoid USB contention."
+flashing.tool.resumed:
+  zh-CN: 外部全志烧录工具已退出，ShellLF 已自动恢复 USB 监听与烧录就绪状态。
+  en: External Allwinner flasher closed; ShellLF resumed USB monitoring and is ready to flash.
+flashing.tool.recheck:
+  zh-CN: 重新检测
+  en: Re-check
+flashing.tool.ignore_conflict:
+  zh-CN: 忽略冲突继续
+  en: Ignore & continue
+flashing.tool.restore_standby:
+  zh-CN: 恢复自动避让
+  en: Restore standby
+flashing.tool.ignored_title:
+  zh-CN: "已忽略外部全志工具冲突：%{programs}"
+  en: "Ignoring external Allwinner flasher conflict: %{programs}"
+flashing.tool.ignored_desc:
+  zh-CN: 当前允许 ShellLF 尝试访问 USB / FEL 设备。若外部工具同时占用设备，可能出现打开失败或传输中断。
+  en: ShellLF is allowed to access USB/FEL devices while the external tool is open. USB contention or access errors may occur if both touch the same board.
+flashing.tool.ignored_log:
+  zh-CN: "已手动忽略外部全志烧录工具冲突（%{programs}），请留意避免同时烧录同一台设备。"
+  en: "Manually ignoring external Allwinner flasher conflict (%{programs}); avoid flashing the same board simultaneously."

@@ -60,6 +60,12 @@ pub fn terminal_output_dir() -> PathBuf {
     data_dir().join("terminal-output")
 }
 
+/// Where automatically archived AW / RK firmware flashing logs are stored.
+/// Created on demand when a burn completes.
+pub fn flashing_logs_dir() -> PathBuf {
+    data_dir().join("logs").join("flashing")
+}
+
 /// Where updates are downloaded to: the user's cache folder. With
 /// `SHELLRS_DATA_DIR` set it is beside the data instead, so a test or
 /// development instance never shares downloads with the installed app; so

@@ -52,6 +52,7 @@ pub enum RkFlashingCommand {
     Stop,
     ClearLog,
     CopyLog,
+    OpenLogDirectory,
     ResetLayout,
     SelectFullMode,
     SelectPartitionMode,
@@ -277,6 +278,7 @@ impl RkFlashingPanel {
                 self.pick(command == RkFlashingCommand::ChooseToolDirectory, cx);
             }
             RkFlashingCommand::OpenToolDirectory => self.open_tool_directory(),
+            RkFlashingCommand::OpenLogDirectory => self.open_log_directory(),
             RkFlashingCommand::SelectFirmwarePath(path) => {
                 if self.run.is_some() || self.picking {
                     return;
@@ -481,6 +483,58 @@ impl RkFlashingPanel {
         }
     }
 
+    fn open_log_directory(&mut self) {
+        let dir = crate::app::flashing_logs_dir();
+        if let Err(error) = std::fs::create_dir_all(&dir) {
+            self.append(t!("flashing.log.open_failed", error = error.to_string()).to_string());
+            return;
+        }
+        if let Err(error) = crate::flashing::open_path_in_os(&dir) {
+            self.append(t!("flashing.log.open_failed", error = error.to_string()).to_string());
+        }
+    }
+
+    fn archive_burn_log(&mut self, success: bool) {
+        if cfg!(test) {
+            return;
+        }
+        let outcome = if success { "ok" } else { "failed" };
+        let filename = format!(
+            "rk-{}-{outcome}.log",
+            chrono::Local::now().format("%Y%m%d-%H%M%S")
+        );
+        let dir = crate::app::flashing_logs_dir();
+        let target = dir.join(&filename);
+        let mut content = String::new();
+        content.push_str("=== ShellLF RK Firmware Flash Log ===\n");
+        content.push_str(&format!(
+            "Finished At: {}\n",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        ));
+        if let Some(firmware) = &self.firmware {
+            content.push_str(&format!("Firmware: {}\n", firmware.display()));
+        }
+        if !self.device.is_empty() {
+            content.push_str(&format!("Device: {}\n", self.device));
+        }
+        content.push_str(&format!(
+            "Outcome: {} | Duration: {}ms\n\n--- Log Output ---\n",
+            outcome,
+            self.elapsed.as_millis()
+        ));
+        for line in &self.logs {
+            content.push_str(line);
+            content.push('\n');
+        }
+        let display = target.display().to_string();
+        std::thread::spawn(move || {
+            if let Err(error) = crate::flashing::write_archived_log(&dir, &filename, &content) {
+                tracing::warn!(error = %error, "Failed to auto-archive RK burn log");
+            }
+        });
+        self.append(t!("flashing.log.archived", path = display).to_string());
+    }
+
     fn select_firmware(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.firmware_meta = Some(FirmwareMeta::inspect(&path));
         self.firmware = Some(path.clone());
@@ -673,6 +727,7 @@ impl RkFlashingPanel {
                 } else {
                     t!("rk_flashing.failed").to_string()
                 });
+                self.archive_burn_log(success);
             }
             RunEvent::Failed(error) => {
                 self.finish_timer();
@@ -1422,6 +1477,17 @@ impl RkFlashingPanel {
                         h_flex()
                             .gap_1p5()
                             .items_center()
+                            .child(
+                                self.command_button(
+                                    "rk-flashing-open-log-dir",
+                                    t!("flashing.log.open_dir"),
+                                    RkFlashingCommand::OpenLogDirectory,
+                                    false,
+                                )
+                                .xsmall()
+                                .ghost()
+                                .icon(CatalogIcon::ExternalLink),
+                            )
                             .child(
                                 self.command_button(
                                     "rk-flashing-copy-log",

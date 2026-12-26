@@ -28,6 +28,10 @@ pub struct FlashRecord {
     pub outcome: FlashOutcome,
     pub duration_ms: u64,
     pub finished_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_summary: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -685,6 +689,8 @@ mod tests {
                 outcome: FlashOutcome::Success,
                 duration_ms: 10,
                 finished_at: "now".into(),
+                log_path: None,
+                failure_summary: None,
             });
         }
         assert_eq!(history.records.len(), HISTORY_LIMIT);
@@ -703,6 +709,8 @@ mod tests {
             outcome: FlashOutcome::Failed,
             duration_ms: 0,
             finished_at: "now".into(),
+            log_path: None,
+            failure_summary: None,
         });
         assert_eq!(history.records.len(), before);
     }
