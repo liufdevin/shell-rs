@@ -52,6 +52,7 @@ pub struct AppSettings {
     pub flashing_verify: Option<bool>,
     pub flashing_post_action: crate::flashing::FlashPostAction,
     pub flashing_auto_flash: Option<bool>,
+    pub flashing_fast_detection: Option<bool>,
     pub flashing_sound_on_complete: Option<bool>,
     pub flashing_enabled: bool,
     pub flashing_key_writing_enabled: bool,

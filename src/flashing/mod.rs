@@ -32,7 +32,8 @@ pub use process::AdbDeviceCandidate;
 use process::{Run, RunEvent};
 
 type NativeTargets = Vec<(shellrs_aw::Port, String)>;
-pub(crate) type NativeScanner = Arc<dyn Fn() -> Result<NativeTargets, String> + Send + Sync>;
+type ProbedTargets = Vec<shellrs_aw::ProbeTarget>;
+pub(crate) type NativeScanner = Arc<dyn Fn() -> Result<ProbedTargets, String> + Send + Sync>;
 
 pub(crate) fn system_scanner() -> NativeScanner {
     #[cfg(windows)]

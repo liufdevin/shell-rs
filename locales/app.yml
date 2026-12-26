@@ -102,6 +102,15 @@ app.shortcut.terminal_find_previous:
 app.shortcut.terminal_clear:
   zh-CN: 清屏
   en: Clear screen
+app.shortcut.terminal_wide:
+  zh-CN: 切换终端宽屏模式
+  en: Toggle wide terminal mode
+app.shortcut.terminal_scroll_left:
+  zh-CN: 宽屏模式向左滚动
+  en: Scroll left in wide mode
+app.shortcut.terminal_scroll_right:
+  zh-CN: 宽屏模式向右滚动
+  en: Scroll right in wide mode
 app.shortcut.terminal_page_up:
   zh-CN: 向上翻页
   en: Scroll up a page

@@ -8,8 +8,6 @@ publish = false
 [dependencies]
 crc32fast = "1"
 sha2 = "0.10"
-
-[dev-dependencies]
 tempfile = "3"
 
 [target.'cfg(windows)'.dependencies]

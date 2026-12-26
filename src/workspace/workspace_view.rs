@@ -37,12 +37,12 @@ use crate::app::{
     NewLocalTerminal, NewTemporaryConnection, OpenExplorer, OpenFlashing, OpenLocalTerminalOptions,
     OpenSettings, PasteTerminal, QuickConnect, ReconnectTerminal, RefreshCliIntegration,
     RemoveAgentSkill, RemoveCliCommand, RenameExplorer, RenameGroup, RenameTerminal,
-    RestartLocalTerminal, RestoreWindow, ReturnDetachedTab, ScrollTerminalPageDown,
-    ScrollTerminalPageUp, SelectAllTerminal, SendBreak, SendSerialHex, SetFileSizeFormat,
-    SetHostMenuSort, ShowOrHideApp, StartLocalTerminal, StartTerminalRecording,
+    RestartLocalTerminal, RestoreWindow, ReturnDetachedTab, ScrollTerminalColumns,
+    ScrollTerminalPageDown, ScrollTerminalPageUp, SelectAllTerminal, SendBreak, SendSerialHex,
+    SetFileSizeFormat, SetHostMenuSort, ShowOrHideApp, StartLocalTerminal, StartTerminalRecording,
     StopTerminalRecording, ToggleFrontSyncBrowsing, ToggleHiddenFiles, ToggleHostDetails,
-    ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme, ToolKind, ZoomIn, ZoomOut, ZoomReset,
-    ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
+    ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme, ToggleWideTerminal, ToolKind, ZoomIn,
+    ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
 };
 use crate::app::{
     ClearTerminalLog, DeleteTerminalLog, SetSerialBackspace, ToggleSerialReceiveHex,
@@ -2705,6 +2705,14 @@ impl Workspace {
                     FlashingPanelEvent::ConfirmRaw => {
                         FlashingPanel::confirm_raw_flash(panel_entity, window, cx);
                     }
+                    FlashingPanelEvent::ConvertImage(target) => {
+                        FlashingPanel::open_convert_dialog(
+                            panel_entity.clone(),
+                            *target,
+                            window,
+                            cx,
+                        );
+                    }
                     FlashingPanelEvent::PickAdbDevice(devices) => {
                         if !window.has_active_dialog(cx) {
                             use gpui_kit::component::button::Button;
@@ -4066,6 +4074,30 @@ impl Workspace {
     ) {
         if let Some(terminal) = self.active_terminal(window, cx) {
             terminal.update(cx, |terminal, cx| terminal.clear(cx));
+        }
+    }
+
+    fn on_toggle_wide_terminal(
+        &mut self,
+        _: &ToggleWideTerminal,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = self.active_terminal(window, cx) {
+            terminal.update(cx, |terminal, cx| terminal.toggle_wide_mode(cx));
+        }
+    }
+
+    fn on_scroll_terminal_columns(
+        &mut self,
+        action: &ScrollTerminalColumns,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(terminal) = self.active_terminal(window, cx) {
+            terminal.update(cx, |terminal, cx| terminal.scroll_columns(action.0, cx));
+        } else {
+            cx.propagate();
         }
     }
 
@@ -5779,6 +5811,8 @@ impl Workspace {
             .on_action(cx.listener(Self::on_toggle_terminal_find_option))
             .on_action(cx.listener(Self::on_copy_terminal_find_results))
             .on_action(cx.listener(Self::on_clear_terminal))
+            .on_action(cx.listener(Self::on_toggle_wide_terminal))
+            .on_action(cx.listener(Self::on_scroll_terminal_columns))
             .on_action(cx.listener(Self::on_scroll_terminal_page_up))
             .on_action(cx.listener(Self::on_scroll_terminal_page_down))
             .on_action(cx.listener(Self::on_toggle_host_panel))

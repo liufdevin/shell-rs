@@ -396,6 +396,50 @@ fn partition_mode_is_saved_without_arming_an_empty_selection(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+fn fast_detection_defaults_on_and_remembers_when_disabled(cx: &mut TestAppContext) {
+    init_app(cx);
+    let (handle, workspace) = open_workspace(cx);
+    enable_flashing(cx, &workspace);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenFlashing), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("flashing-auto-flash").checked(), Some(true));
+        assert_eq!(window.find("flashing-fast-detection").checked(), Some(true));
+        assert_eq!(
+            window.find("flashing-native-status").label(),
+            Some("等待 FEL/FES 设备")
+        );
+        window.click("flashing-fast-detection", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("flashing-fast-detection").checked(),
+            Some(false)
+        );
+        assert_eq!(
+            window.find("flashing-native-status").label(),
+            Some("等待 FEL/FES 设备")
+        );
+        window.dispatch_action(Box::new(CloseFlashing), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenFlashing), cx)
+    });
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("flashing-fast-detection").checked(),
+            Some(false)
+        );
+        assert_eq!(window.find("flashing-auto-flash").checked(), Some(true));
+        assert_eq!(
+            window.find("flashing-native-status").label(),
+            Some("等待 FEL/FES 设备")
+        );
+    });
+}
+
+#[gpui_kit::test]
 fn reopening_flashing_restores_the_selected_erase_mode(cx: &mut TestAppContext) {
     use shellrs::flashing::EraseMode;
 
@@ -614,6 +658,163 @@ async fn native_mode_supports_full_erase_udisk_zero_size_adb_and_repeated_extrac
     })
     .await;
     assert_eq!(std::fs::read(&second_out).unwrap(), b"ROOTFS_IMG");
+}
+
+#[gpui_kit::test]
+async fn convert_dialog_selects_target_and_validates_capacity_before_choosing_output(
+    cx: &mut TestAppContext,
+) {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+
+    fn crc32(data: &[u8]) -> u32 {
+        let mut crc = !0u32;
+        for byte in data {
+            crc ^= u32::from(*byte);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 {
+                    (crc >> 1) ^ 0xedb8_8320
+                } else {
+                    crc >> 1
+                };
+            }
+        }
+        !crc
+    }
+
+    init_app(cx);
+    let folder = tempfile::tempdir().unwrap();
+    let firmware_path = folder.path().join("card.img");
+    let output = folder.path().join("sd-converted.img");
+    let mut mbr = vec![0u8; 16384];
+    mbr[8..16].copy_from_slice(b"softw411");
+    mbr[24..28].copy_from_slice(&1u32.to_le_bytes());
+    mbr[32 + 4..32 + 8].copy_from_slice(&128u32.to_le_bytes());
+    mbr[32 + 12..32 + 16].copy_from_slice(&64u32.to_le_bytes());
+    mbr[32 + 32..32 + 38].copy_from_slice(b"rootfs");
+    let mbr_crc = crc32(&mbr[4..]);
+    mbr[..4].copy_from_slice(&mbr_crc.to_le_bytes());
+    let mut boot0 = vec![0u8; 512];
+    boot0[4..12].copy_from_slice(b"eGON.BT0");
+    boot0[16..20].copy_from_slice(&512u32.to_le_bytes());
+    let sum = boot0
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .fold(0u32, |sum, word| {
+            sum.wrapping_add(u32::from_le_bytes(*word))
+        })
+        .wrapping_add(0x5f0a_6c39);
+    boot0[12..16].copy_from_slice(&sum.to_le_bytes());
+    let mut uboot = vec![0u8; 512];
+    uboot[4..12].copy_from_slice(b"uboot\0\0\0");
+    let config = b"[partition]\nname=rootfs\ndownloadfile=rootfs.fex\n";
+    let entries: [(&str, &str, &str, Vec<u8>); 5] = [
+        (
+            "sunxi_mbr.fex",
+            "12345678",
+            "1234567890___MBR",
+            mbr.repeat(4),
+        ),
+        (
+            "sys_partition.fex",
+            "COMMON",
+            "SYS_CONFIG000000",
+            config.to_vec(),
+        ),
+        ("boot0_sdcard.fex", "12345678", "1234567890BOOT_0", boot0),
+        ("u-boot.fex", "12345678", "UBOOT_0000000000", uboot),
+        (
+            "rootfs.fex",
+            "RFSFAT16",
+            "ROOTFS_FEX000000",
+            b"ROOTFS_DATA".to_vec(),
+        ),
+    ];
+    let mut bytes = vec![0u8; 1024 * (entries.len() + 1)];
+    bytes[..8].copy_from_slice(b"IMAGEWTY");
+    bytes[8..12].copy_from_slice(&0x300u32.to_le_bytes());
+    bytes[32..36].copy_from_slice(&1024u32.to_le_bytes());
+    bytes[60..64].copy_from_slice(&(entries.len() as u32).to_le_bytes());
+    for (index, (name, main_type, subtype, contents)) in entries.iter().enumerate() {
+        let offset = bytes.len() as u64;
+        bytes.extend_from_slice(contents);
+        bytes.resize(bytes.len().next_multiple_of(1024), 0);
+        let entry = &mut bytes[(index + 1) * 1024..(index + 2) * 1024];
+        entry[..4].copy_from_slice(&256u32.to_le_bytes());
+        entry[8..8 + main_type.len()].copy_from_slice(main_type.as_bytes());
+        entry[16..16 + subtype.len()].copy_from_slice(subtype.as_bytes());
+        entry[36..36 + name.len()].copy_from_slice(name.as_bytes());
+        entry[292..300].copy_from_slice(&(contents.len() as u64).to_le_bytes());
+        entry[300..308].copy_from_slice(&(contents.len() as u64).to_le_bytes());
+        entry[308..316].copy_from_slice(&offset.to_le_bytes());
+    }
+    std::fs::write(&firmware_path, bytes).unwrap();
+
+    let (handle, workspace) = open_workspace(cx);
+    enable_flashing(cx, &workspace);
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(OpenFlashing), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(shellrs::app::FlashingAction(
+                shellrs::flashing::FlashingCommand::SelectFirmwarePath(firmware_path.clone()),
+            )),
+            cx,
+        );
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(4), |window, _| {
+        window.find("flashing-native-extract").disabled() != Some(true)
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(
+            Box::new(shellrs::app::FlashingAction(
+                shellrs::flashing::FlashingCommand::ConvertFirmware(
+                    shellrs_aw::ConvertTarget::SdCard,
+                ),
+            )),
+            cx,
+        );
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("convert-image-target").visible());
+        assert!(window.find("convert-image-size").visible());
+        assert!(window.find("convert-image-commit").visible());
+        window.click("convert-image-size", cx);
+        window.input("bad", cx);
+        window.click("convert-image-commit", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(
+            window.find("form-error").label(),
+            Some("镜像大小无效。请输入例如 8GB 或 512MB，或留空使用自动大小。")
+        );
+        assert!(window.try_find("convert-image-commit").is_some());
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("convert-image-size", cx);
+        window.press("backspace", cx);
+        window.press("backspace", cx);
+        window.press("backspace", cx);
+        window.input("24MB", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("convert-image-commit", cx)
+    });
+    assert!(cx.did_prompt_for_new_path());
+    cx.simulate_new_path_selection(|_| Some(output.clone()));
+    cx.wait_for(handle.into(), Duration::from_secs(5), |window, cx| {
+        window.render_frame(cx);
+        output.exists() && window.try_find("flashing-native-stop").is_none()
+    })
+    .await;
+    assert_eq!(std::fs::metadata(&output).unwrap().len(), 24 * 1024 * 1024);
+    let mut converted = std::fs::File::open(&output).unwrap();
+    converted.seek(SeekFrom::End(-512)).unwrap();
+    let mut tail = [0u8; 8];
+    converted.read_exact(&mut tail).unwrap();
+    assert_eq!(&tail, b"EFI PART");
 }
 
 #[gpui_kit::test]

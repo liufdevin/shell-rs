@@ -15,6 +15,66 @@ use gpui_kit::{Bounds, Pixels, Point, Size, point, px, size};
 use super::TerminalSnapshot;
 use super::engine::Scrollback;
 
+#[derive(Clone, Default)]
+pub(super) struct WideScrollHandle {
+    viewport: Rc<Cell<Bounds<Pixels>>>,
+    width: Rc<Cell<Pixels>>,
+    left: Rc<Cell<Pixels>>,
+}
+
+impl WideScrollHandle {
+    pub(super) fn layout(&self, viewport: Bounds<Pixels>, width: Pixels) -> Pixels {
+        self.viewport.set(viewport);
+        self.width.set(width);
+        let left = self.left.get().min(self.overflow());
+        self.left.set(left);
+        left
+    }
+
+    pub(super) fn set_track_bottom(&self, bottom: Pixels) {
+        let mut bounds = self.viewport.get();
+        bounds.size.height = (bottom - bounds.top()).max(Pixels::ZERO);
+        self.viewport.set(bounds);
+    }
+
+    pub(super) fn overflow(&self) -> Pixels {
+        (self.width.get() - self.viewport.get().size.width).max(Pixels::ZERO)
+    }
+
+    pub(super) fn scroll_by(&self, delta: Pixels) {
+        self.set_offset(point(delta - self.left.get(), Pixels::ZERO));
+    }
+
+    pub(super) fn reveal(&self, cell: Bounds<Pixels>) {
+        let viewport = self.viewport.get();
+        if cell.left() < viewport.left() {
+            self.scroll_by(viewport.left() - cell.left());
+        } else if cell.right() > viewport.right() {
+            self.scroll_by(viewport.right() - cell.right());
+        }
+    }
+}
+
+impl ScrollbarHandle for WideScrollHandle {
+    fn viewport_bounds(&self) -> Bounds<Pixels> {
+        self.viewport.get()
+    }
+
+    fn offset(&self) -> Point<Pixels> {
+        point(-self.left.get(), Pixels::ZERO)
+    }
+
+    fn set_offset(&self, offset: Point<Pixels>) {
+        self.left
+            .set((-offset.x).clamp(Pixels::ZERO, self.overflow()));
+    }
+
+    fn content_size(&self) -> Size<Pixels> {
+        let viewport = self.viewport.get().size;
+        size(self.width.get().max(viewport.width), viewport.height)
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct ScrollbackHandle {
     scrollback: Scrollback,

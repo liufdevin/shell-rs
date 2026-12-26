@@ -7,7 +7,8 @@ use gpui_kit::*;
 use crate::app::{
     ClearTerminal, CloseActiveTab, CloseLocalTerminal, CopyTerminal, CopyTerminalFindResults,
     DismissTerminalFind, FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, PasteTerminal,
-    RestartLocalTerminal, SelectAllTerminal, ToggleTerminalFindOption,
+    RestartLocalTerminal, ScrollTerminalColumns, SelectAllTerminal, ToggleTerminalFindOption,
+    ToggleWideTerminal,
 };
 use crate::i18n::t;
 use crate::settings::AppSettings;
@@ -414,6 +415,14 @@ impl Render for AdminTerminalWindow {
             .on_action(cx.listener(|this, _: &ClearTerminal, _, cx| {
                 let terminal = this.panel.read(cx).terminal().clone();
                 terminal.update(cx, |terminal, cx| terminal.clear(cx));
+            }))
+            .on_action(cx.listener(|this, _: &ToggleWideTerminal, _, cx| {
+                let terminal = this.panel.read(cx).terminal().clone();
+                terminal.update(cx, |terminal, cx| terminal.toggle_wide_mode(cx));
+            }))
+            .on_action(cx.listener(|this, action: &ScrollTerminalColumns, _, cx| {
+                let terminal = this.panel.read(cx).terminal().clone();
+                terminal.update(cx, |terminal, cx| terminal.scroll_columns(action.0, cx));
             }))
             .on_action(cx.listener(|this, _: &FindInTerminal, window, cx| {
                 let terminal = this.panel.read(cx).terminal().clone();

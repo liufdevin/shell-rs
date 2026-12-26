@@ -158,6 +158,124 @@ async fn output(
 }
 
 #[gpui_kit::test]
+async fn wide_terminal_keeps_the_last_column_visible_without_changing_font(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase};
+
+    for serial in [false, true] {
+        let (handle, _workspace, terminal, factory, sender) =
+            open_redraw(cx, serial, "ready").await;
+        let before = cx.update(|cx| terminal.read(cx).requested_columns());
+        assert!(before < 240);
+        let font = cx.update(|cx| TerminalFont::current(cx));
+        in_frame(cx, handle, |window, cx| {
+            window.click(("terminal", 1_u64), cx);
+            window.press(
+                if cfg!(target_os = "macos") {
+                    "cmd-alt-w"
+                } else {
+                    "ctrl-alt-w"
+                },
+                cx,
+            );
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+            window.render_frame(cx);
+            factory
+                .resizes
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|size| size.columns() == 240)
+        })
+        .await;
+        let row = format!("{:<236}TAIL", "CPU0  CPU1  CPU2  CPU3");
+        output(
+            cx,
+            handle,
+            &terminal,
+            &sender,
+            &format!("\x1b[?7l\x1b[2J\x1b[H{row}"),
+            1,
+        )
+        .await;
+        in_frame(cx, handle, |window, cx| {
+            assert_eq!(TerminalFont::current(cx), font);
+            assert!(terminal.read(cx).screen_text(cx).contains(&row));
+            let position = window.find("terminal-grid").bounds().center();
+            window.dispatch_event(
+                ScrollEvent {
+                    position,
+                    delta: ScrollDelta::Lines(point(0., -200.)),
+                    modifiers: Modifiers::shift(),
+                    touch_phase: TouchPhase::Moved,
+                    source: ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        });
+        output(
+            cx,
+            handle,
+            &terminal,
+            &sender,
+            "\x1b[1;229HLEFT    LAST\r\n",
+            2,
+        )
+        .await;
+        let select_end = |window: &mut gpui_kit::Window, cx: &mut App, expected: &str| {
+            let bounds = window.find("terminal-grid").bounds();
+            let size = *factory.resizes.lock().unwrap().last().unwrap();
+            let middle = bounds.top() + px(size.cell_height() as f32 * 0.5);
+            let width = px(size.cell_width() as f32);
+            window.drag(
+                point(bounds.right() - width * 3.75, middle),
+                point(bounds.right() - width * 0.25, middle),
+                cx,
+            );
+            assert_eq!(
+                terminal.read(cx).selection_text(cx).as_deref(),
+                Some(expected)
+            );
+        };
+        in_frame(cx, handle, |window, cx| {
+            select_end(window, cx, "LAST");
+            window.dispatch_action(Box::new(shellrs::app::CopyTerminal), cx);
+        });
+        in_frame(cx, handle, |window, cx| {
+            assert_eq!(
+                cx.read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .as_deref(),
+                Some("LAST")
+            );
+            window.press("alt-shift-left", cx);
+        });
+        in_frame(cx, handle, |window, cx| {
+            select_end(window, cx, "LEFT");
+            window.press("alt-shift-right", cx);
+        });
+        in_frame(cx, handle, |window, cx| {
+            select_end(window, cx, "LAST");
+            window.dispatch_action(Box::new(shellrs::app::ToggleWideTerminal), cx);
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+            window.render_frame(cx);
+            factory
+                .resizes
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|size| size.columns() == before)
+        })
+        .await;
+        assert!(factory.writes.lock().unwrap().is_empty());
+    }
+}
+
+#[gpui_kit::test]
 async fn fixed_find_bar_resizes_a_tui_without_losing_its_complete_frame(cx: &mut TestAppContext) {
     let (handle, _workspace, terminal, factory, sender) = open_redraw(cx, false, INITIAL).await;
     cx.wait_for(handle.into(), Duration::from_secs(2), |_, _| {

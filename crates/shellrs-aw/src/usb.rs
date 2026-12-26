@@ -40,7 +40,7 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::flash::{Port, VerifyResp, Wire};
+use crate::flash::{DeviceMode, Port, ProbeTarget, VerifyResp, Wire};
 
 const VID: u16 = 0x1f3a;
 const PID: u16 = 0xefe8;
@@ -72,14 +72,18 @@ pub fn scan_targets() -> Result<Vec<(Port, String)>, String> {
         .collect())
 }
 
-pub fn probe_targets() -> Result<Vec<(Port, String)>, String> {
+pub fn probe_targets() -> Result<Vec<ProbeTarget>, String> {
     let interfaces = interface_paths()?;
     let cancel = AtomicBool::new(false);
     let mut verified = Vec::new();
     let mut last_error = None;
     for (port, interface) in interfaces {
         match Device::open_verified_with_timeout(&port, &interface, USB_PROBE_TIMEOUT, &cancel) {
-            Ok(_) => verified.push((port, interface.instance)),
+            Ok(device) => verified.push(ProbeTarget {
+                port,
+                instance: interface.instance,
+                mode: device.device_mode().expect("verified device has a mode"),
+            }),
             Err(error) => last_error = Some(error),
         }
     }
@@ -320,6 +324,12 @@ struct Device {
     ioctl_buffer: Vec<u8>,
     mode: u32,
     platform_id: u32,
+}
+
+impl Device {
+    fn device_mode(&self) -> Option<DeviceMode> {
+        DeviceMode::from_code(self.mode)
+    }
 }
 
 struct VerifiedFes(Device);
@@ -771,7 +781,7 @@ impl Device {
             return Err("Invalid Allwinner device signature".into());
         }
         let mode = u16::from_le_bytes(response[16..18].try_into().unwrap()) as u32;
-        if !matches!(mode, 1 | 2) {
+        if DeviceMode::from_code(mode).is_none() {
             return Err(format!("unsupported mode {mode}"));
         }
         let id = u32::from_le_bytes(response[8..12].try_into().unwrap());
@@ -960,6 +970,10 @@ fn wait_for_fes<T: Send + 'static>(
 }
 
 impl Wire for UsbWire {
+    fn device_mode(&self) -> Option<DeviceMode> {
+        self.device.as_ref().and_then(Device::device_mode)
+    }
+
     fn port(&self) -> &Port {
         &self.port
     }

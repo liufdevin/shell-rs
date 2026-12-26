@@ -89,7 +89,7 @@ macro_rules! shortcut {
 }
 
 /// The shortcuts of 设置 › 键盘快捷键, in the order the page lists them.
-pub static SHORTCUTS: [Shortcut; 48] = [
+pub static SHORTCUTS: [Shortcut; 51] = [
     shortcut!(
         "new-host",
         "app.shortcut.new_host",
@@ -378,6 +378,33 @@ pub static SHORTCUTS: [Shortcut; 48] = [
         "cmd-k",
         "ctrl-shift-k",
         ClearTerminal
+    ),
+    shortcut!(
+        "terminal-wide",
+        "app.shortcut.terminal_wide",
+        Terminal,
+        TERMINAL,
+        "cmd-alt-w",
+        "ctrl-alt-w",
+        ToggleWideTerminal
+    ),
+    shortcut!(
+        "terminal-scroll-left",
+        "app.shortcut.terminal_scroll_left",
+        Terminal,
+        TERMINAL,
+        "alt-shift-left",
+        "alt-shift-left",
+        ScrollTerminalColumns(-8)
+    ),
+    shortcut!(
+        "terminal-scroll-right",
+        "app.shortcut.terminal_scroll_right",
+        Terminal,
+        TERMINAL,
+        "alt-shift-right",
+        "alt-shift-right",
+        ScrollTerminalColumns(8)
     ),
     // Through the scrollback, as in xterm, GNOME Terminal and Alacritty;
     // one key everywhere, fn+↑ on a Mac's laptop keyboard (issue #148).

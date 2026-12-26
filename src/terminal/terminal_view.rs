@@ -32,8 +32,8 @@ use unicode_width::UnicodeWidthChar as _;
 use crate::app::{
     CatalogIcon, ClearTerminal, CopyTerminal, CopyTerminalFindResults, DismissTerminalFind,
     FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, PasteTerminal, SelectAllTerminal,
-    ShowTool, ToggleComposePane, ToggleTerminalFindOption, ToolKind, TranslateSelection,
-    TranslateTerminalBuffer, ZoomTerminalIn, ZoomTerminalOut, parse_keys,
+    ShowTool, ToggleComposePane, ToggleTerminalFindOption, ToggleWideTerminal, ToolKind,
+    TranslateSelection, TranslateTerminalBuffer, ZoomTerminalIn, ZoomTerminalOut, parse_keys,
 };
 use crate::connection::{ConnectionPromptReply, Latency};
 use crate::i18n::{UiLocale, t};
@@ -47,7 +47,7 @@ use super::font;
 use super::local_shell::dropped_paths;
 use super::log_filter::LogResults;
 use super::mouse::{self, MouseReport, ReportButton, ReportKind};
-use super::scrollbar::ScrollbackHandle;
+use super::scrollbar::{ScrollbackHandle, WideScrollHandle};
 use super::search::{SearchMark, SearchOptions, SearchPosition, TerminalFindOption};
 use super::{
     BackspaceKey, MiddleClick, RightClick, SearchDirection, SerialExchangeOutcome, SerialExpect,
@@ -296,7 +296,10 @@ struct TerminalViewport {
     rows: usize,
     display_offset: usize,
     cursor_bounds: Bounds<Pixels>,
+    clip_bounds: Bounds<Pixels>,
 }
+
+const WIDE_MIN_COLUMNS: usize = 240;
 
 #[derive(Clone, Copy, PartialEq)]
 struct HeldColumns {
@@ -391,6 +394,7 @@ pub struct TerminalView {
     /// While the host sidebar is hidden, the terminal keeps the columns it
     /// had with the sidebar open. A window resize clears this and adapts.
     held_columns: Option<HeldColumns>,
+    wide_scroll: Option<WideScrollHandle>,
     /// A selection drag is under way.
     selecting: bool,
     /// A selection drag held past the top or the bottom: how many lines
@@ -823,6 +827,7 @@ impl TerminalView {
             requested_size: TerminalSize::DEFAULT,
             pending_size: Rc::default(),
             held_columns: None,
+            wide_scroll: None,
             selecting: false,
             edge_scroll: None,
             edge_scroll_task: None,
@@ -2196,6 +2201,41 @@ impl TerminalView {
         self.requested_size.columns()
     }
 
+    pub(crate) fn toggle_wide_mode(&mut self, cx: &mut Context<Self>) {
+        self.wide_scroll = self.wide_scroll.is_none().then(WideScrollHandle::default);
+        self.hover_link(None, cx);
+        self.scroll_accumulator.reset();
+        cx.notify();
+    }
+
+    fn reveal_cursor(&self) {
+        if let (Some(scroll), Some(viewport)) = (&self.wide_scroll, self.viewport) {
+            scroll.reveal(viewport.cursor_bounds);
+        }
+    }
+
+    pub(crate) fn scroll_columns(&mut self, columns: i32, cx: &mut Context<Self>) {
+        if let Some(viewport) = self.viewport
+            && self.scroll_horizontal(-viewport.geometry.cell_width * columns as f32, cx)
+        {
+            return;
+        }
+        cx.propagate();
+    }
+
+    fn scroll_horizontal(&mut self, delta: Pixels, cx: &mut Context<Self>) -> bool {
+        let Some(scroll) = &self.wide_scroll else {
+            return false;
+        };
+        if scroll.overflow().is_zero() {
+            return false;
+        }
+        scroll.scroll_by(delta);
+        self.hover_link(None, cx);
+        cx.notify();
+        true
+    }
+
     /// Keep the current columns while the host sidebar is hidden. The
     /// terminal keeps its programs' layout; the wider area becomes
     /// background. A window resize clears this through the element.
@@ -2248,6 +2288,17 @@ impl TerminalView {
         modifiers: Modifiers,
         cx: &mut Context<Self>,
     ) {
+        let pixels = delta.pixel_delta(line_height);
+        let horizontal = if pixels.x.abs() > pixels.y.abs() {
+            pixels.x
+        } else if modifiers.shift {
+            pixels.y
+        } else {
+            Pixels::ZERO
+        };
+        if !horizontal.is_zero() && self.scroll_horizontal(horizontal, cx) {
+            return;
+        }
         let mode = self.engine.read(cx).mode();
         // Shift scrolls the history even while the program has the mouse.
         let target = if mode.intersects(TermMode::MOUSE_MODE) && !modifiers.shift {
@@ -2522,6 +2573,7 @@ impl TerminalView {
         if !sent {
             return true;
         }
+        self.reveal_cursor();
         self.hover_link(None, cx);
         self.selecting = false;
         self.scroll_accumulator.reset();
@@ -2531,6 +2583,7 @@ impl TerminalView {
     }
 
     fn prepare_for_user_input(&mut self, cx: &mut Context<Self>) {
+        self.reveal_cursor();
         self.selecting = false;
         self.scroll_accumulator.reset();
         self.cursor_visible = true;
@@ -2579,6 +2632,7 @@ impl TerminalView {
         self.focus(window, cx);
         let engine = self.engine.read(cx);
         let has_selection = engine.has_selection();
+        let wide_mode = self.wide_scroll.is_some();
         let lifecycle = engine.lifecycle().clone();
         let can_clear = engine.accepts_clear();
         let can_paste = lifecycle.accepts_input()
@@ -2641,6 +2695,11 @@ impl TerminalView {
                     Icon::new(CatalogIcon::Eraser),
                     Box::new(ClearTerminal),
                     !can_clear,
+                )
+                .menu_with_check(
+                    t!("terminal.menu.wide", columns = WIDE_MIN_COLUMNS),
+                    wide_mode,
+                    Box::new(ToggleWideTerminal),
                 )
                 .menu_with_check(
                     t!("terminal.menu.compose"),
@@ -2801,6 +2860,7 @@ impl Render for TerminalView {
             requested_size: self.requested_size,
             pending_size: self.pending_size.clone(),
             held_columns: self.held_columns,
+            wide_scroll: self.wide_scroll.clone(),
             line_height: font.row_height(window),
         };
 
@@ -2982,7 +3042,7 @@ impl Render for TerminalView {
                     let Some(viewport) = this.viewport else {
                         return;
                     };
-                    if event.position.x >= viewport.geometry.bounds.left() {
+                    if event.position.x >= viewport.clip_bounds.left() {
                         return;
                     }
                     this.focus(window, cx);
@@ -3002,7 +3062,13 @@ impl Render for TerminalView {
                         canvas(
                             {
                                 let scrollback = scrollback.clone();
-                                move |bounds, _, _| scrollback.set_viewport(bounds)
+                                let wide_scroll = self.wide_scroll.clone();
+                                move |bounds, _, _| {
+                                    scrollback.set_viewport(bounds);
+                                    if let Some(scroll) = &wide_scroll {
+                                        scroll.set_track_bottom(bounds.bottom());
+                                    }
+                                }
                             },
                             |_, _, _, _| {},
                         )
@@ -3011,7 +3077,10 @@ impl Render for TerminalView {
                         .left_0()
                         .size_full(),
                     )
-                    .child(Scrollbar::vertical(&scrollback).id("terminal-scrollbar")),
+                    .child(Scrollbar::vertical(&scrollback).id("terminal-scrollbar"))
+                    .when_some(self.wide_scroll.as_ref(), |layer, scroll| {
+                        layer.child(Scrollbar::horizontal(scroll).id("terminal-wide-scrollbar"))
+                    }),
             )
             .when_some(self.find.as_ref(), |container, find| {
                 if find.matching_lines {
@@ -3236,7 +3305,7 @@ impl TerminalView {
         };
         let navigate = position.is_some_and(|position| position.total() > 0);
         let compact = self.viewport.is_none_or(|viewport| {
-            viewport.geometry.bounds.size.width
+            viewport.clip_bounds.size.width
                 < window.rem_size() * if find.matching_lines { 36. } else { 28. }
         });
         let action_context = find.input.read(cx).focus_handle(cx);
@@ -3613,6 +3682,7 @@ struct TerminalElement {
     requested_size: TerminalSize,
     pending_size: Rc<Cell<Option<TerminalSize>>>,
     held_columns: Option<HeldColumns>,
+    wide_scroll: Option<WideScrollHandle>,
     line_height: Pixels,
 }
 
@@ -3691,9 +3761,12 @@ impl Element for TerminalElement {
                 });
             });
         }
-        let columns = stable.map_or(available_columns, |held| {
+        let mut columns = stable.map_or(available_columns, |held| {
             held.columns.min(available_columns)
         });
+        if self.wide_scroll.is_some() {
+            columns = columns.max(WIDE_MIN_COLUMNS);
+        }
         let rows = ((bounds.size.height / line_height).floor() as usize).max(1);
         let requested_size = TerminalSize::new(
             columns,
@@ -3716,8 +3789,14 @@ impl Element for TerminalElement {
 
         let palette = TerminalPalette::new(cx);
         let left_out = super::TerminalBackground::current(cx).map(|_| palette.background);
+        let mut geometry_bounds = bounds;
+        if let Some(scroll) = &self.wide_scroll {
+            let width = cell_width * self.snapshot.columns as f32;
+            geometry_bounds.origin.x -= window.pixel_snap(scroll.layout(bounds, width));
+            geometry_bounds.size.width = width.max(bounds.size.width);
+        }
         let geometry = TerminalGeometry {
-            bounds,
+            bounds: geometry_bounds,
             cell_width,
             line_height,
         };
@@ -3893,6 +3972,7 @@ impl Element for TerminalElement {
             rows: self.snapshot.rows,
             display_offset: self.snapshot.display_offset,
             cursor_bounds,
+            clip_bounds: bounds,
         };
         let (preedit, ime_cursor_bounds) = build_preedit(
             &self.marked_text,
@@ -3941,10 +4021,9 @@ impl Element for TerminalElement {
         // Prepaint snaps the grid to device pixels for shaping and hit
         // testing. Paint must use that same rectangle, or the text sits a
         // fraction of a pixel away from the cells the pointer selects.
-        let bounds = state.viewport.geometry.bounds;
         window.handle_input(
             &self.focus_handle,
-            ElementInputHandler::new(bounds, self.view.clone()),
+            ElementInputHandler::new(state.viewport.clip_bounds, self.view.clone()),
             cx,
         );
         let view = self.view.clone();
@@ -3954,7 +4033,10 @@ impl Element for TerminalElement {
             view.set_viewport(viewport, ime_cursor_bounds);
         });
 
-        let mask = ContentMask { bounds };
+        let bounds = state.viewport.geometry.bounds;
+        let mask = ContentMask {
+            bounds: viewport.clip_bounds,
+        };
         window.with_content_mask(Some(mask), |window| {
             for background in state.backgrounds.drain(..) {
                 window.paint_quad(background);

@@ -74,6 +74,7 @@ pub enum ConvertTarget {
     SdCard,
     SdNand,
     Ufs,
+    SpiNorAuto,
     SpiNor { size_mb: u32 },
 }
 
@@ -81,7 +82,7 @@ impl ConvertTarget {
     pub fn logic_offset_sectors(self) -> u64 {
         match self {
             Self::Emmc | Self::SdCard | Self::SdNand | Self::Ufs => 40960,
-            Self::SpiNor { .. } => 2106,
+            Self::SpiNorAuto | Self::SpiNor { .. } => 2016,
         }
     }
 
@@ -91,6 +92,7 @@ impl ConvertTarget {
             Self::SdCard => "sdcard_programmer.img".into(),
             Self::SdNand => "sdnand_programmer.img".into(),
             Self::Ufs => "ufs_programmer.img".into(),
+            Self::SpiNorAuto => "spinor_full.bin".into(),
             Self::SpiNor { size_mb } => format!("spinor_{size_mb}m_full.bin"),
         }
     }
@@ -1169,180 +1171,6 @@ impl Firmware {
         Ok((part.offset, part.size, format!("{:x}", hasher.finalize())))
     }
 
-    /// Convert this `IMAGEWTY` firmware into a raw programmer / card image for
-    /// the given storage target (matching OpenixCLI `convert`).
-    pub fn convert_to_raw(
-        &self,
-        target: ConvertTarget,
-        output: &Path,
-        cancel: &AtomicBool,
-        progress: &mut dyn FnMut(u64, u64),
-    ) -> Result<ConvertSummary, String> {
-        check_cancel(cancel)?;
-        let issues = self.verify();
-        if !issues.is_empty() {
-            return Err(issues.join("; "));
-        }
-        let parts = self.partitions()?;
-        let mbr = self.mbr()?;
-        let logic_offset = target.logic_offset_sectors();
-        let logic_bytes = logic_offset
-            .checked_mul(SECTOR)
-            .ok_or("logic offset overflow")?;
-
-        let total_bytes: u64 = parts
-            .iter()
-            .filter_map(|p| {
-                p.entry
-                    .as_ref()
-                    .map(|e| p.expanded_size.unwrap_or(e.original))
-            })
-            .sum();
-
-        if let Some(parent) = output.parent() {
-            fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let mut out = File::create(output).map_err(|e| e.to_string())?;
-        let run = (|| -> Result<ConvertSummary, String> {
-            let mut max_end = logic_bytes.saturating_add(MBR_SIZE as u64);
-
-            // 1. Write boot0 & u-boot/toc1 into the target medium's boot area.
-            match target {
-                ConvertTarget::SpiNor { size_mb } => {
-                    let limit = u64::from(size_mb)
-                        .checked_mul(1024 * 1024)
-                        .ok_or("SPI NOR size overflow")?;
-                    if limit <= logic_bytes + MBR_SIZE as u64 {
-                        return Err("SPI NOR size is too small for partition table".into());
-                    }
-                    let boot0 = self
-                        .entry("boot0_spinor.fex")
-                        .or_else(|| self.find_subtype("BOOT0_0000000000"))
-                        .or_else(|| self.entry("boot0_sdcard.fex"));
-                    let mut boot0_end = 0u64;
-                    if let Some(entry) = boot0 {
-                        let data = self.read_entry(entry)?;
-                        write_at(&mut out, 0, &data)?;
-                        boot0_end = data.len() as u64;
-                    }
-                    let uboot = self
-                        .entry("boot_package_nor.fex")
-                        .or_else(|| self.entry("u-boot_spinor.fex"))
-                        .or_else(|| self.entry("boot_package.fex"))
-                        .or_else(|| self.entry("u-boot.fex"))
-                        .or_else(|| self.find_subtype("UBOOT_0000000000"));
-                    if let Some(entry) = uboot {
-                        let data = self.read_entry(entry)?;
-                        let uboot_at = (128 * SECTOR).max(boot0_end.div_ceil(4096) * 4096);
-                        if uboot_at + data.len() as u64 <= logic_bytes {
-                            write_at(&mut out, uboot_at, &data)?;
-                        }
-                    }
-                    write_at(&mut out, logic_bytes, &mbr[..MBR_SIZE.min(mbr.len())])?;
-                    max_end = limit;
-                }
-                ConvertTarget::Emmc
-                | ConvertTarget::SdCard
-                | ConvertTarget::SdNand
-                | ConvertTarget::Ufs => {
-                    let boot0 = match target {
-                        ConvertTarget::Ufs => self
-                            .entry("boot0_ufs.fex")
-                            .or_else(|| self.entry("boot0_sdcard.fex"))
-                            .or_else(|| self.find_subtype("BOOT0_0000000000")),
-                        _ => self
-                            .entry("boot0_sdcard.fex")
-                            .or_else(|| self.find_subtype("BOOT0_0000000000")),
-                    };
-                    if let Some(entry) = boot0 {
-                        let data = self.read_entry(entry)?;
-                        write_at(&mut out, 16 * SECTOR, &data)?;
-                        if 16 * SECTOR + data.len() as u64 <= 256 * SECTOR {
-                            write_at(&mut out, 256 * SECTOR, &data)?;
-                        }
-                    }
-                    let uboot = self
-                        .entry("boot_package.fex")
-                        .or_else(|| self.entry("toc1.fex"))
-                        .or_else(|| self.entry("u-boot.fex"))
-                        .or_else(|| self.find_subtype("UBOOT_0000000000"));
-                    if let Some(entry) = uboot {
-                        let data = self.read_entry(entry)?;
-                        let primary = 32800 * SECTOR;
-                        if primary + data.len() as u64 <= logic_bytes {
-                            write_at(&mut out, primary, &data)?;
-                        }
-                        let backup = 24576 * SECTOR;
-                        if backup + data.len() as u64 <= primary {
-                            write_at(&mut out, backup, &data)?;
-                        }
-                    }
-                    // Write all 4 copies of sunxi MBR at logic_offset.
-                    if mbr.len() >= MBR_SIZE * 4 {
-                        write_at(&mut out, logic_bytes, &mbr[..MBR_SIZE * 4])?;
-                    } else {
-                        for copy in 0..4u64 {
-                            write_at(
-                                &mut out,
-                                logic_bytes + copy * MBR_SIZE as u64,
-                                &mbr[..MBR_SIZE.min(mbr.len())],
-                            )?;
-                        }
-                    }
-                }
-            }
-
-            // 2. Stream-expand every partition payload to logic_offset + part.offset.
-            let mut written_total = 0u64;
-            let mut partitions_written = 0usize;
-            for part in &parts {
-                check_cancel(cancel)?;
-                let Some(entry) = &part.entry else {
-                    continue;
-                };
-                let dst_base = logic_bytes
-                    .checked_add(part.offset)
-                    .ok_or("partition output offset overflow")?;
-                let expected_size = part.expanded_size.unwrap_or(entry.original);
-                let part_end = dst_base
-                    .checked_add(expected_size)
-                    .ok_or("partition output end overflow")?;
-                if let ConvertTarget::SpiNor { size_mb } = target {
-                    let limit = u64::from(size_mb) * 1024 * 1024;
-                    if part_end > limit {
-                        return Err(format!(
-                            "{} exceeds {} MB SPI NOR image size",
-                            part.name, size_mb
-                        ));
-                    }
-                }
-                let mut src = self.open_entry(entry)?;
-                sparse::stream_expanded(&mut src, 0, entry.original, |rel_offset, chunk| {
-                    check_cancel(cancel)?;
-                    write_at(&mut out, dst_base + rel_offset, chunk)?;
-                    written_total = written_total.saturating_add(chunk.len() as u64);
-                    progress(written_total, total_bytes.max(1));
-                    Ok(())
-                })?;
-                max_end = max_end.max(part_end);
-                partitions_written += 1;
-            }
-            out.set_len(max_end).map_err(|e| e.to_string())?;
-            out.flush().map_err(|e| e.to_string())?;
-            progress(total_bytes.max(1), total_bytes.max(1));
-            Ok(ConvertSummary {
-                output_size: max_end,
-                partitions_written,
-                logic_offset_sectors: logic_offset,
-            })
-        })();
-        if run.is_err() {
-            drop(out);
-            let _ = fs::remove_file(output);
-        }
-        run
-    }
-
     /// Repack this `IMAGEWTY` firmware into a new `.img` file with one or more
     /// partition or entry payloads replaced (matching OpenixIMG single-partition
     /// replacement workflows).
@@ -1539,12 +1367,6 @@ impl Firmware {
         }
         run
     }
-}
-
-fn write_at(file: &mut File, offset: u64, data: &[u8]) -> Result<(), String> {
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| e.to_string())?;
-    file.write_all(data).map_err(|e| e.to_string())
 }
 
 fn put_u32(buf: &mut [u8], at: usize, value: u32) -> Result<(), String> {
@@ -2149,29 +1971,6 @@ mod tests {
             boot_payload.len() as u64
         );
         assert_eq!(fs::read(&extracted).unwrap(), boot_payload);
-
-        // Convert to raw eMMC programmer image
-        let emmc_path = dir.path().join("emmc.img");
-        let conv = fw
-            .convert_to_raw(
-                ConvertTarget::Emmc,
-                &emmc_path,
-                &AtomicBool::new(false),
-                &mut |_, _| {},
-            )
-            .unwrap();
-        assert_eq!(conv.partitions_written, 1);
-        assert_eq!(conv.logic_offset_sectors, 40960);
-        let raw_emmc = fs::read(&emmc_path).unwrap();
-        let part_at = ((40960 + 128) * 512) as usize;
-        assert_eq!(
-            &raw_emmc[part_at..part_at + boot_payload.len()],
-            boot_payload
-        );
-        assert_eq!(
-            &raw_emmc[(16 * 512) as usize..(16 * 512) as usize + boot0.len()],
-            boot0
-        );
 
         // Repack replacing `boot` partition
         let replacement = dir.path().join("new_boot.img");

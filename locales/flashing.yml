@@ -6,8 +6,8 @@ flashing.settings.enabled:
   zh-CN: 启用AW固件烧录
   en: Enable AW firmware flashing
 flashing.settings.description:
-  zh-CN: 在标题栏显示 AW 固件烧录入口。选择 IMG 后可离线检查、对比和解包，检测到 FEL/FES 设备时自动烧录。
-  en: Show AW firmware flashing in the title bar. Inspect, compare and extract IMG files offline, or flash automatically when a FEL/FES device is detected.
+  zh-CN: 在标题栏显示 AW 固件烧录入口。选择 IMG 后可离线检查、对比和解包，确认设备处于 FEL 模式后可自动烧录。
+  en: Show AW firmware flashing in the title bar. Inspect, compare and extract IMG files offline, or flash automatically after confirming FEL mode.
 flashing.settings.recent_limit:
   zh-CN: 最近固件保留条数
   en: Recent firmware limit
@@ -42,8 +42,8 @@ flashing.native.running:
   zh-CN: 处理中，详情见日志…
   en: Working… See the log for details.
 flashing.native.ready:
-  zh-CN: 选择 IMG 只会读取固件；固件就绪并检测到 FEL/FES 设备后自动烧录。
-  en: Choosing an IMG only reads it. Once the firmware is ready, a connected FEL/FES device is flashed automatically.
+  zh-CN: 选择 IMG 后读取固件。自动烧录只从 FEL 模式开始，已处于 FES 模式的设备可手动烧录。
+  en: Select an IMG to load the firmware. Auto flash starts only in FEL mode. Devices already in FES mode can be flashed manually.
 flashing.native.selection:
   zh-CN: 请至少勾选一个分区，检测到设备后会自动烧录。
   en: Select at least one partition. Flashing starts automatically when a device is detected.
@@ -54,8 +54,11 @@ flashing.native.checking_device:
   zh-CN: 正在确认 USB 设备的启动模式…
   en: Checking the USB device’s boot mode…
 flashing.native.review:
-  zh-CN: 检测到 FEL/FES 设备，即将自动烧录。
-  en: FEL/FES device detected. Flashing will start automatically.
+  zh-CN: 已确认 FEL 模式，即将自动烧录。
+  en: FEL mode confirmed. Flashing will start automatically.
+flashing.native.fes_detected:
+  zh-CN: 检测到 FES 模式，请点击「开始烧录」
+  en: FES mode detected. Click Start flash.
 flashing.native.devices:
   zh-CN: 已检测到 %{count} 台 FEL/FES 设备
   en: "%{count} FEL/FES device(s) detected"
@@ -390,8 +393,14 @@ flashing.options.auto_flash:
   zh-CN: 自动烧录
   en: Auto flash
 flashing.options.auto_flash_tooltip:
-  zh-CN: 选择固件后，检测到 FEL/FES 设备时自动开始烧录
-  en: Flash the selected firmware automatically when a FEL/FES device is detected
+  zh-CN: 确认设备处于 FEL 模式后自动烧录。已处于 FES 模式的设备需要手动开始。
+  en: Start automatically after confirming FEL mode. Start manually for devices already in FES mode.
+flashing.options.fast_detection:
+  zh-CN: 快速检测
+  en: Fast detection
+flashing.options.fast_detection_tooltip:
+  zh-CN: 默认等待 120 毫秒再查询 FEL/FES 模式。关闭后普通接入等待 3.5 秒。下次打开时保留选择。
+  en: Wait 120 ms before checking for FEL/FES by default. Turn off to wait 3.5 seconds on normal connections. Your choice is saved.
 flashing.options.verify:
   zh-CN: 写后校验
   en: Verify writes
@@ -462,17 +471,68 @@ flashing.native.convert_menu:
   zh-CN: 转为烧录器镜像
   en: Convert to raw image
 flashing.native.convert.emmc:
-  zh-CN: eMMC / SD / SD NAND 镜像…
-  en: eMMC / SD / SD NAND image…
+  zh-CN: eMMC 镜像…
+  en: eMMC image…
+flashing.native.convert.sdcard:
+  zh-CN: SD 卡镜像…
+  en: SD card image…
+flashing.native.convert.sdnand:
+  zh-CN: SD NAND 镜像…
+  en: SD NAND image…
 flashing.native.convert.ufs:
   zh-CN: UFS 镜像…
   en: UFS image…
+flashing.native.convert.spinor_auto:
+  zh-CN: SPI NOR 镜像（自动容量）…
+  en: SPI NOR image (automatic size)…
 flashing.native.convert.spinor16:
   zh-CN: SPI NOR 镜像 (16 MB)…
   en: SPI NOR image (16 MB)…
 flashing.native.convert.spinor32:
   zh-CN: SPI NOR 镜像 (32 MB)…
   en: SPI NOR image (32 MB)…
+flashing.native.convert.dialog_title:
+  zh-CN: 转换固件镜像
+  en: Convert firmware image
+flashing.native.convert.target:
+  zh-CN: 存储目标
+  en: Storage target
+flashing.native.convert.target.emmc:
+  zh-CN: eMMC
+  en: eMMC
+flashing.native.convert.target.sdcard:
+  zh-CN: SD 卡
+  en: SD card
+flashing.native.convert.target.sdnand:
+  zh-CN: SD NAND
+  en: SD NAND
+flashing.native.convert.target.ufs:
+  zh-CN: UFS
+  en: UFS
+flashing.native.convert.target.spinor_auto:
+  zh-CN: SPI NOR（自动容量）
+  en: SPI NOR (automatic size)
+flashing.native.convert.target.spinor16:
+  zh-CN: SPI NOR (16 MB)
+  en: SPI NOR (16 MB)
+flashing.native.convert.target.spinor32:
+  zh-CN: SPI NOR (32 MB)
+  en: SPI NOR (32 MB)
+flashing.native.convert.size:
+  zh-CN: 镜像大小（可选）
+  en: Image size (optional)
+flashing.native.convert.size_placeholder:
+  zh-CN: 自动（最小可用大小）
+  en: Automatic (smallest usable size)
+flashing.native.convert.size_hint:
+  zh-CN: 支持 B、KB、MB、GB，可写 8GB 或 512MB。留空时按固件自动计算容量；显式指定时不能小于固件所需空间。
+  en: Supports B, KB, MB, and GB, such as 8GB or 512MB. Leave empty to size from the firmware; an explicit size cannot be smaller than required.
+flashing.native.convert.size_invalid:
+  zh-CN: 镜像大小无效。请输入例如 8GB 或 512MB，或留空使用自动大小。
+  en: Invalid image size. Enter a value such as 8GB or 512MB, or leave it empty for automatic sizing.
+flashing.native.convert.commit:
+  zh-CN: 选择输出文件…
+  en: Choose output file…
 flashing.native.extract_partition_menu:
   zh-CN: 提取单个分区
   en: Extract single partition
@@ -740,6 +800,9 @@ flashing.log.adb_reboot:
 flashing.log.adb_checking:
   zh-CN: 正在检查 USB ADB 设备并请求重启到 efex…
   en: Checking for a USB ADB device and requesting a reboot to efex…
+flashing.log.fast_detection:
+  zh-CN: 已开启快速检测。新接入的设备等待 120 毫秒后开始查询 FEL/FES 模式，已接入的设备保持原等待时间。
+  en: Fast detection enabled. New connections are probed for FEL/FES after 120 ms. Existing connections keep their original wait.
 flashing.log.adb_no_device:
   zh-CN: 未发现已授权的 USB ADB 设备；请按开发板 FEL 键。
   en: No authorized USB ADB device was found. Press the board's FEL key.

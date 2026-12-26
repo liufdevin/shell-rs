@@ -14,6 +14,8 @@ use crate::image::{
 };
 use crate::sparse;
 
+mod convert;
+
 pub const CRC_VALID_FLAG: u32 = 0x6a61_7603;
 const FES_UP: u32 = 0x0207;
 const FES_QUERY_STORAGE: u32 = 0x0209;
@@ -70,6 +72,29 @@ pub enum Mode {
     EraseLogical,
     EraseAll,
     Selected(Vec<String>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceMode {
+    Fel,
+    Fes,
+}
+
+impl DeviceMode {
+    pub(crate) fn from_code(code: u32) -> Option<Self> {
+        match code {
+            1 => Some(Self::Fel),
+            2 => Some(Self::Fes),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProbeTarget {
+    pub port: Port,
+    pub instance: String,
+    pub mode: DeviceMode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +196,12 @@ pub struct VerifyResp {
 }
 
 pub(crate) trait Wire {
+    fn is_image(&self) -> bool {
+        false
+    }
+    fn device_mode(&self) -> Option<DeviceMode> {
+        None
+    }
     fn port(&self) -> &Port;
     fn mode(&mut self) -> Result<u32, String>;
     fn fel_soc_id(&self) -> Option<u16>;
@@ -230,11 +261,54 @@ pub fn run_many(
     #[cfg(windows)]
     {
         let cancel_open = cancel.clone();
-        run_many_with(
+        run_many_with_policy(
             ports,
             firmware,
             options,
             cancel,
+            false,
+            move |port| {
+                Ok(Box::new(crate::usb::UsbWire::open(
+                    port,
+                    cancel_open.clone(),
+                )?))
+            },
+            emit,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (firmware, options, cancel, emit);
+        ports
+            .into_iter()
+            .map(|port| {
+                (
+                    port,
+                    Err("native AW flashing is available on Windows only".into()),
+                )
+            })
+            .collect()
+    }
+}
+
+/// Start an automatic batch only when the USB device still identifies as FEL.
+/// A manual batch may start from FES and may transition to FES while writing.
+pub fn run_many_requiring_fel(
+    ports: Vec<Port>,
+    firmware: &Firmware,
+    options: &Options,
+    cancel: &Arc<AtomicBool>,
+    emit: &mut dyn FnMut(Port, Event),
+) -> Vec<(Port, Result<(), String>)> {
+    #[cfg(windows)]
+    {
+        let cancel_open = cancel.clone();
+        run_many_with_policy(
+            ports,
+            firmware,
+            options,
+            cancel,
+            true,
             move |port| {
                 Ok(Box::new(crate::usb::UsbWire::open(
                     port,
@@ -378,11 +452,27 @@ where
     results
 }
 
+#[cfg(test)]
 pub(crate) fn run_many_with<F>(
     ports: Vec<Port>,
     firmware: &Firmware,
     options: &Options,
     cancel: &AtomicBool,
+    open: F,
+    emit: &mut dyn FnMut(Port, Event),
+) -> Vec<(Port, Result<(), String>)>
+where
+    F: Fn(Port) -> Result<Box<dyn Wire>, String> + Sync,
+{
+    run_many_with_policy(ports, firmware, options, cancel, false, open, emit)
+}
+
+fn run_many_with_policy<F>(
+    ports: Vec<Port>,
+    firmware: &Firmware,
+    options: &Options,
+    cancel: &AtomicBool,
+    require_fel: bool,
     open: F,
     emit: &mut dyn FnMut(Port, Event),
 ) -> Vec<(Port, Result<(), String>)>
@@ -415,6 +505,11 @@ where
                             .and_then(|mut wire| {
                                 if wire.port() != &port {
                                     return Err("USB target changed".into());
+                                }
+                                if require_fel && wire.device_mode() != Some(DeviceMode::Fel) {
+                                    return Err(
+                                        "automatic flashing requires a device in FEL mode".into()
+                                    );
                                 }
                                 run_with_wire(
                                     wire.as_mut(),
@@ -552,7 +647,14 @@ pub(crate) fn run_with_wire(
         ));
     }
     let boot_images = if write_boot {
-        load_boot_images_filtered(firmware, storage, secure, write_boot0, write_boot1)?
+        load_boot_images_filtered(
+            firmware,
+            storage,
+            secure,
+            write_boot0,
+            write_boot1,
+            wire.is_image(),
+        )?
     } else {
         Vec::new()
     };
@@ -1586,7 +1688,7 @@ fn load_boot_images(
     storage: u32,
     secure: u32,
 ) -> Result<Vec<(u32, Vec<u8>)>, String> {
-    load_boot_images_filtered(firmware, storage, secure, true, true)
+    load_boot_images_filtered(firmware, storage, secure, true, true, false)
 }
 
 fn load_boot_images_filtered(
@@ -1595,6 +1697,7 @@ fn load_boot_images_filtered(
     secure: u32,
     include_boot0: bool,
     include_boot1: bool,
+    image: bool,
 ) -> Result<Vec<(u32, Vec<u8>)>, String> {
     let preboot_subtype = match secure {
         BOOT_MODE_NORMAL | BOOT_MODE_PKG => Some("1234567890PREB_0"),
@@ -1627,13 +1730,20 @@ fn load_boot_images_filtered(
         (primary, ("12345678", "1234567890BOOT_0"))
     };
 
+    let image_entry = |names: &[&str]| {
+        if image {
+            names.iter().find_map(|name| firmware.entry(name))
+        } else {
+            None
+        }
+    };
     let mut images = Vec::new();
     if include_boot1 {
         if let Some(subtype) = preboot_subtype
             && let Some(entry) = firmware.find_subtype(subtype)
         {
             let data = firmware.read_entry(entry)?;
-            if data.is_empty() || entry.encrypted {
+            if data.is_empty() || (entry.encrypted && !image) {
                 return Err(format!("invalid boot component: {subtype}"));
             }
             images.push((TAG_PREBOOT, data));
@@ -1642,9 +1752,20 @@ fn load_boot_images_filtered(
         let boot1_entry = firmware
             .entry_by_subtype(boot1.0, boot1.1)
             .or_else(|| firmware.find_subtype(boot1.1))
+            .or_else(|| {
+                image_entry(match secure {
+                    BOOT_MODE_TOC => &["toc1.fex"],
+                    BOOT_MODE_PKG if storage == STORAGE_SPINOR => &["boot_package_nor.fex"],
+                    BOOT_MODE_PKG => &["boot_package.fex"],
+                    _ if storage == STORAGE_SPINOR => {
+                        &["u-boot_spinor.fex", "u-boot.fex", "uboot.fex"]
+                    }
+                    _ => &["u-boot.fex", "uboot.fex"],
+                })
+            })
             .ok_or_else(|| format!("missing boot component: {}/{}", boot1.0, boot1.1))?;
         let boot1_data = firmware.read_entry(boot1_entry)?;
-        if boot1_data.is_empty() || boot1_entry.encrypted {
+        if boot1_data.is_empty() || (boot1_entry.encrypted && !image) {
             return Err(format!("invalid boot component: {}", boot1.1));
         }
         images.push((TAG_BOOT1, boot1_data));
@@ -1654,8 +1775,23 @@ fn load_boot_images_filtered(
         let boot0_entry = firmware
             .entry_by_subtype(boot0_primary.0, boot0_primary.1)
             .or_else(|| firmware.find_subtype(boot0_primary.1))
-            .or_else(|| firmware.entry_by_subtype(boot0_fallback.0, boot0_fallback.1))
-            .or_else(|| firmware.find_subtype(boot0_fallback.1))
+            .or_else(|| {
+                image_entry(match (secure, storage) {
+                    (BOOT_MODE_TOC, STORAGE_SPINOR) => &["toc0_spinor.fex", "toc0.fex"],
+                    (BOOT_MODE_TOC, STORAGE_SDCARD) => &["toc0_sdcard.fex", "toc0.fex"],
+                    (BOOT_MODE_TOC, _) => &["toc0.fex"],
+                    (_, STORAGE_SPINOR) => &["boot0_spinor.fex"],
+                    _ => &["boot0_sdcard.fex"],
+                })
+            })
+            .or_else(|| {
+                if image && storage == STORAGE_SPINOR && secure != BOOT_MODE_TOC {
+                    return None;
+                }
+                firmware
+                    .entry_by_subtype(boot0_fallback.0, boot0_fallback.1)
+                    .or_else(|| firmware.find_subtype(boot0_fallback.1))
+            })
             .ok_or_else(|| {
                 format!(
                     "missing boot component: {}/{}",
@@ -1663,7 +1799,7 @@ fn load_boot_images_filtered(
                 )
             })?;
         let boot0_data = firmware.read_entry(boot0_entry)?;
-        if boot0_data.is_empty() || boot0_entry.encrypted {
+        if boot0_data.is_empty() || (boot0_entry.encrypted && !image) {
             return Err(format!("invalid boot component: {}", boot0_primary.1));
         }
         images.push((TAG_BOOT0, boot0_data));
@@ -1833,6 +1969,9 @@ mod tests {
     }
 
     impl Wire for Mock {
+        fn device_mode(&self) -> Option<DeviceMode> {
+            DeviceMode::from_code(self.mode)
+        }
         fn port(&self) -> &Port {
             &self.port
         }
@@ -2369,6 +2508,63 @@ mod tests {
             );
             assert!(result.is_err());
             assert!(device.written.lock().unwrap().is_empty());
+        }
+    }
+
+    #[test]
+    fn automatic_batch_accepts_only_a_fresh_fel_connection() {
+        let (_file, fw) = firmware_file();
+        for (mode, requires_fel) in [(2, false), (1, true)] {
+            let port = mock(false).port;
+            let written = Arc::new(Mutex::new(Vec::new()));
+            let open_written = written.clone();
+            let mut events = Vec::new();
+            let results = run_many_with_policy(
+                vec![port.clone()],
+                &fw,
+                &Options {
+                    mode: Mode::Selected(vec!["boot".into()]),
+                    ..Options::default()
+                },
+                &AtomicBool::new(false),
+                true,
+                move |port| {
+                    let mut target = mock(false);
+                    target.mode = mode;
+                    target.port = port;
+                    target.written = open_written.clone();
+                    Ok(Box::new(target))
+                },
+                &mut |_, event| events.push(event),
+            );
+            let (returned, result) = results.into_iter().next().unwrap();
+            assert_eq!(returned, port);
+            if !requires_fel {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .contains("requires a device in FEL mode")
+                );
+                assert!(written.lock().unwrap().is_empty());
+                assert!(
+                    events
+                        .iter()
+                        .all(|event| matches!(event, Event::Error(_) | Event::Finished(false))),
+                    "FES must be rejected before any stage: {events:?}"
+                );
+            } else {
+                assert!(
+                    result
+                        .as_ref()
+                        .is_err_and(|error| !error.contains("requires a device in FEL mode"))
+                );
+                assert!(
+                    events
+                        .iter()
+                        .any(|event| matches!(event, Event::Stage(Stage::Detect))),
+                    "FEL should enter the flashing engine: {events:?}"
+                );
+            }
         }
     }
 

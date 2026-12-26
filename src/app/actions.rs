@@ -98,6 +98,7 @@ gpui_kit::actions!(
         /// Clear the active terminal's screen and scrollback, keeping the
         /// prompt line.
         ClearTerminal,
+        ToggleWideTerminal,
         /// A page up the active terminal's scrollback, or the key for the
         /// program in a full-screen one.
         ScrollTerminalPageUp,
@@ -547,6 +548,7 @@ id_actions! {
     ReturnDetachedTab(CenterTab);
     CloseDetachedTab(CenterTab);
     ToggleTerminalFindOption(TerminalFindOption);
+    ScrollTerminalColumns(i32);
     /// Ask for confirmation, then delete a snippet.
     DeleteSnippet(SnippetId);
     /// Send a snippet where 撰写窗格 sends: the terminal in front, or every

@@ -16,7 +16,8 @@ pub fn scan_targets() -> Result<Vec<(Port, String)>, String> {
 }
 
 pub use flash::{
-    Event, Mode, Options, Port, PostAction, RawOptions, Stage, run, run_many, run_raw_many, scan,
+    DeviceMode, Event, Mode, Options, Port, PostAction, ProbeTarget, RawOptions, Stage, run,
+    run_many, run_many_requiring_fel, run_raw_many, scan,
 };
 pub use image::{
     BootComponent, ConvertSummary, ConvertTarget, Entry, Firmware, FirmwareIndex, FirmwareSnapshot,
