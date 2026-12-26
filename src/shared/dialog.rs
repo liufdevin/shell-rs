@@ -16,8 +16,11 @@ use crate::i18n::t;
 /// A form dialog's footer: 取消, and the button that commits the form.
 pub fn commit_footer(id: &'static str, label: impl Into<SharedString>) -> DialogFooter {
     DialogFooter::new()
-        .child(DialogClose::new().trigger(|button| button.label(t!("common.cancel"))))
-        .child(DialogAction::new().child(Button::new(id).primary().label(label)))
+        .child(
+            DialogClose::new()
+                .trigger(|button| button.outline().h_9().px_4().label(t!("common.cancel"))),
+        )
+        .child(DialogAction::new().child(Button::new(id).primary().h_9().px_5().label(label)))
 }
 
 /// Marks the notification a form's error is shown in, so a newer error

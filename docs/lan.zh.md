@@ -170,7 +170,7 @@ shelllf-cli lan exec 'SHA256:对方设备指纹' '共享主机ID' 'uname -a' --j
 
 ### 从无桌面服务器调试电脑上的串口标签
 
-服务器可用运行 Codex 的普通用户一条命令安装：`bash shelllf-cli-0.1.22-linux-x86_64.run`。安装包包含无界面 CLI 和服务器专用技能，不需要 sudo 或 Rust；重启终端和 Codex 后使用。安装目录、源码构建方式和完整说明见 [Ubuntu 服务器安装包](../crates/shellrs-cli/README.zh.md)。也可单独安装新版 `shelllf-cli`，把 [服务器技能文件](../crates/shellrs-cli/SKILL.md) 放入 `~/.codex/skills/shelllf-cli/SKILL.md`。电脑运行新版 ShellLF，并在设置中开启局域网协作。`lan debug` 直接使用现有加密配对协议，服务器端只运行 CLI。其配对身份单独保存在服务器的应用数据目录 `lan-cli/` 中。
+服务器可用运行 Codex 的普通用户一条命令安装：`bash shelllf-cli-0.1.26-linux-x86_64.run`。安装包包含无界面 CLI 和服务器专用技能，不需要 sudo 或 Rust；重启终端和 Codex 后使用。安装目录、源码构建方式和完整说明见 [Ubuntu 服务器安装包](../crates/shellrs-cli/README.zh.md)。也可单独安装新版 `shelllf-cli`，把 [服务器技能文件](../crates/shellrs-cli/SKILL.md) 放入 `~/.codex/skills/shelllf-cli/SKILL.md`。电脑运行新版 ShellLF，并在设置中开启局域网协作。`lan debug` 直接使用现有加密配对协议，服务器端只运行 CLI。其配对身份单独保存在服务器的应用数据目录 `lan-cli/` 中。
 
 ```sh
 shelllf-cli lan debug inspect 192.168.1.20

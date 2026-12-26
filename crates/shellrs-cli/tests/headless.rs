@@ -53,3 +53,26 @@ fn oversized_stdin_is_rejected_before_pairing_or_identity_creation() {
     assert!(String::from_utf8_lossy(&result.stderr).contains("invalid_serial_debug_command"));
     assert!(!directory.path().join("lan-cli").exists());
 }
+
+#[test]
+fn top_level_shortcuts_and_status_work_without_a_desktop() {
+    let directory = tempfile::tempdir().unwrap();
+    let status = cli(directory.path()).args(["status"]).output().unwrap();
+    assert!(
+        status.status.success(),
+        "{}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&status.stdout).unwrap();
+    assert_eq!(parsed["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(parsed["peers"], serde_json::json!([]));
+
+    let raw_status = cli(directory.path())
+        .args(["status", "--raw"])
+        .output()
+        .unwrap();
+    assert!(raw_status.status.success());
+    let text = String::from_utf8(raw_status.stdout).unwrap();
+    assert!(text.contains("ShellLF CLI"));
+    assert!(text.contains("Paired computers: none"));
+}

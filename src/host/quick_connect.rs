@@ -17,6 +17,7 @@ use gpui_kit::component::{
     input::{Enter, IndentInline, SelectAll},
     kbd::Kbd,
     list::{List, ListDelegate, ListItem, ListState},
+    tag::Tag,
     v_flex,
 };
 use gpui_kit::*;
@@ -28,7 +29,7 @@ use crate::i18n::t;
 use crate::settings::HostMenuSort;
 use crate::shared::HostMark;
 
-use super::{HostId, HostOs, HostStore, ProtocolKind};
+use super::{HostId, HostOs, HostStore, KindLabel as _, ProtocolKind};
 
 /// Whether several hosts can be chosen (Tab, ⌘A, ⌘-click) and connected to
 /// together (⇧↵), with the keys in the footer. Off for now (the user's
@@ -51,6 +52,7 @@ pub struct QuickHost {
     pub icon: Option<SharedString>,
     pub os: Option<HostOs>,
     pub protocol: ProtocolKind,
+    pub connected: bool,
 }
 
 impl QuickHost {
@@ -96,6 +98,7 @@ pub fn quick_hosts(store: &HostStore) -> Vec<QuickHost> {
         icon: host.icon.clone(),
         os: host.os,
         protocol: host.kind(),
+        connected: false,
     };
     let mut hosts: Vec<QuickHost> = store
         .recent_hosts()
@@ -298,7 +301,8 @@ impl ListDelegate for QuickConnectList {
         let muted = cx.theme().muted_foreground;
         Some(
             ListItem::new(("quick-connect-row", host.id.0))
-                .py_1p5()
+                .px_2p5()
+                .py_2()
                 .rounded(cx.theme().radius)
                 .when(MULTIPLE, |item| {
                     item.check_icon(IconName::Check).confirmed(chosen)
@@ -309,6 +313,8 @@ impl ListDelegate for QuickConnectList {
                         .test_support()
                         .aria_label(SharedString::from(format!("{} · {detail}", host.name)))
                         .aria_selected(chosen)
+                        .w_full()
+                        .items_center()
                         .gap_3()
                         .child(
                             HostMark::new(
@@ -319,13 +325,40 @@ impl ListDelegate for QuickConnectList {
                             )
                             .icon(host.icon.clone())
                             .protocol(host.protocol)
-                            .without_tooltip()
-                            .small(),
+                            .without_tooltip(),
                         )
                         .child(
                             v_flex()
+                                .flex_1()
                                 .min_w_0()
-                                .child(div().truncate().child(host.name.clone()))
+                                .gap_0p5()
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .child(
+                                            div()
+                                                .text_base()
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .truncate()
+                                                .child(host.name.clone()),
+                                        )
+                                        .child(
+                                            Tag::secondary()
+                                                .rounded_full()
+                                                .xsmall()
+                                                .child(host.protocol.label()),
+                                        )
+                                        .when(host.connected, |row| {
+                                            row.child(
+                                                div()
+                                                    .size_2()
+                                                    .flex_shrink_0()
+                                                    .rounded_full()
+                                                    .bg(cx.theme().success),
+                                            )
+                                        }),
+                                )
                                 .child(div().text_sm().text_color(muted).truncate().child(detail)),
                         ),
                 ),
@@ -387,11 +420,15 @@ fn key_hint(keys: &str, label: SharedString) -> impl IntoElement {
 /// focus handle.
 pub fn open_quick_connect_dialog(
     store: Entity<HostStore>,
+    connected: &HashSet<HostId>,
     dispatch: FocusHandle,
     window: &mut Window,
     cx: &mut App,
 ) {
-    let hosts = quick_hosts(store.read(cx));
+    let mut hosts = quick_hosts(store.read(cx));
+    for host in &mut hosts {
+        host.connected = connected.contains(&host.id);
+    }
     // Nothing is highlighted until there is something to go by (the user's
     // call: a host picked in advance read as chosen for them). Searching
     // highlights the first match, as `List` does, and ↓ the first host.
@@ -405,20 +442,30 @@ pub fn open_quick_connect_dialog(
     };
     window.open_dialog(cx, {
         let list = list.clone();
-        move |dialog, _, cx| {
+        move |dialog, window, cx| {
             let theme = cx.theme();
+            let max_w = (window.viewport_size().width - rems(2.).to_pixels(window.rem_size()))
+                .max(px(360.));
+            let width = rems(38.).to_pixels(window.rem_size()).min(max_w);
             dialog
-                .title(t!("host.quick_connect.title"))
+                .title(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(t!("host.quick_connect.title")),
+                )
+                .w(width)
+                .max_w(max_w)
                 .overlay_closable(false)
                 .child(
                     div()
                         .id("quick-connect")
                         .test_support()
                         .w_full()
-                        .h(rems(26.))
+                        .h(rems(28.))
                         .border_1()
                         .border_color(theme.border)
-                        .rounded(theme.radius)
+                        .rounded(theme.radius_lg)
                         .overflow_hidden()
                         // The search box's own Tab, ⌘A and ⇧↵, taken on the
                         // way to it.
@@ -461,6 +508,18 @@ pub fn open_quick_connect_dialog(
                             List::new(&list).search_placeholder(t!("host.quick_connect.search")),
                         ),
                 )
+                .when(!MULTIPLE, |dialog| {
+                    dialog.footer(
+                        DialogFooter::new()
+                            .w_full()
+                            .justify_end()
+                            .gap_4()
+                            .text_sm()
+                            .text_color(theme.muted_foreground)
+                            .child(key_hint("enter", t!("host.menu.connect")))
+                            .child(key_hint("escape", t!("common.cancel"))),
+                    )
+                })
                 .when(MULTIPLE, |dialog| {
                     dialog.footer(
                         DialogFooter::new()
@@ -550,6 +609,7 @@ mod tests {
             icon: None,
             os: None,
             protocol: crate::host::ProtocolKind::Ssh,
+            connected: false,
         }
     }
 

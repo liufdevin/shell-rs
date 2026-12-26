@@ -1047,51 +1047,140 @@ impl ToolSidebar {
                     .map(|(_, _, status)| status.clone())
             })
             .unwrap_or_else(|| t!("serial.files.description"));
+        let theme = cx.theme();
+        let muted = theme.muted_foreground;
         v_flex()
             .id("serial-files")
             .test_support()
             .p_3()
             .gap_3()
-            .child(div().text_sm().child(status))
+            .child(
+                v_flex()
+                    .w_full()
+                    .p_3()
+                    .gap_3()
+                    .rounded(theme.radius_lg)
+                    .border_1()
+                    .border_color(theme.border)
+                    .bg(theme.group_box)
+                    .child(
+                        h_flex()
+                            .items_start()
+                            .gap_2()
+                            .child(
+                                Icon::new(CatalogIcon::FolderTree)
+                                    .small()
+                                    .mt_0p5()
+                                    .flex_shrink_0()
+                                    .text_color(muted),
+                            )
+                            .child(div().flex_1().min_w_0().text_sm().child(status)),
+                    )
+                    .when_some(terminal, |view, id| {
+                        let dispatch = self.dispatch.clone();
+                        let adb = self.dispatch.clone();
+                        view.child(
+                            v_flex()
+                                .w_full()
+                                .gap_2()
+                                .child(
+                                    Button::new("serial-files-auto")
+                                        .primary()
+                                        .h_8()
+                                        .w_full()
+                                        .icon(CatalogIcon::RefreshCw)
+                                        .label(t!("serial.files.auto"))
+                                        .on_click(move |_, window, cx| {
+                                            dispatch.dispatch_action(
+                                                &AutoSerialFiles(id),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new("serial-files-adb")
+                                        .outline()
+                                        .h_8()
+                                        .w_full()
+                                        .icon(CatalogIcon::Smartphone)
+                                        .label(t!("adb.choose"))
+                                        .on_click(move |_, window, cx| {
+                                            adb.dispatch_action(
+                                                &crate::app::ChooseAdbDevice(id),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                        )
+                    }),
+            )
             .when_some(terminal, |view, id| {
-                let dispatch = self.dispatch.clone();
                 let upload = self.dispatch.clone();
                 let download = self.dispatch.clone();
-                let adb = self.dispatch.clone();
                 view.child(
-                    Button::new("serial-files-auto")
-                        .small()
-                        .label(t!("serial.files.auto"))
-                        .on_click(move |_, window, cx| {
-                            dispatch.dispatch_action(&AutoSerialFiles(id), window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("serial-files-adb")
-                        .small()
-                        .label(t!("adb.choose"))
-                        .on_click(move |_, window, cx| {
-                            adb.dispatch_action(&crate::app::ChooseAdbDevice(id), window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("serial-files-upload")
-                        .small()
-                        .label(t!("serial.files.upload"))
-                        .on_click(move |_, window, cx| {
-                            upload.dispatch_action(&UploadSerialFile(id), window, cx)
-                        }),
-                )
-                .child(
-                    Button::new("serial-files-download")
-                        .small()
-                        .label(t!("serial.files.download"))
-                        .on_click(move |_, window, cx| {
-                            download.dispatch_action(&DownloadSerialFile(id), window, cx)
-                        }),
+                    v_flex()
+                        .w_full()
+                        .p_3()
+                        .gap_2p5()
+                        .rounded(theme.radius_lg)
+                        .border_1()
+                        .border_color(theme.border)
+                        .bg(theme.group_box)
+                        .child(
+                            div()
+                                .w_full()
+                                .grid()
+                                .grid_cols(2)
+                                .gap_2()
+                                .child(
+                                    Button::new("serial-files-upload")
+                                        .outline()
+                                        .h_8()
+                                        .w_full()
+                                        .icon(CatalogIcon::Upload)
+                                        .label(t!("serial.files.upload"))
+                                        .on_click(move |_, window, cx| {
+                                            upload.dispatch_action(
+                                                &UploadSerialFile(id),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                )
+                                .child(
+                                    Button::new("serial-files-download")
+                                        .outline()
+                                        .h_8()
+                                        .w_full()
+                                        .icon(CatalogIcon::Download)
+                                        .label(t!("serial.files.download"))
+                                        .on_click(move |_, window, cx| {
+                                            download.dispatch_action(
+                                                &DownloadSerialFile(id),
+                                                window,
+                                                cx,
+                                            )
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(muted)
+                                .child(t!("serial.files.requirements")),
+                        ),
                 )
             })
-            .child(div().text_xs().child(t!("serial.files.requirements")))
+            .when(terminal.is_none(), |view| {
+                view.child(
+                    div()
+                        .text_sm()
+                        .text_color(muted)
+                        .child(t!("serial.files.requirements")),
+                )
+            })
     }
 }
 
@@ -1109,24 +1198,37 @@ pub fn render_tool_switch(
     target: &FocusHandle,
     cx: &App,
 ) -> impl IntoElement {
+    let theme = cx.theme();
     v_flex()
         .id("tool-switch")
         .test_support()
         .flex_shrink_0()
+        .items_center()
         .h_full()
-        .p_1()
-        .gap_1()
-        .bg(cx.theme().sidebar)
+        .px_1p5()
+        .py_2()
+        .gap_1p5()
+        .bg(theme.sidebar)
         .border_l_1()
-        .border_color(cx.theme().sidebar_border)
+        .border_color(theme.sidebar_border)
         .children(offered.iter().map(|&tool| {
             let target = target.clone();
+            let active = showing == Some(tool);
             Button::new(tool.button_id())
                 .ghost()
+                .size_8()
+                .rounded(theme.radius)
                 .icon(tool.icon())
-                .selected(showing == Some(tool))
+                .selected(active)
                 // A switch: assistive technology hears it as pressed.
-                .toggled(showing == Some(tool))
+                .toggled(active)
+                .when(active, |button| {
+                    button
+                        .bg(theme.primary.opacity(0.14))
+                        .text_color(theme.primary)
+                        .border_1()
+                        .border_color(theme.primary.opacity(0.35))
+                })
                 .tooltip(tool.label())
                 // Toward the window, not off its edge.
                 .tooltip_placement(Placement::Left)

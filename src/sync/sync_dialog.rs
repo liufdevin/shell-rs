@@ -6,7 +6,7 @@
 //! over it when not.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
@@ -237,7 +237,8 @@ impl Render for PasswordForm {
         let input = |state: &Entity<InputState>, id: &'static str| {
             Input::new(state)
                 .id(id)
-                .small()
+                .h_9()
+                .text_base()
                 .mask_toggle()
                 .content_type(InputContentType::Password)
                 .disabled(self.working)
@@ -257,6 +258,7 @@ impl Render for PasswordForm {
             )
             .child(
                 Form::new()
+                    .label_text_size(rems(0.9375))
                     .child(
                         Field::new()
                             .label(password_label)
@@ -276,7 +278,7 @@ impl Render for PasswordForm {
                 view.child(
                     Button::new("sync-generate-password")
                         .outline()
-                        .small()
+                        .h_9()
                         .label(t!("sync.dialog.generate"))
                         .disabled(self.working)
                         .on_click(cx.listener(|this, _, window, cx| this.generate(window, cx))),
@@ -314,9 +316,15 @@ pub fn open_password_dialog(
     let form = cx.new(|cx| PasswordForm::new(service, dialog, login, window, cx));
     window.open_dialog(cx, {
         let form = form.clone();
-        move |dialog, _, _| {
+        move |dialog, window, _| {
             dialog
-                .title(title.clone())
+                .title(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone()),
+                )
+                .w(rems(34.).to_pixels(window.rem_size()))
                 // Closed by its buttons or Escape, not by a click beside it.
                 .overlay_closable(false)
                 .child(form.clone())
@@ -381,7 +389,6 @@ impl Render for TurnOffForm {
                 Checkbox::new("sync-delete-own-file")
                     .label(t!("sync.turn_off.delete_file"))
                     .checked(self.delete_file)
-                    .small()
                     .disabled(self.working)
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.delete_file = *checked;

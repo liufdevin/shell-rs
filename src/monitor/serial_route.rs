@@ -239,78 +239,105 @@ impl SerialServices {
                                 }
                             }
                         }
+                        let can_fallback_serial = !independent_only
+                            && settings.channel == MonitorChannel::Auto
+                            && raw.is_some();
+                        let mut just_fetched_identity = None;
+                        let mut discovery_retry_at = None;
                         if link.is_none()
                             && recovery.is_none()
                             && retry.is_due()
                             && settings.channel != MonitorChannel::Serial
                         {
-                            *status.lock().unwrap_or_else(|error| error.into_inner()) =
-                                RouteStatus {
-                                    label: t!("monitor.route.detecting").to_string(),
-                                    adb: None,
-                                    ssh: None,
-                                    retry: None,
-                                };
+                            if !can_fallback_serial
+                                || status
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .label
+                                    != t!("monitor.route.serial").as_ref()
+                            {
+                                *status.lock().unwrap_or_else(|error| error.into_inner()) =
+                                    RouteStatus {
+                                        label: t!("monitor.route.detecting").to_string(),
+                                        adb: None,
+                                        ssh: None,
+                                        retry: None,
+                                    };
+                            }
+                            let mut serial_identity_paused = false;
                             if raw.is_some() {
-                                let fresh = raw_command(
+                                match raw_command(
                                     raw.as_ref(),
                                     crate::serial::files::NETWORK_COMMAND,
                                     &cancel,
                                     true,
-                                )
-                                .ok();
-                                if fresh.is_some() {
-                                    *boot.lock().unwrap_or_else(|error| error.into_inner()) =
-                                        fresh.as_deref().and_then(|text| {
-                                            crate::adb::BoardIdentity::parse(text).boot_id
+                                ) {
+                                    Ok(fresh) => {
+                                        *boot.lock().unwrap_or_else(|error| error.into_inner()) =
+                                            crate::adb::BoardIdentity::parse(&fresh).boot_id;
+                                        just_fetched_identity = Some(fresh.clone());
+                                        identity = Some(fresh);
+                                    }
+                                    Err(error) if error == crate::terminal::MONITOR_PAUSED => {
+                                        serial_identity_paused = true;
+                                    }
+                                    Err(_) => {}
+                                }
+                            }
+                            let skip_blind_auto_probe = can_fallback_serial
+                                && serial_identity_paused
+                                && identity.is_none()
+                                && settings.ssh_host.is_empty()
+                                && settings.adb_serial.is_empty();
+                            if !skip_blind_auto_probe {
+                                match connector.connect(
+                                    identity.as_deref().unwrap_or(""),
+                                    &settings,
+                                    &candidates,
+                                    &cancel,
+                                ) {
+                                    Ok(Some(selected)) => {
+                                        *status.lock().unwrap_or_else(|error| error.into_inner()) =
+                                            RouteStatus {
+                                                label: selected.label(),
+                                                adb: selected.adb_connection(),
+                                                ssh: selected.ssh_login(),
+                                                retry: None,
+                                            };
+                                        link = Some(selected);
+                                        problem = None;
+                                        retry.reset();
+                                    }
+                                    Ok(None) => {
+                                        problem = Some(
+                                            match settings.channel {
+                                                MonitorChannel::Ssh => {
+                                                    t!("monitor.route.ssh_unavailable")
+                                                }
+                                                MonitorChannel::Adb => {
+                                                    t!("monitor.route.adb_unmatched")
+                                                }
+                                                _ => t!("monitor.route.not_selected"),
+                                            }
+                                            .to_string(),
+                                        )
+                                    }
+                                    Err(error) => problem = Some(error),
+                                }
+                                if link.is_none() {
+                                    let at = retry.failed();
+                                    discovery_retry_at = Some(at);
+                                    if !can_fallback_serial {
+                                        status
+                                            .lock()
+                                            .unwrap_or_else(|error| error.into_inner())
+                                            .retry = Some(PendingRetry {
+                                            at,
+                                            kind: "monitor.route.detection_failed",
+                                            detail: problem.clone().unwrap_or_default(),
                                         });
-                                    identity = fresh;
+                                    }
                                 }
-                            }
-                            match connector.connect(
-                                identity.as_deref().unwrap_or(""),
-                                &settings,
-                                &candidates,
-                                &cancel,
-                            ) {
-                                Ok(Some(selected)) => {
-                                    *status.lock().unwrap_or_else(|error| error.into_inner()) =
-                                        RouteStatus {
-                                            label: selected.label(),
-                                            adb: selected.adb_connection(),
-                                            ssh: selected.ssh_login(),
-                                            retry: None,
-                                        };
-                                    link = Some(selected);
-                                    problem = None;
-                                    retry.reset();
-                                }
-                                Ok(None) => {
-                                    problem = Some(
-                                        match settings.channel {
-                                            MonitorChannel::Ssh => {
-                                                t!("monitor.route.ssh_unavailable")
-                                            }
-                                            MonitorChannel::Adb => {
-                                                t!("monitor.route.adb_unmatched")
-                                            }
-                                            _ => t!("monitor.route.not_selected"),
-                                        }
-                                        .to_string(),
-                                    )
-                                }
-                                Err(error) => problem = Some(error),
-                            }
-                            if link.is_none() {
-                                let at = retry.failed();
-                                status
-                                    .lock()
-                                    .unwrap_or_else(|error| error.into_inner())
-                                    .retry = Some(PendingRetry {
-                                    at,
-                                    kind: "monitor.route.detection_failed",
-                                    detail: problem.clone().unwrap_or_default(),
-                                });
                             }
                         }
                         let result = if cancel.load(Ordering::Acquire) {
@@ -372,22 +399,28 @@ impl SerialServices {
                             Err(t!("monitor.route.adb_reconnecting").to_string())
                         } else if !independent_only
                             && (settings.channel == MonitorChannel::Serial
-                                || (settings.channel == MonitorChannel::Auto && identity.is_some()))
+                                || (settings.channel == MonitorChannel::Auto && raw.is_some()))
                         {
                             status
                                 .lock()
                                 .unwrap_or_else(|error| error.into_inner())
                                 .label = t!("monitor.route.serial").to_string();
-                            let result = raw_command(
-                                raw.as_ref(),
-                                serial_command.as_deref().unwrap_or(&command),
-                                &cancel,
-                                polling,
-                            );
+                            let result = if command == crate::serial::files::NETWORK_COMMAND
+                                && let Some(fresh) = just_fetched_identity.take()
+                            {
+                                Ok(fresh)
+                            } else {
+                                raw_command(
+                                    raw.as_ref(),
+                                    serial_command.as_deref().unwrap_or(&command),
+                                    &cancel,
+                                    polling,
+                                )
+                            };
                             // A usable serial fallback is not an offline error.
                             // Keep the discovery schedule for future reads, but
-                            // don't show a countdown on a successfully loaded
-                            // view that no longer needs to poll.
+                            // don't show a countdown banner while serial works or
+                            // is only momentarily paused for user input.
                             if result.is_ok()
                                 || matches!(&result, Err(error) if error == crate::terminal::MONITOR_PAUSED)
                             {
@@ -395,6 +428,15 @@ impl SerialServices {
                                     .lock()
                                     .unwrap_or_else(|error| error.into_inner())
                                     .retry = None;
+                            } else if let Some(at) = discovery_retry_at {
+                                status
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .retry = Some(PendingRetry {
+                                    at,
+                                    kind: "monitor.route.detection_failed",
+                                    detail: problem.clone().unwrap_or_default(),
+                                });
                             }
                             result
                         } else {

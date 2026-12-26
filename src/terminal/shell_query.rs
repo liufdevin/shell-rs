@@ -41,6 +41,7 @@ pub(crate) struct Shell {
     alternate_screen: bool,
     mode_tail: Vec<u8>,
     waiting: VecDeque<Waiting>,
+    pending_transfer: Option<Waiting>,
     hide_prompt: bool,
     suppress_until_prompt: bool,
     encoding: crate::host::TerminalEncoding,
@@ -63,6 +64,7 @@ impl Shell {
             alternate_screen: false,
             mode_tail: Vec::new(),
             waiting: VecDeque::new(),
+            pending_transfer: None,
             hide_prompt: false,
             suppress_until_prompt: false,
         }
@@ -220,30 +222,61 @@ impl Shell {
 
     pub(crate) fn transfer(&mut self, request: ExecRequest) -> Option<Vec<u8>> {
         self.cancel_waiting();
-        if !self.enabled
-            || self.busy()
-            || !self.ready
-            || self.edited
-            || self.last_output.elapsed() < QUIET
-        {
+        if !self.enabled || self.edited {
             let _ = request.reply.send(Err(t!("serial.shell.busy").to_string()));
             return None;
         }
-        let encoded = crate::terminal::encode_input(self.encoding, request.command.into_bytes());
-        let mut encoded = match encoded {
-            Ok(bytes)
-                if bytes.len() < 1000 && !bytes.iter().any(|byte| matches!(byte, 0 | 10 | 13)) =>
-            {
-                bytes
-            }
-            _ => {
-                let _ = request
-                    .reply
-                    .send(Err(t!("serial.shell.command_large").to_string()));
+        let encoded = match self.encode_transfer_command(&request.command) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = request.reply.send(Err(error));
                 return None;
             }
         };
-        encoded.push(b'\r');
+        if self.busy() || !self.ready || self.last_output.elapsed() < QUIET {
+            if let Some(previous) = self.pending_transfer.replace(Waiting {
+                request,
+                since: Instant::now(),
+            }) {
+                let _ = previous
+                    .request
+                    .reply
+                    .send(Err(t!("serial.shell.busy").to_string()));
+            }
+            return None;
+        }
+        self.begin_transfer(request, encoded)
+    }
+
+    pub(crate) fn poll_transfer(&mut self) -> Option<Vec<u8>> {
+        if self.busy() || !self.ready || self.edited || self.last_output.elapsed() < QUIET {
+            return None;
+        }
+        let waiting = self.pending_transfer.take()?;
+        let encoded = match self.encode_transfer_command(&waiting.request.command) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                let _ = waiting.request.reply.send(Err(error));
+                return None;
+            }
+        };
+        self.begin_transfer(waiting.request, encoded)
+    }
+
+    fn encode_transfer_command(&self, command: &str) -> Result<Vec<u8>, String> {
+        let encoded = crate::terminal::encode_input(self.encoding, command.as_bytes().to_vec());
+        match encoded {
+            Ok(mut bytes)
+                if bytes.len() < 1000 && !bytes.iter().any(|byte| matches!(byte, 0 | 10 | 13)) =>
+            {
+                bytes.push(b'\r');
+                Ok(bytes)
+            }
+            _ => Err(t!("serial.shell.command_large").to_string()),
+        }
+    }
+
+    fn begin_transfer(&mut self, request: ExecRequest, encoded: Vec<u8>) -> Option<Vec<u8>> {
         self.ready = false;
         self.edited = false;
         self.prompt.clear();
@@ -283,6 +316,7 @@ impl Shell {
             || !self.ready
             || self.edited
             || !self.waiting.is_empty()
+            || self.pending_transfer.is_some()
             || self.last_output.elapsed() < QUIET
             || self
                 .last_input
@@ -301,7 +335,12 @@ impl Shell {
     }
 
     pub(crate) fn poll(&mut self) -> Option<Vec<Vec<u8>>> {
-        if self.busy() || !self.ready || self.edited || self.last_output.elapsed() < QUIET {
+        if self.busy()
+            || self.pending_transfer.is_some()
+            || !self.ready
+            || self.edited
+            || self.last_output.elapsed() < QUIET
+        {
             return None;
         }
         let waiting = self.waiting.pop_front()?;
@@ -420,6 +459,7 @@ impl Shell {
     }
 
     fn observe_prompt(&mut self, bytes: &[u8]) {
+        let was_ready = self.ready;
         self.prompt.extend_from_slice(bytes);
         if self.prompt.len() > 8192 {
             self.prompt.drain(..self.prompt.len() - 8192);
@@ -431,18 +471,30 @@ impl Shell {
         let text = ANSI.replace_all(&text, "");
         let line = text.rsplit(['\r', '\n']).next().unwrap_or_default().trim();
         static PROMPT: LazyLock<Regex> = LazyLock::new(|| {
-            Regex::new(r"^(?:(?:\[[^\]\r\n]+\]|[^\s@]+@[^\s:]+:[^#$\r\n]*|[^\s:]+:[/~][^#$\r\n]*|[/~][^#$\r\n]*|(?:ba|da|a|z)?sh-[0-9.]+|)[#$]\s*)+$").unwrap()
+            Regex::new(r"^(?:(?:\([^)\r\n]+\)\s+)?(?:\[[^\]\r\n]+\]|[^\s@]+@[^\s:]+:[^#$\r\n]*|[^\s@]+@[^\s:]+\s+[^\s#$\r\n]+\s*|[^\s:]+:[/~][^#$\r\n]*|[/~][^#$\r\n]*|(?:ba|da|a|z)?sh-[0-9.]+|[A-Za-z0-9._-]+|)[#$]\s*)+$").unwrap()
         });
-        self.ready =
+        static KERNEL_LOG: LazyLock<Regex> =
+            LazyLock::new(|| Regex::new(r"^\[\s*\d+\.\d+\]").unwrap());
+        let mut ready =
             !self.edited && PROMPT.is_match(line) && !line.contains('\x1b') && line.len() < 1024;
         if self.posix_prompt_only {
-            self.ready &= (line.contains('@')
+            ready &= (line.contains('@')
                 && (line.contains(':') || line.contains(" ~") || line.contains(" /")))
                 || line.starts_with('/')
                 || line.starts_with('~')
                 || line.contains(":/")
                 || line.starts_with("sh-");
         }
+        if !ready && was_ready && !self.edited && !self.alternate_screen {
+            let last_non_empty = text
+                .rsplit(['\r', '\n'])
+                .map(str::trim)
+                .find(|candidate| !candidate.is_empty());
+            if last_non_empty.is_some_and(|candidate| KERNEL_LOG.is_match(candidate)) {
+                ready = true;
+            }
+        }
+        self.ready = ready;
     }
 
     pub(crate) fn tick(&mut self) {
@@ -466,6 +518,17 @@ impl Shell {
             .is_some_and(|waiting| waiting.since.elapsed() >= WAIT_TIMEOUT)
         {
             let waiting = self.waiting.pop_front().unwrap();
+            let _ = waiting
+                .request
+                .reply
+                .send(Err(t!("serial.shell.busy").to_string()));
+        }
+        if self
+            .pending_transfer
+            .as_ref()
+            .is_some_and(|waiting| waiting.since.elapsed() >= WAIT_TIMEOUT)
+        {
+            let waiting = self.pending_transfer.take().unwrap();
             let _ = waiting
                 .request
                 .reply
@@ -496,6 +559,12 @@ impl Shell {
 
     fn cancel_waiting(&mut self) {
         for waiting in self.waiting.drain(..) {
+            let _ = waiting
+                .request
+                .reply
+                .send(Err(t!("serial.shell.busy").to_string()));
+        }
+        if let Some(waiting) = self.pending_transfer.take() {
             let _ = waiting
                 .request
                 .reply
@@ -998,5 +1067,91 @@ mod tests {
                 .unwrap(),
             "first 'quoted'\nsecond $HOME\n"
         );
+    }
+
+    #[test]
+    fn embedded_prompts_and_async_kernel_printk_keep_shell_ready() {
+        let mut shell = Shell::new(true, crate::host::TerminalEncoding::Utf8);
+        for prompt in [
+            b"\r\nroot@OpenWrt / # ".as_slice(),
+            b"\r\nroot@TinaLinux ~ # ",
+            b"\r\nTinaLinux# ",
+            b"\r\n(venv) root@board:~# ",
+        ] {
+            shell.output(prompt);
+            assert!(shell.ready, "expected prompt to be ready: {:?}", prompt);
+        }
+        // Async kernel printk lines on UART0 must not permanently break an idle prompt.
+        shell.output(b"\r\n[  123.456789] usb 1-1: new high-speed USB device\r\n");
+        assert!(shell.ready);
+        // Split printk line across two serial reads keeps readiness as well.
+        shell.output(b"[  124.000100] eth0: ");
+        assert!(shell.ready);
+        shell.output(b"link up\r\n");
+        assert!(shell.ready);
+        // Running a foreground command clears readiness; kernel printk during it must not re-arm it.
+        assert!(shell.input(b"top\r"));
+        assert!(!shell.ready);
+        shell.output(b"\r\n[  125.000000] some kernel log\r\n");
+        assert!(!shell.ready);
+    }
+
+    #[test]
+    fn transfer_queues_behind_active_monitor_query_and_fires_when_idle() {
+        let mut shell = shell();
+        let (mon_reply, mon_answer) = mpsc::channel();
+        assert!(
+            shell
+                .monitor(ExecRequest {
+                    command: "cat /proc/stat".into(),
+                    reply: mon_reply,
+                })
+                .is_some()
+        );
+        let (tx_reply, tx_answer) = mpsc::channel();
+        assert!(
+            shell
+                .transfer(ExecRequest {
+                    command: "rz".into(),
+                    reply: tx_reply,
+                })
+                .is_none()
+        );
+        // Transfer is waiting, not failed immediately.
+        assert!(matches!(
+            tx_answer.try_recv(),
+            Err(mpsc::TryRecvError::Empty)
+        ));
+
+        // Finish the in-flight monitor query.
+        let running = shell.running.as_ref().unwrap();
+        let output = [
+            &running.start[..],
+            b"cpu 1 2 3\n",
+            &running.end[..],
+            b"root@board:~# ",
+        ]
+        .concat();
+        shell.output(&output);
+        assert_eq!(mon_answer.try_recv().unwrap().unwrap(), "cpu 1 2 3\n");
+
+        // While transfer is pending, a new monitor poll must pause instead of cutting in line.
+        let (mon2_reply, mon2_answer) = mpsc::channel();
+        assert!(
+            shell
+                .monitor(ExecRequest {
+                    command: "cat /proc/meminfo".into(),
+                    reply: mon2_reply,
+                })
+                .is_none()
+        );
+        assert_eq!(
+            mon2_answer.try_recv().unwrap().unwrap_err(),
+            super::super::transport::MONITOR_PAUSED
+        );
+
+        shell.last_output -= QUIET;
+        assert_eq!(shell.poll_transfer(), Some(b"rz\r".to_vec()));
+        assert_eq!(tx_answer.try_recv().unwrap().unwrap(), "");
     }
 }

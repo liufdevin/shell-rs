@@ -360,7 +360,7 @@ impl ForwardForm {
                     )
                     .child(
                         div()
-                            .text_xs()
+                            .text_sm()
                             .text_color(theme.muted_foreground)
                             .child(typical_use(self.kind)),
                     ),
@@ -381,11 +381,12 @@ impl ForwardForm {
         };
         Form::new()
             .columns(4)
+            .label_text_size(rems(0.9375))
             .child(
                 Field::new()
                     .label(t!("forward.dialog.name"))
                     .col_span(4)
-                    .child(Input::new(&self.name).id("forward-name").small()),
+                    .child(Input::new(&self.name).id("forward-name").h_9().text_base()),
             )
             .child(
                 Field::new()
@@ -396,7 +397,8 @@ impl ForwardForm {
                         Select::new(&self.host)
                             .id("forward-host")
                             .placeholder(t!("forward.dialog.choose_host"))
-                            .small(),
+                            .h_9()
+                            .text_base(),
                     ),
             )
             .child(
@@ -404,13 +406,23 @@ impl ForwardForm {
                     .label(bind_label)
                     .required(true)
                     .col_span(3)
-                    .child(Input::new(&self.bind_host).id("forward-bind-host").small()),
+                    .child(
+                        Input::new(&self.bind_host)
+                            .id("forward-bind-host")
+                            .h_9()
+                            .text_base(),
+                    ),
             )
             .child(
                 Field::new()
                     .label(t!("forward.dialog.port"))
                     .required(true)
-                    .child(Input::new(&self.bind_port).id("forward-bind-port").small()),
+                    .child(
+                        Input::new(&self.bind_port)
+                            .id("forward-bind-port")
+                            .h_9()
+                            .text_base(),
+                    ),
             )
             .when(self.kind.has_target(), |form| {
                 form.child(
@@ -421,7 +433,8 @@ impl ForwardForm {
                         .child(
                             Input::new(&self.target_host)
                                 .id("forward-target-host")
-                                .small(),
+                                .h_9()
+                                .text_base(),
                         ),
                 )
                 .child(
@@ -431,7 +444,8 @@ impl ForwardForm {
                         .child(
                             Input::new(&self.target_port)
                                 .id("forward-target-port")
-                                .small(),
+                                .h_9()
+                                .text_base(),
                         ),
                 )
             })
@@ -501,7 +515,6 @@ impl Render for ForwardForm {
                 Checkbox::new("forward-auto-start")
                     .label(t!("forward.dialog.auto_start"))
                     .checked(self.auto_start)
-                    .small()
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.auto_start = *checked;
                         cx.notify();
@@ -547,7 +560,12 @@ pub fn open_forward_dialog(
         let form = form.clone();
         move |dialog, window, _| {
             dialog
-                .title(title.clone())
+                .title(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone()),
+                )
                 // Dialog geometry is an API boundary that takes `Pixels`;
                 // the width follows the interface zoom through the rem.
                 .w(rems(DIALOG_WIDTH).to_pixels(window.rem_size()))

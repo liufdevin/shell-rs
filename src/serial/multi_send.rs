@@ -795,7 +795,7 @@ impl SerialToolsPanel {
                                 .test_support()
                                 .role(Role::Status)
                                 .aria_label(self.status.clone())
-                                .text_xs()
+                                .text_sm()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(self.status.clone()),
                         )
@@ -811,7 +811,7 @@ impl SerialToolsPanel {
                         .py_1()
                         .border_b_1()
                         .border_color(cx.theme().border)
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(
                             Checkbox::new("serial-multi-select-all")

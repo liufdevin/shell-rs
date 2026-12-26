@@ -1,5 +1,6 @@
+use gpui_kit::base::StyledExt as _;
 use gpui_kit::component::{
-    IndexPath, Sizable as _, WindowExt as _,
+    IndexPath, WindowExt as _,
     form::{Field, Form},
     input::{Input, InputState},
     select::{Select, SelectState},
@@ -122,16 +123,17 @@ impl Render for GroupForm {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         v_flex().gap_3().w_full().child(
             Form::new()
+                .label_text_size(rems(0.9375))
                 .child(
                     Field::new()
                         .label(t!("host.group_dialog.name"))
                         .required(true)
-                        .child(Input::new(&self.name).id("group-name").small()),
+                        .child(Input::new(&self.name).id("group-name").h_9().text_base()),
                 )
                 .child(
                     Field::new()
                         .label(t!("host.group_dialog.parent"))
-                        .child(Select::new(&self.parent).small()),
+                        .child(Select::new(&self.parent).h_9().text_base()),
                 ),
         )
     }
@@ -159,9 +161,10 @@ pub fn open_group_dialog(
 
     window.open_dialog(cx, {
         let form = form.clone();
-        move |dialog, _, _| {
+        move |dialog, window, _| {
             dialog
-                .title(title.clone())
+                .title(div().text_lg().font_semibold().child(title.clone()))
+                .w(rems(32.).to_pixels(window.rem_size()))
                 // Closed by its buttons or Escape, not by a click beside it.
                 .overlay_closable(false)
                 .child(form.clone())

@@ -306,8 +306,32 @@ host.dialog.baud_rate:
   zh-CN: 波特率
   en: Baud rate
 host.dialog.baud_rates:
-  zh-CN: 常用波特率
-  en: Common baud rates
+  zh-CN: 选择常用或自定义波特率
+  en: Choose a common or custom baud rate
+host.dialog.custom_baud_rate:
+  zh-CN: 自定义波特率…
+  en: Custom baud rate…
+host.dialog.custom_baud_badge:
+  zh-CN: 自定义
+  en: Custom
+host.dialog.custom_baud_placeholder:
+  zh-CN: 输入自定义波特率
+  en: Enter custom baud rate
+host.dialog.custom_baud_hint:
+  zh-CN: 已切换为自定义波特率，可直接输入任意正整数（如 74880、250000、2000000）。
+  en: Custom baud rate active. Enter any positive whole number (e.g. 74880, 250000, 2000000).
+host.dialog.section_connection:
+  zh-CN: 连接与认证
+  en: Connection & authentication
+host.dialog.section_serial:
+  zh-CN: 串口参数
+  en: Serial parameters
+host.dialog.section_preferences:
+  zh-CN: 终端与分组
+  en: Terminal & organization
+host.dialog.section_options:
+  zh-CN: 自动化与备注
+  en: Automation & notes
 host.dialog.data_bits:
   zh-CN: 数据位
   en: Data bits

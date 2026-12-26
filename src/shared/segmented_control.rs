@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use gpui_kit::base::{Radio, RadioGroup};
+use gpui_kit::base::{Radio, RadioGroup, StyledExt as _};
 use gpui_kit::component::{ActiveTheme as _, Sizable, Size, tooltip::Tooltip};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
@@ -122,6 +122,7 @@ impl RenderOnce for SegmentedControl {
         // theme and a step lighter on a dark one. 8% of the text colour takes
         // the default light border from neutral-200 to about neutral-300.
         let edge = theme.border.blend(theme.foreground.opacity(0.08));
+        let size = self.size;
         let total = self.segments.len();
         let selected = self.selected;
         let on_change = self.on_change;
@@ -131,8 +132,9 @@ impl RenderOnce for SegmentedControl {
             .axis(Axis::Horizontal)
             .flex()
             .when(!compact, |track| track.w_full())
-            .map(|track| match self.size {
+            .map(|track| match size {
                 Size::XSmall | Size::Small => track.h_7(),
+                Size::Large => track.h_9(),
                 _ => track.h_8(),
             })
             .p(inset)
@@ -168,7 +170,10 @@ impl RenderOnce for SegmentedControl {
                     // moves nothing.
                     .border_1()
                     .border_color(theme.transparent)
-                    .text_sm()
+                    .map(|radio| match size {
+                        Size::Large => radio.text_base().font_medium(),
+                        _ => radio.text_sm(),
+                    })
                     .text_color(theme.muted_foreground)
                     .styles(|styles| {
                         styles

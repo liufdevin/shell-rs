@@ -8,7 +8,7 @@
 //! dialog. The keychain keeps the login only once sync is set up.
 
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Sizable as _, WindowExt as _,
+    ActiveTheme as _, Disableable as _, WindowExt as _,
     button::{Button, ButtonVariants as _},
     checkbox::Checkbox,
     dialog::{DialogAction, DialogClose, DialogFooter},
@@ -317,12 +317,17 @@ impl RemoteForm {
         // another sync.
         let fixed = self.signing_in() || busy;
         let plain = |state: &Entity<InputState>, id: &'static str, disabled: bool| {
-            Input::new(state).id(id).small().disabled(disabled)
+            Input::new(state)
+                .id(id)
+                .h_9()
+                .text_base()
+                .disabled(disabled)
         };
         let secret = |state: &Entity<InputState>, id: &'static str| {
             Input::new(state)
                 .id(id)
-                .small()
+                .h_9()
+                .text_base()
                 .mask_toggle()
                 .content_type(InputContentType::Password)
                 .disabled(busy)
@@ -333,6 +338,7 @@ impl RemoteForm {
                 username,
                 password,
             } => Form::new()
+                .label_text_size(rems(0.9375))
                 .child(
                     Field::new()
                         .label(t!("sync.webdav.url"))
@@ -360,6 +366,7 @@ impl RemoteForm {
                 secret_key,
                 path_style,
             } => Form::new()
+                .label_text_size(rems(0.9375))
                 .child(
                     Field::new()
                         .label(t!("sync.s3.endpoint"))
@@ -387,7 +394,6 @@ impl RemoteForm {
                         Checkbox::new("s3-path-style")
                             .label(t!("sync.s3.path_style"))
                             .checked(*path_style)
-                            .small()
                             .disabled(fixed)
                             .on_click(cx.listener(|this, checked: &bool, _, cx| {
                                 if let Fields::S3 { path_style, .. } = &mut this.fields {
@@ -457,9 +463,11 @@ fn footer(form: &Entity<RemoteForm>, commit_label: SharedString, cx: &App) -> Di
         .justify_between()
         .child(
             Button::new("remote-test")
+                .outline()
+                .h_9()
+                .px_3()
                 .label(t!("sync.webdav.test"))
                 .icon(crate::app::CatalogIcon::Plug)
-                .small()
                 .loading(testing)
                 .disabled(testing)
                 .on_click({
@@ -470,10 +478,18 @@ fn footer(form: &Entity<RemoteForm>, commit_label: SharedString, cx: &App) -> Di
         .child(
             h_flex()
                 .gap_2()
-                .child(DialogClose::new().trigger(|button| button.label(t!("common.cancel"))))
                 .child(
-                    DialogAction::new()
-                        .child(Button::new("remote-commit").primary().label(commit_label)),
+                    DialogClose::new()
+                        .trigger(|button| button.outline().h_9().px_4().label(t!("common.cancel"))),
+                )
+                .child(
+                    DialogAction::new().child(
+                        Button::new("remote-commit")
+                            .primary()
+                            .h_9()
+                            .px_5()
+                            .label(commit_label),
+                    ),
                 ),
         )
 }
@@ -505,9 +521,15 @@ pub fn open_remote_dialog(
     let form = cx.new(|cx| RemoteForm::new(service, dialog, window, cx));
     window.open_dialog(cx, {
         let form = form.clone();
-        move |dialog, _, cx| {
+        move |dialog, window, cx| {
             dialog
-                .title(title.clone())
+                .title(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone()),
+                )
+                .w(rems(36.).to_pixels(window.rem_size()))
                 .overlay_closable(false)
                 .child(form.clone())
                 .footer(footer(&form, commit_label.clone(), cx))

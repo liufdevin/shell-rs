@@ -247,6 +247,24 @@ workspace.status.local_closing:
 workspace.status.encoding:
   zh-CN: 编码 %{encoding}
   en: Encoding %{encoding}
+workspace.status.encoding_tooltip:
+  zh-CN: 点击切换终端编码（重连后生效）
+  en: Click to change terminal encoding (applies after reconnecting)
+workspace.status.encoding_changed:
+  zh-CN: 终端编码已设为 %{encoding}，重新连接后对当前标签生效
+  en: Terminal encoding set to %{encoding}. Reconnect this tab to apply.
+workspace.status.baud_tooltip:
+  zh-CN: 点击在线切换串口波特率（免重连）
+  en: Click to switch serial baud rate live without reconnecting
+workspace.status.baud_switched:
+  zh-CN: 波特率已在线切换为 %{baud}
+  en: Baud rate switched live to %{baud}
+workspace.status.custom_baud_title:
+  zh-CN: 在线切换自定义波特率
+  en: Switch to custom baud rate
+workspace.status.custom_baud_apply:
+  zh-CN: 应用
+  en: Apply
 workspace.status.terminal_type:
   zh-CN: 终端 xterm-256color
   en: Terminal xterm-256color

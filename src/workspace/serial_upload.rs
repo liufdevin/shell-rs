@@ -499,7 +499,35 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let Some(output) = answer(reply, cx).await else {
                 this.update_in(cx, |this, window, cx| {
-                    this.abort_board_drop(id, &token, window, cx)
+                    if !background && this.board_drop_valid(id, &token, cx) {
+                        if let Some(explorer) = cached
+                            && this.cached_board_route(id, view.read(cx), cx) == Some(explorer)
+                        {
+                            this.finish_board_drop(id, explorer, window, cx);
+                            return;
+                        }
+                        if let Some(device) = view.read(cx).serial_service_adb(cx) {
+                            this.open_board_route(id, Route::Adb(device), token, window, cx);
+                            return;
+                        }
+                        if let (Some(login), Some(boot)) = (
+                            view.read(cx).serial_service_ssh(cx),
+                            view.read(cx).serial_service_boot(cx),
+                        ) && !login.shell_only
+                        {
+                            this.open_board_route(
+                                id,
+                                Route::Ssh(Box::new(login), boot),
+                                token,
+                                window,
+                                cx,
+                            );
+                            return;
+                        }
+                        this.slow_serial_drop(id, &token, window, cx);
+                        return;
+                    }
+                    this.abort_board_drop(id, &token, window, cx);
                 })
                 .ok();
                 return;

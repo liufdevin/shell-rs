@@ -851,7 +851,7 @@ impl SerialToolsPanel {
                             div()
                                 .id("serial-tool-count")
                                 .test_support()
-                                .text_xs()
+                                .text_sm()
                                 .text_color(cx.theme().muted_foreground)
                                 .child(t!(
                                     "serial.tool.count",
@@ -1027,7 +1027,7 @@ impl SerialToolsPanel {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(t!("serial.tool.rule_brief")),
                 )
@@ -1040,10 +1040,20 @@ impl SerialToolsPanel {
                     body.child(
                         v_flex()
                             .gap_2()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().group_box)
                             .id("serial-wire-diagnostics")
                             .test_support()
-                            .child(div().text_sm().child(t!("serial.diagnostics.title")))
-                            .child(div().text_xs().child(diagnostics.configuration.clone()))
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t!("serial.diagnostics.title")),
+                            )
+                            .child(div().text_sm().child(diagnostics.configuration.clone()))
                             .child(
                                 div()
                                     .id("serial-wire-count")
@@ -1055,7 +1065,7 @@ impl SerialToolsPanel {
                                         transmitted = diagnostics.transmitted,
                                         errors = diagnostics.errors
                                     ))
-                                    .text_xs()
+                                    .text_sm()
                                     .child(t!(
                                         "serial.diagnostics.count",
                                         received = diagnostics.received,
@@ -1065,14 +1075,14 @@ impl SerialToolsPanel {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(match diagnostics.first_received_ms {
                                         Some(ms) => t!("serial.diagnostics.first", ms = ms),
                                         None => t!("serial.diagnostics.no_receive"),
                                     }),
                             )
-                            .child(div().text_xs().child(t!(
+                            .child(div().text_sm().child(t!(
                                 "serial.diagnostics.inputs",
                                 cts = match diagnostics.cts {
                                     Some(true) => t!("serial.diagnostics.on"),
@@ -1088,7 +1098,7 @@ impl SerialToolsPanel {
                             .when_some(diagnostics.last_error.as_ref(), |body, error| {
                                 body.child(
                                     div()
-                                        .text_xs()
+                                        .text_sm()
                                         .text_color(cx.theme().danger)
                                         .child(error.clone()),
                                 )
@@ -1129,13 +1139,13 @@ impl SerialToolsPanel {
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(t!("serial.tool.baud_help")),
                 )
                 .child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(t!("serial.tool.scope")),
                 )

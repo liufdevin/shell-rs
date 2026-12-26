@@ -310,9 +310,8 @@ impl Render for SettingsPanel {
                     "settings-categories".into(),
                     self.restarts,
                 ))
-                .small()
                 // Split geometry is an API boundary that takes `Pixels`.
-                .sidebar_width(px(200.))
+                .sidebar_width(px(228.))
                 .with_group_variant(GroupBoxVariant::Outline)
                 // Used only when the tab comes back and `Settings`
                 // starts over.

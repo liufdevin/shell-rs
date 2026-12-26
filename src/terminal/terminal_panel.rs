@@ -23,11 +23,14 @@ use crate::app::{
     ToggleSerialSendHex, TranslateTerminalBuffer,
 };
 use crate::connection::{ConnectionPrompt, ConnectionPromptReply};
-use crate::host::{ConnectionState, Host, HostConnection, HostId, HostOs, HostStore, ProtocolKind};
+use crate::host::{
+    ConnectionState, Host, HostConnection, HostId, HostOs, HostStore, Protocol, ProtocolKind,
+    TerminalEncoding,
+};
 use crate::i18n::t;
 use crate::shared::{
     ClosableTabTitle, HostMark, LatencyLabel, RenamableTab, TerminalSplitMenu, close_tab_items,
-    confirm_danger,
+    commit_footer, confirm_danger,
 };
 
 use super::session_io::{DailyLog, TerminalOptions};
@@ -723,6 +726,168 @@ impl TerminalPanel {
         cx.notify();
     }
 
+    pub fn switch_serial_baud(&mut self, baud: u32, window: &mut Window, cx: &mut Context<Self>) {
+        let receiver = match self.terminal.read(cx).serial_tool_baud(baud, cx) {
+            Ok(receiver) => receiver,
+            Err(error) => {
+                window.push_notification(Notification::error(error), cx);
+                return;
+            }
+        };
+        cx.spawn_in(window, async move |this, cx| {
+            let result = loop {
+                match receiver.try_recv() {
+                    Ok(result) => break result,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        cx.background_executor()
+                            .timer(std::time::Duration::from_millis(20))
+                            .await;
+                        if this.update(cx, |_, _| ()).is_err() {
+                            return;
+                        }
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        break Err(t!("serial.tool.unavailable").to_string());
+                    }
+                }
+            };
+            this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(()) => {
+                        if let Protocol::Serial(settings) = &mut this.host.protocol {
+                            settings.baud = baud;
+                        }
+                        window.push_notification(
+                            Notification::success(t!(
+                                "workspace.status.baud_switched",
+                                baud = baud
+                            )),
+                            cx,
+                        );
+                    }
+                    Err(error) => {
+                        window.push_notification(Notification::error(error), cx);
+                    }
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    pub fn open_custom_baud_dialog(panel: Entity<Self>, window: &mut Window, cx: &mut App) {
+        let initial = panel
+            .read(cx)
+            .host
+            .protocol
+            .serial()
+            .map(|settings| settings.baud.to_string())
+            .unwrap_or_else(|| "115200".into());
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("host.dialog.custom_baud_placeholder"))
+                .default_value(initial)
+                .validate(|value, _| {
+                    value.len() <= 10 && value.bytes().all(|byte| byte.is_ascii_digit())
+                })
+        });
+        window.open_dialog(cx, {
+            let input = input.clone();
+            move |dialog, window, cx| {
+                let muted = cx.theme().muted_foreground;
+                dialog
+                    .title(
+                        div()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(t!("workspace.status.custom_baud_title")),
+                    )
+                    .w(rems(26.).to_pixels(window.rem_size()))
+                    .overlay_closable(false)
+                    .child(
+                        v_flex()
+                            .gap_2()
+                            .w_full()
+                            .child(
+                                Input::new(&input)
+                                    .id("status-custom-baud-input")
+                                    .h_9()
+                                    .text_base(),
+                            )
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(muted)
+                                    .child(t!("host.dialog.custom_baud_hint")),
+                            ),
+                    )
+                    .footer(commit_footer(
+                        "status-custom-baud-commit",
+                        t!("workspace.status.custom_baud_apply"),
+                    ))
+                    .on_ok({
+                        let input = input.clone();
+                        let panel = panel.clone();
+                        move |_, window, cx| {
+                            let Some(baud) = input
+                                .read(cx)
+                                .value()
+                                .trim()
+                                .parse::<u32>()
+                                .ok()
+                                .filter(|baud| *baud > 0)
+                            else {
+                                window.push_notification(
+                                    Notification::error(t!("host.draft.baud")),
+                                    cx,
+                                );
+                                return false;
+                            };
+                            panel.update(cx, |this, cx| {
+                                this.switch_serial_baud(baud, window, cx);
+                            });
+                            true
+                        }
+                    })
+            }
+        });
+        input.update(cx, |input, cx| input.focus(window, cx));
+    }
+
+    pub fn switch_encoding_for_next_connection(
+        &mut self,
+        encoding: TerminalEncoding,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.host.terminal_encoding = encoding;
+        self.terminal.update(cx, |terminal, cx| {
+            terminal.set_connection_encoding(encoding, cx);
+        });
+        let host_id = self.host_id;
+        let saved_draft = {
+            let store = self.store.read(cx);
+            (!store.is_temporary(host_id) && !store.is_external(host_id))
+                .then(|| store.host(host_id).map(Host::draft))
+                .flatten()
+        };
+        if let Some(mut draft) = saved_draft {
+            draft.terminal_encoding = encoding;
+            self.store.update(cx, |store, cx| {
+                store.update(host_id, draft, cx);
+            });
+        }
+        window.push_notification(
+            Notification::info(t!(
+                "workspace.status.encoding_changed",
+                encoding = encoding.label()
+            )),
+            cx,
+        );
+        cx.notify();
+    }
+
     pub fn clear_log(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self
             .terminal
@@ -1027,6 +1192,24 @@ impl Panel for TerminalPanel {
                     })
             }
         });
+        let serial_debug_dispatch = self.focus_handle(cx);
+        let active_serial_share = self
+            .serial_debug
+            .as_ref()
+            .is_some_and(|(share, _)| share.is_active());
+        let serial_share = (serial && self.is_serial_debug_available(cx) && !active_serial_share)
+            .then(|| {
+                Button::new(("serial-debug", terminal_id.0))
+                    .icon(Icon::new(CatalogIcon::RadioTower))
+                    .tooltip(t!("lan.serial_debug.share"))
+                    .on_click(move |_, window, cx| {
+                        serial_debug_dispatch.dispatch_action(
+                            &ManageSerialDebug(terminal_id),
+                            window,
+                            cx,
+                        )
+                    })
+            });
         // A live serial line keeps the familiar 重新连接 control beside the
         // new 断开连接 button; while it is disconnected, 连接 is the one
         // reconnection control.
@@ -1041,6 +1224,7 @@ impl Panel for TerminalPanel {
         Some(
             translation
                 .into_iter()
+                .chain(serial_share)
                 .chain(serial_control)
                 .chain(sftp)
                 .chain(reconnect)
@@ -1348,56 +1532,67 @@ impl Render for TerminalPanel {
                         ),
                 )
             })
-            .when(serial && self.is_serial_debug_available(cx), |view| {
-                let status = self
-                    .serial_debug
-                    .as_ref()
-                    .filter(|(share, _)| share.is_active())
-                    .map(|(share, name)| {
-                        t!(
-                            if share.is_execution_allowed() {
-                                "lan.serial_debug.controlling"
-                            } else {
-                                "lan.serial_debug.observing"
-                            },
-                            name = name.clone()
-                        )
-                    });
-                view.child(
-                    h_flex()
-                        .justify_between()
-                        .gap_2()
-                        .px_2()
-                        .py_1()
-                        .text_sm()
-                        .child(
-                            div()
-                                .truncate()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(
-                                    status
-                                        .clone()
-                                        .unwrap_or_else(|| t!("lan.serial_debug.private")),
-                                ),
-                        )
-                        .child(
-                            Button::new(("serial-debug", id.0))
-                                .xsmall()
-                                .outline()
-                                .label(if status.is_some() {
-                                    t!("lan.serial_debug.revoke")
-                                } else {
-                                    t!("lan.serial_debug.share")
-                                })
-                                .on_click({
-                                    let dispatch = dispatch.clone();
-                                    move |_, window, cx| {
-                                        dispatch.dispatch_action(&ManageSerialDebug(id), window, cx)
-                                    }
-                                }),
-                        ),
-                )
-            })
+            .when_some(
+                (serial && self.is_serial_debug_available(cx))
+                    .then(|| {
+                        self.serial_debug
+                            .as_ref()
+                            .filter(|(share, _)| share.is_active())
+                            .map(|(share, name)| {
+                                t!(
+                                    if share.is_execution_allowed() {
+                                        "lan.serial_debug.controlling"
+                                    } else {
+                                        "lan.serial_debug.observing"
+                                    },
+                                    name = name.clone()
+                                )
+                            })
+                    })
+                    .flatten(),
+                |view, status| {
+                    view.child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_3()
+                            .py_1()
+                            .border_b_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().group_box)
+                            .text_sm()
+                            .child(
+                                h_flex()
+                                    .min_w_0()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(
+                                        Icon::new(CatalogIcon::RadioTower)
+                                            .small()
+                                            .text_color(cx.theme().primary),
+                                    )
+                                    .child(div().truncate().child(status)),
+                            )
+                            .child(
+                                Button::new(("serial-debug", id.0))
+                                    .xsmall()
+                                    .outline()
+                                    .label(t!("lan.serial_debug.revoke"))
+                                    .on_click({
+                                        let dispatch = dispatch.clone();
+                                        move |_, window, cx| {
+                                            dispatch.dispatch_action(
+                                                &ManageSerialDebug(id),
+                                                window,
+                                                cx,
+                                            )
+                                        }
+                                    }),
+                            ),
+                    )
+                },
+            )
             .child(div().flex_1().min_h_0().child(self.terminal.clone()))
             .when(recording, |view| {
                 view.child(

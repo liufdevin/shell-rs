@@ -860,6 +860,78 @@ async fn serial_field_dropdowns_match_their_input_widths_and_select_values(
     });
 }
 
+#[gpui_kit::test]
+async fn serial_custom_baud_option_focuses_input_saves_and_reloads(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| {
+        window.click("new-host-panel", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.within("host-protocol").click(2usize, cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-serial-custom-baud-hint").is_none());
+        window.click("host-serial-device", cx);
+        window.input("COM7", cx);
+        window.click("host-serial-rates", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.find("host-serial-rate-custom").visible());
+        window.click("host-serial-rate-custom", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find("host-serial-rates-menu").is_none());
+        assert_eq!(window.find("host-serial-baud").focused(), Some(true));
+        assert_eq!(window.find("host-serial-baud").value(), Some(""));
+        assert!(window.find("host-serial-custom-baud-hint").visible());
+        // Empty custom baud is rejected cleanly.
+        window.click("commit", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, _| {
+        window
+            .try_find("form-error")
+            .is_some_and(|error| error.visible())
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(
+            window.find("form-error").label(),
+            Some("波特率必须是正整数")
+        );
+        window.click("host-serial-baud", cx);
+        window.input("250000", cx);
+        window.click("commit", cx);
+    });
+    wait_for_dialog_to_close(cx, handle).await;
+
+    let id = cx.update(|cx| {
+        let host = &workspace.read(cx).store().read(cx).hosts()[0];
+        assert_eq!(host.protocol.serial().unwrap().baud, 250_000);
+        host.id
+    });
+
+    // Editing a custom-baud serial host shows the custom baud rate and hint,
+    // and picking a preset switches cleanly back to preset mode.
+    in_frame(cx, handle, |window, cx| {
+        window.click(("host-row", id.0), cx);
+        window.dispatch_action(Box::new(EditHost(id)), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-serial-baud").value(), Some("250000"));
+        assert!(window.find("host-serial-custom-baud-hint").visible());
+        window.click("host-serial-rates", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        // COMMON_BAUD_RATES[7] is 115200.
+        window.click(("host-serial-rate-option", 7usize), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find("host-serial-baud").value(), Some("115200"));
+        assert!(window.try_find("host-serial-custom-baud-hint").is_none());
+        window.press("escape", cx);
+    });
+}
+
 fn connection_settings(
     workspace: &Entity<Workspace>,
     cx: &mut TestAppContext,

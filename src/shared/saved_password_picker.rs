@@ -37,6 +37,7 @@ pub(crate) struct SavedPasswordPicker {
     revision: u64,
     loading: bool,
     error: Option<SharedString>,
+    comfortable: bool,
     task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
@@ -81,9 +82,14 @@ impl SavedPasswordPicker {
             revision: 0,
             loading: false,
             error: None,
+            comfortable: false,
             task: None,
             _subscriptions: subscriptions,
         }
+    }
+
+    pub(crate) fn set_comfortable(&mut self, comfortable: bool) {
+        self.comfortable = comfortable;
     }
 
     pub(crate) fn cancel(&mut self) {
@@ -165,7 +171,8 @@ impl Render for SavedPasswordPicker {
             .child(
                 Select::new(&self.choice)
                     .id("saved-password-picker")
-                    .small()
+                    .when(self.comfortable, |select| select.h_9().text_base())
+                    .when(!self.comfortable, |select| select.small())
                     .placeholder(t!("credential.password_picker.select"))
                     .accessibility_label(t!("credential.password_picker.select")),
             )

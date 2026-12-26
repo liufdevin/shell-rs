@@ -8,15 +8,18 @@ use clap::{Parser, Subcommand};
 )]
 struct Cli {
     #[command(subcommand)]
-    command: Command,
+    command: TopCommand,
 }
 
 #[derive(Subcommand)]
-enum Command {
+enum TopCommand {
+    /// Canonical namespace compatible with the desktop ShellLF CLI (`shelllf-cli lan debug ...`).
     Lan {
         #[command(subcommand)]
         command: LanCommand,
     },
+    #[command(flatten)]
+    Direct(shellrs_cli::Command),
 }
 
 #[derive(Subcommand)]
@@ -28,9 +31,12 @@ enum LanCommand {
 }
 
 fn main() {
-    let Command::Lan {
-        command: LanCommand::Debug { command },
-    } = Cli::parse().command;
+    let command = match Cli::parse().command {
+        TopCommand::Lan {
+            command: LanCommand::Debug { command },
+        } => command,
+        TopCommand::Direct(command) => command,
+    };
     let directory = std::env::var_os("SHELLRS_DATA_DIR")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| {

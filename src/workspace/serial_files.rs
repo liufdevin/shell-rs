@@ -5,7 +5,7 @@ use super::Workspace;
 use crate::adb::{AdbConnection, AdbDetection};
 use crate::app::{AutoSerialFiles, DownloadSerialFile, SerialFileDownload, UploadSerialFile};
 use crate::app::{ChooseAdbDevice, OpenAdbFiles};
-use crate::host::ConnectionState;
+use crate::host::{ConnectionState, MonitorChannel};
 use crate::i18n::t;
 use crate::serial::files::{
     COMMAND_SETTLE, NETWORK_COMMAND, network_candidates, quote_path, reachable_address,
@@ -54,11 +54,22 @@ impl Workspace {
             self.install_serial_adb_files(id, connection, window, cx);
             return;
         }
+        let channel = view.read(cx).serial_service_channel();
+        if channel == MonitorChannel::Serial {
+            self.tools.update(cx, |tools, cx| {
+                tools.finish_serial_check(id, generation, t!("serial.files.fallback"), cx)
+            });
+            return;
+        }
         if !self
             .tools
             .update(cx, |tools, cx| tools.begin_serial_check(id, generation, cx))
         {
             return;
+        }
+        let shared = view.read(cx).has_serial_services();
+        if shared {
+            view.read(cx).reset_serial_service_retry(cx);
         }
         let Some(reply) = view.read(cx).exec(NETWORK_COMMAND.into(), cx) else {
             self.tools.update(cx, |tools, cx| {
@@ -67,36 +78,46 @@ impl Workspace {
             return;
         };
         let detector = self.adb_detector.clone();
-        let shared = view.read(cx).has_serial_services();
         cx.spawn_in(window, async move |this, cx| {
             let result = exec_answer(reply, cx).await;
             if shared {
-                this.update_in(cx, |this, window, cx| {
-                    if this.serial_file_target(id, cx).is_none_or(|current| {
-                        current != view || current.read(cx).generation(cx) != generation
-                    }) {
-                        return;
-                    }
-                    let adb = view.read(cx).serial_service_adb(cx);
-                    let ssh = view.read(cx).serial_service_ssh(cx);
-                    let status = view.read(cx).serial_service_label(cx);
-                    this.tools.update(cx, |tools, cx| {
-                        tools.finish_serial_check(id, generation, status.into(), cx)
-                    });
-                    if let Some(connection) = adb {
-                        this.install_serial_adb_files(id, connection, window, cx);
-                    } else if let Some(login) = ssh {
-                        this.install_serial_ssh_files(
-                            id,
-                            login,
-                            view.read(cx).serial_service_boot(cx),
-                            window,
-                            cx,
-                        );
-                    }
-                })
-                .ok();
-                return;
+                let connected = this
+                    .update_in(cx, |this, window, cx| {
+                        if this.serial_file_target(id, cx).is_none_or(|current| {
+                            current != view || current.read(cx).generation(cx) != generation
+                        }) {
+                            return true;
+                        }
+                        let adb = view.read(cx).serial_service_adb(cx);
+                        let ssh = view.read(cx).serial_service_ssh(cx);
+                        if let Some(connection) = adb {
+                            let status = view.read(cx).serial_service_label(cx);
+                            this.tools.update(cx, |tools, cx| {
+                                tools.finish_serial_check(id, generation, status.into(), cx)
+                            });
+                            this.install_serial_adb_files(id, connection, window, cx);
+                            return true;
+                        }
+                        if let Some(login) = ssh {
+                            let status = view.read(cx).serial_service_label(cx);
+                            this.tools.update(cx, |tools, cx| {
+                                tools.finish_serial_check(id, generation, status.into(), cx)
+                            });
+                            this.install_serial_ssh_files(
+                                id,
+                                login,
+                                view.read(cx).serial_service_boot(cx),
+                                window,
+                                cx,
+                            );
+                            return true;
+                        }
+                        false
+                    })
+                    .unwrap_or(true);
+                if connected {
+                    return;
+                }
             }
             let board_id = result
                 .as_ref()
@@ -107,6 +128,9 @@ impl Workspace {
                 Some(Ok(output)) => network_candidates(&output),
                 result => {
                     let error = match result {
+                        Some(Err(error)) if error == crate::terminal::MONITOR_PAUSED => {
+                            t!("serial.shell.busy").to_string()
+                        }
                         Some(Err(error)) => error,
                         _ => t!("tools.not_connected").to_string(),
                     };
@@ -119,10 +143,16 @@ impl Workspace {
                     return;
                 }
             };
+            let allow_adb = channel != MonitorChannel::Ssh;
+            let allow_ssh = channel != MonitorChannel::Adb;
             let (mut adb, mut address) = cx
                 .background_spawn(async move {
-                    let adb = detector.detect_identity(&board_id);
-                    let address = if matches!(adb, AdbDetection::Matched(_)) {
+                    let adb = if allow_adb {
+                        detector.detect_identity(&board_id)
+                    } else {
+                        AdbDetection::Unavailable(String::new())
+                    };
+                    let address = if !allow_ssh || matches!(adb, AdbDetection::Matched(_)) {
                         None
                     } else {
                         reachable_address(&addresses)

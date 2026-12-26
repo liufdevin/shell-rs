@@ -491,11 +491,12 @@ impl SnippetForm {
 impl Render for SnippetForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         Form::new()
+            .label_text_size(rems(0.9375))
             .child(
                 Field::new()
                     .label(t!("snippets.dialog.name"))
                     .required(true)
-                    .child(Input::new(&self.name).id("snippet-name").small()),
+                    .child(Input::new(&self.name).id("snippet-name").h_9().text_base()),
             )
             .child(
                 Field::new().label(t!("snippets.dialog.category")).child(
@@ -503,13 +504,13 @@ impl Render for SnippetForm {
                         .id("snippet-category")
                         .test_support()
                         .w_full()
-                        .child(Select::new(&self.category).small()),
+                        .child(Select::new(&self.category).h_9().text_base()),
                 ),
             )
             .child(
                 Field::new()
                     .label(t!("snippets.group.type"))
-                    .child(Select::new(&self.kind).id("snippet-type").small()),
+                    .child(Select::new(&self.kind).id("snippet-type").h_9().text_base()),
             )
             .when(self.is_group(cx), |form| {
                 form.child(
@@ -527,7 +528,7 @@ impl Render for SnippetForm {
                         .child(
                             div().id("snippet-command").test_support().w_full().child(
                                 Textarea::new(&self.command)
-                                    .text_sm()
+                                    .text_base()
                                     .font_family(cx.theme().mono_font_family.clone()),
                             ),
                         ),
@@ -543,17 +544,20 @@ impl Render for SnippetForm {
             .when(true, |form| {
                 form.child(
                     Field::new().child(
-                        Checkbox::new("snippet-run-on-click")
-                            .label(t!("snippets.dialog.run_on_click"))
-                            .checked(self.run_on_click)
-                            .small()
-                            .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                                this.run_on_click = *checked;
-                                cx.notify();
-                            }))
+                        v_flex()
+                            .gap_1()
+                            .child(
+                                Checkbox::new("snippet-run-on-click")
+                                    .label(t!("snippets.dialog.run_on_click"))
+                                    .checked(self.run_on_click)
+                                    .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                        this.run_on_click = *checked;
+                                        cx.notify();
+                                    })),
+                            )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(t!("snippets.dialog.run_on_click_description")),
                             ),
@@ -566,7 +570,7 @@ impl Render for SnippetForm {
                         div()
                             .id("snippet-group-run-hint")
                             .test_support()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(t!("snippets.group.run_options")),
                     ),
@@ -598,7 +602,12 @@ pub fn open_snippet_dialog(
         let form = form.clone();
         move |dialog, window, _| {
             dialog
-                .title(title.clone())
+                .title(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone()),
+                )
                 // Dialog geometry is an API boundary that takes `Pixels`; the
                 // width follows the interface zoom through the rem.
                 .w(rems(DIALOG_WIDTH).to_pixels(window.rem_size()))

@@ -4,8 +4,8 @@ use std::rc::Rc;
 use std::time::Duration;
 
 use gpui_kit::base::{
-    Align, DeferredPopover, GlobalState, POPUP_PRIORITY, Positioner, TestSupportExt as _,
-    actions::Cancel,
+    Align, DeferredPopover, GlobalState, POPUP_PRIORITY, Positioner, StyledExt as _,
+    TestSupportExt as _, actions::Cancel,
 };
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, ElementExt as _, Icon, IconName, IndexPath, Placement,
@@ -51,9 +51,67 @@ use crate::shared::{
 };
 
 /// Where the dialog's top sits and how tall it may grow, as fractions of
-/// the window's height.
-const DIALOG_TOP: f32 = 0.05;
-const DIALOG_MAX_HEIGHT: f32 = 0.9;
+/// the window's height, plus the comfortable desktop form widths in rems.
+const DIALOG_TOP: f32 = 0.04;
+const DIALOG_MAX_HEIGHT: f32 = 0.92;
+const DIALOG_WIDE_WIDTH_REMS: f32 = 62.0;
+const DIALOG_NARROW_WIDTH_REMS: f32 = 38.0;
+const TWO_COLUMN_MIN_WIDTH_REMS: f32 = 52.0;
+
+fn host_form(columns: usize) -> Form {
+    Form::new().columns(columns).label_text_size(rems(0.9375))
+}
+
+fn host_input(state: &Entity<InputState>, id: &'static str) -> Input {
+    Input::new(state).id(id).h_9().text_base()
+}
+
+fn host_section(
+    icon: crate::app::CatalogIcon,
+    title: SharedString,
+    body: impl IntoElement,
+    cx: &App,
+) -> Div {
+    let theme = cx.theme();
+    v_flex()
+        .w_full()
+        .p_4()
+        .gap_3()
+        .rounded(theme.radius_lg)
+        .border_1()
+        .border_color(theme.border)
+        .bg(theme.group_box)
+        .child(
+            h_flex()
+                .w_full()
+                .items_center()
+                .gap_2()
+                .pb_2()
+                .border_b_1()
+                .border_color(theme.border.opacity(0.6))
+                .child(Icon::new(icon).small().text_color(theme.muted_foreground))
+                .child(
+                    div()
+                        .text_base()
+                        .font_semibold()
+                        .text_color(theme.foreground)
+                        .child(title),
+                ),
+        )
+        .child(body)
+}
+
+fn host_dialog_width(window: &Window, wide: bool) -> (Pixels, Pixels) {
+    let rem = window.rem_size();
+    let max_width = (window.viewport_size().width - rems(2.).to_pixels(rem)).max(px(360.));
+    let preferred_rems = if wide {
+        DIALOG_WIDE_WIDTH_REMS
+    } else {
+        DIALOG_NARROW_WIDTH_REMS
+    };
+    let preferred = rems(preferred_rems).to_pixels(rem);
+    (preferred.min(max_width), max_width)
+}
 
 fn monitor_channel_label(channel: crate::host::MonitorChannel) -> SharedString {
     match channel {
@@ -315,6 +373,7 @@ pub struct HostForm {
     /// A serial host's device and line.
     device: Entity<InputState>,
     baud: Entity<InputState>,
+    custom_baud_mode: bool,
     device_bounds: Rc<Cell<Bounds<Pixels>>>,
     baud_bounds: Rc<Cell<Bounds<Pixels>>>,
     ports_button_bounds: Rc<Cell<Bounds<Pixels>>>,
@@ -430,10 +489,18 @@ impl HostForm {
                 ))
                 .default_value(device_value)
         });
+        let custom_baud_mode = !COMMON_BAUD_RATES.contains(&line.baud);
         let baud = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder(SerialSettings::default().baud.to_string())
+                .placeholder(if custom_baud_mode {
+                    t!("host.dialog.custom_baud_placeholder")
+                } else {
+                    SerialSettings::default().baud.to_string().into()
+                })
                 .default_value(line.baud.to_string())
+                .validate(|value, _| {
+                    value.len() <= 10 && value.bytes().all(|byte| byte.is_ascii_digit())
+                })
         });
         let choice = |labels: Vec<SharedString>,
                       ix: Option<usize>,
@@ -508,7 +575,8 @@ impl HostForm {
         });
         let fields = cx.new(|cx| SecretFields::new(secrets.clone(), None, window, cx));
         fields.update(cx, |fields, cx| {
-            fields.enable_password_picker(store.clone(), window, cx)
+            fields.set_comfortable(true, cx);
+            fields.enable_password_picker(store.clone(), window, cx);
         });
         let credential_ix = ssh_login.and_then(|draft| draft.credential).and_then(|id| {
             credentials
@@ -564,6 +632,7 @@ impl HostForm {
         });
         let telnet_fields = cx.new(|cx| {
             let mut fields = SecretFields::new(secrets.clone(), None, window, cx);
+            fields.set_comfortable(true, cx);
             fields.enable_password_picker(store.clone(), window, cx);
             fields.set_password_placeholder(
                 t!("host.dialog.telnet_password_placeholder"),
@@ -670,6 +739,7 @@ impl HostForm {
         });
         let proxy_secret = cx.new(|cx| {
             let mut fields = SecretFields::new(secrets, None, window, cx);
+            fields.set_comfortable(true, cx);
             fields.set_password_placeholder(t!("host.dialog.optional"), window, cx);
             fields
         });
@@ -727,6 +797,7 @@ impl HostForm {
             .new(|cx| SelectState::new(monitor_ssh_labels, selected, window, cx).searchable(true));
 
         let subscriptions = vec![
+            cx.observe(&baud, |_, _, cx| cx.notify()),
             cx.observe(&flow, |_, _, cx| cx.notify()),
             cx.observe(&credential, |_, _, cx| cx.notify()),
             cx.observe(&fields, |_, _, cx| cx.notify()),
@@ -836,6 +907,7 @@ impl HostForm {
             monitor_ssh_ids,
             device,
             baud,
+            custom_baud_mode,
             device_bounds: Rc::new(Cell::new(Bounds::default())),
             baud_bounds: Rc::new(Cell::new(Bounds::default())),
             ports_button_bounds: Rc::new(Cell::new(Bounds::default())),
@@ -986,10 +1058,44 @@ impl HostForm {
     }
 
     fn set_baud(&mut self, baud: u32, window: &mut Window, cx: &mut Context<Self>) {
+        self.custom_baud_mode = false;
         self.baud.update(cx, |input, cx| {
-            input.set_value(baud.to_string(), window, cx)
+            input.set_placeholder(SerialSettings::default().baud.to_string(), window, cx);
+            input.set_value(baud.to_string(), window, cx);
         });
         self.dismiss_serial_menu(window, cx);
+    }
+
+    fn choose_custom_baud(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.custom_baud_mode = true;
+        let is_preset = self
+            .baud
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|rate| COMMON_BAUD_RATES.contains(&rate));
+        self.baud.update(cx, |input, cx| {
+            input.set_placeholder(t!("host.dialog.custom_baud_placeholder"), window, cx);
+            if is_preset {
+                input.set_value("", window, cx);
+            }
+        });
+        self.dismiss_serial_menu(window, cx);
+    }
+
+    fn is_custom_baud(&self, cx: &App) -> bool {
+        if self.custom_baud_mode {
+            return true;
+        }
+        self.baud
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<u32>()
+            .ok()
+            .is_some_and(|rate| !COMMON_BAUD_RATES.contains(&rate))
     }
 
     /// The device and line the form describes, or what is wrong with them.
@@ -1098,7 +1204,6 @@ impl HostForm {
                 .gap_2()
                 .child(
                     Checkbox::new("host-auto-reconnect")
-                        .small()
                         .label(t!("host.dialog.auto_reconnect"))
                         .checked(self.auto_reconnect)
                         .on_click(cx.listener(|this, checked, _, cx| {
@@ -1109,19 +1214,26 @@ impl HostForm {
                 .when(self.auto_reconnect, |view| {
                     view.child(
                         h_flex()
-                            .gap_2()
-                            .child(div().text_sm().child(t!("host.dialog.reconnect_delay")))
+                            .items_center()
+                            .gap_3()
                             .child(
-                                Input::new(&self.reconnect_delay)
-                                    .id("host-reconnect-delay")
-                                    .small(),
+                                div()
+                                    .text_sm()
+                                    .text_color(cx.theme().foreground)
+                                    .child(t!("host.dialog.reconnect_delay")),
+                            )
+                            .child(
+                                div().w(rems(7.)).child(host_input(
+                                    &self.reconnect_delay,
+                                    "host-reconnect-delay",
+                                )),
                             ),
                     )
                     .child(
                         div()
                             .id("host-reconnect-description")
                             .test_support()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(t!("host.dialog.reconnect_description")),
                     )
@@ -1132,7 +1244,7 @@ impl HostForm {
     fn name_field(&self, cx: &mut Context<Self>) -> Field {
         use crate::shared::HostMark;
         let field = Field::new().label(t!("host.dialog.name")).col_span(4);
-        let input = Input::new(&self.name).id("host-name").small();
+        let input = host_input(&self.name, "host-name");
         if self.temporary {
             return field.child(input);
         }
@@ -1159,7 +1271,7 @@ impl HostForm {
         .small();
         let row = input.prefix(preview).suffix(
             Button::new("host-icon-picker")
-                .xsmall()
+                .small()
                 .ghost()
                 .label(t!("host.icon.field"))
                 .icon(if self.icon_choices_open {
@@ -1189,7 +1301,6 @@ impl HostForm {
         let choice = |id, value: Option<SharedString>| {
             let selected = self.icon == value;
             Button::new(id)
-                .small()
                 .outline()
                 .selected(selected)
                 .toggled(selected)
@@ -1235,6 +1346,7 @@ impl HostForm {
                 .without_tooltip()
                 .small();
                 choice(key, Some(value))
+                    .small()
                     .w_full()
                     .min_w_0()
                     .justify_start()
@@ -1245,12 +1357,21 @@ impl HostForm {
             }));
         v_flex()
             .w_full()
+            .p_3()
             .gap_2()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
             .child(
                 h_flex()
                     .flex_wrap()
                     .gap_2()
-                    .child(choice("host-icon-auto", None).label(t!("host.icon.auto")))
+                    .child(
+                        choice("host-icon-auto", None)
+                            .small()
+                            .label(t!("host.icon.auto")),
+                    )
                     .child(
                         Button::new("host-icon-file")
                             .small()
@@ -1367,11 +1488,10 @@ impl HostForm {
                 .child(
                     h_flex()
                         .w_full()
-                        .gap_3()
+                        .gap_4()
                         .flex_wrap()
                         .child(
                             Checkbox::new("host-log-enabled")
-                                .small()
                                 .label(t!("host.dialog.log_file"))
                                 .checked(self.log_enabled)
                                 .on_click(cx.listener(|this, checked, _, cx| {
@@ -1381,7 +1501,6 @@ impl HostForm {
                         )
                         .child(
                             Checkbox::new("host-device-logs-enabled")
-                                .small()
                                 .label(t!("device_logs.host.enabled"))
                                 .checked(self.device_logs.enabled)
                                 .on_change(cx.listener(|this, checked, _, cx| {
@@ -1393,10 +1512,9 @@ impl HostForm {
                 .when(self.device_logs.enabled, |view| {
                     view.child(
                         v_flex()
-                            .gap_1()
+                            .gap_1p5()
                             .child(
                                 Checkbox::new("host-device-logs-elevated")
-                                    .small()
                                     .label(t!("device_logs.host.elevated"))
                                     .checked(self.device_logs.elevated)
                                     .on_change(cx.listener(|this, checked, _, cx| {
@@ -1406,7 +1524,7 @@ impl HostForm {
                             )
                             .child(
                                 div()
-                                    .text_xs()
+                                    .text_sm()
                                     .text_color(cx.theme().muted_foreground)
                                     .child(t!("device_logs.host.note")),
                             ),
@@ -1416,6 +1534,7 @@ impl HostForm {
                     view.child(
                         h_flex()
                             .w_full()
+                            .items_center()
                             .gap_2()
                             .child(
                                 div()
@@ -1430,7 +1549,7 @@ impl HostForm {
                             )
                             .child(
                                 Button::new("host-log-choose")
-                                    .small()
+                                    .outline()
                                     .label(t!("host.dialog.log_file_choose"))
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.choose_log_file(window, cx)
@@ -1439,7 +1558,6 @@ impl HostForm {
                             .when(self.log_directory.is_some(), |row| {
                                 row.child(
                                     Button::new("host-log-clear")
-                                        .small()
                                         .ghost()
                                         .label(t!("host.dialog.log_file_clear"))
                                         .on_click(cx.listener(|this, _, _, cx| {
@@ -1453,7 +1571,7 @@ impl HostForm {
                         div()
                             .id("host-log-description")
                             .test_support()
-                            .text_xs()
+                            .text_sm()
                             .text_color(cx.theme().muted_foreground)
                             .child(t!("host.dialog.log_file_description")),
                     )
@@ -1636,31 +1754,46 @@ impl HostForm {
             .test_support()
             .w_full()
             .mt_2()
+            .p_3()
             .gap_3()
+            .rounded(cx.theme().radius)
+            .border_1()
+            .border_color(cx.theme().border)
+            .bg(cx.theme().background)
             .when(self.protocol == ProtocolKind::Ssh, |body| {
                 body.child(
-                    Checkbox::new("host-legacy-algorithms")
-                        .label(t!("host.dialog.legacy_algorithms"))
-                        .checked(self.legacy_algorithms)
-                        .small()
-                        .on_click(cx.listener(|this, checked: &bool, _, cx| {
-                            this.legacy_algorithms = *checked;
-                            cx.notify();
-                        }))
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            Checkbox::new("host-legacy-algorithms")
+                                .label(t!("host.dialog.legacy_algorithms"))
+                                .checked(self.legacy_algorithms)
+                                .on_click(cx.listener(|this, checked: &bool, _, cx| {
+                                    this.legacy_algorithms = *checked;
+                                    cx.notify();
+                                })),
+                        )
                         .child(
                             div()
-                                .text_xs()
+                                .text_sm()
                                 .text_color(muted)
                                 .child(t!("host.dialog.legacy_algorithms_note")),
                         ),
                 )
             })
             .child(
-                Form::new().child(
+                host_form(1).child(
                     Field::new()
                         .label(t!("host.dialog.backspace"))
-                        .child(Select::new(&self.backspace).id("host-backspace").small())
-                        .description(t!("host.dialog.backspace_note")),
+                        .child(
+                            Select::new(&self.backspace)
+                                .id("host-backspace")
+                                .h_9()
+                                .text_base(),
+                        )
+                        .description_fn(|_, _| {
+                            div().text_sm().child(t!("host.dialog.backspace_note"))
+                        }),
                 ),
             );
         Field::new().col_span(4).label_indent(false).child(
@@ -1668,7 +1801,6 @@ impl HostForm {
                 .open(open)
                 .child(
                     Button::new("host-advanced")
-                        .small()
                         .ghost()
                         .label(t!("host.dialog.advanced"))
                         .icon(if open {
@@ -2206,7 +2338,7 @@ impl HostForm {
             Field::new()
                 .label(t!("host.dialog.user"))
                 .col_span(4)
-                .child(Input::new(&self.user).id("host-user").small()),
+                .child(host_input(&self.user, "host-user")),
         )
         .when(auth == AuthKind::Password, |form| {
             form.child(
@@ -2275,13 +2407,15 @@ impl HostForm {
                             .text_color(cx.theme().muted_foreground)
                             .child(empty.clone())
                     })
-                    .small(),
+                    .h_9()
+                    .text_base(),
             )
             .when_some(summary, |field, summary: SharedString| {
                 field.description_fn(move |_, _| {
                     div()
                         .id(summary_id)
                         .test_support()
+                        .text_sm()
                         .aria_label(summary.clone())
                         .child(summary.clone())
                 })
@@ -2299,6 +2433,7 @@ impl HostForm {
             .col_span(4)
             .child(
                 SegmentedControl::new("host-protocol")
+                    .large()
                     .selected_index(ProtocolKind::ALL.iter().position(|each| *each == protocol))
                     .on_change(cx.listener(|this, ix: &usize, window, cx| {
                         if let Some(protocol) = ProtocolKind::ALL.get(*ix) {
@@ -2322,8 +2457,8 @@ impl HostForm {
                     .w_full()
                     .items_center()
                     .px_2()
-                    .py_1p5()
-                    .text_xs()
+                    .py_2()
+                    .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(t!("host.dialog.looking_for_ports"))
                     .into_any_element(),
@@ -2333,8 +2468,8 @@ impl HostForm {
                     .w_full()
                     .items_center()
                     .px_2()
-                    .py_1p5()
-                    .text_xs()
+                    .py_2()
+                    .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .child(t!("host.dialog.no_ports"))
                     .into_any_element(),
@@ -2368,9 +2503,9 @@ impl HostForm {
                     .items_center()
                     .gap_1p5()
                     .px_2()
-                    .py_1()
+                    .py_1p5()
                     .rounded(cx.theme().radius)
-                    .text_xs()
+                    .text_sm()
                     .text_color(cx.theme().muted_foreground)
                     .cursor_pointer()
                     .hover(|this| {
@@ -2400,6 +2535,7 @@ impl HostForm {
 
     fn render_serial_rates_menu(&self, cx: &mut Context<Self>) -> AnyElement {
         let baud = self.baud.read(cx).value().trim().parse::<u32>().ok();
+        let custom_selected = self.is_custom_baud(cx);
         let items = COMMON_BAUD_RATES
             .iter()
             .enumerate()
@@ -2407,7 +2543,7 @@ impl HostForm {
                 self.serial_option_row(
                     ("host-serial-rate-option", ix),
                     SharedString::from(rate.to_string()),
-                    baud == Some(rate),
+                    !custom_selected && baud == Some(rate),
                     cx.listener(move |this, _, window, cx| {
                         this.set_baud(rate, window, cx);
                     }),
@@ -2415,12 +2551,69 @@ impl HostForm {
                 )
             })
             .collect();
+        let footer = v_flex()
+            .w_full()
+            .child(div().h(px(1.)).my_1().bg(cx.theme().border))
+            .child(
+                h_flex()
+                    .id("host-serial-rate-custom")
+                    .test_support()
+                    .aria_label(t!("host.dialog.custom_baud_rate"))
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .justify_between()
+                    .gap_2()
+                    .px_2()
+                    .py_1p5()
+                    .rounded(cx.theme().radius)
+                    .text_base()
+                    .cursor_pointer()
+                    .when(custom_selected, |this| {
+                        this.bg(cx.theme().tokens.accent)
+                            .text_color(cx.theme().accent_foreground)
+                    })
+                    .when(!custom_selected, |this| {
+                        this.text_color(cx.theme().popover_foreground)
+                            .hover(|this| {
+                                this.bg(cx.theme().accent.opacity(0.7))
+                                    .text_color(cx.theme().accent_foreground)
+                            })
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        GlobalState::suppress_text_selection(cx);
+                    })
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.choose_custom_baud(window, cx);
+                    }))
+                    .child(
+                        h_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .items_center()
+                            .gap_1p5()
+                            .child(
+                                Icon::new(crate::app::CatalogIcon::Pencil)
+                                    .xsmall()
+                                    .flex_shrink_0(),
+                            )
+                            .child(div().truncate().child(t!("host.dialog.custom_baud_rate"))),
+                    )
+                    .child(
+                        Icon::new(IconName::Check)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .when(!custom_selected, |icon| icon.invisible()),
+                    ),
+            )
+            .into_any_element();
         self.render_serial_field_menu(
             "host-serial-rates-menu",
             self.baud_bounds.get(),
             self.rates_button_bounds.clone(),
             items,
-            None,
+            Some(footer),
             cx,
         )
     }
@@ -2445,7 +2638,7 @@ impl HostForm {
             .px_2()
             .py_1()
             .rounded(cx.theme().radius)
-            .text_sm()
+            .text_base()
             .cursor_pointer()
             .when(selected, |this| {
                 this.bg(cx.theme().tokens.accent)
@@ -2515,7 +2708,7 @@ impl HostForm {
                             .id((ElementId::from(id), "items"))
                             .w_full()
                             .gap_y_0p5()
-                            .max_h(rems(16.))
+                            .max_h(rems(18.))
                             .overflow_y_scroll()
                             .track_scroll(&self.serial_menu_scroll)
                             .children(items),
@@ -2540,6 +2733,7 @@ impl HostForm {
     /// each character is framed on the next, four across.
     fn serial_fields(&self, form: Form, cx: &mut Context<Self>) -> Form {
         let open_menu = self.open_serial_menu;
+        let custom_baud = self.is_custom_baud(cx);
         let ports_toggle = div()
             .on_prepaint({
                 let bounds = self.ports_button_bounds.clone();
@@ -2548,7 +2742,7 @@ impl HostForm {
             .child(
                 Button::new("host-serial-ports")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .selected(open_menu == Some(SerialFieldMenu::Ports))
                     .icon(IconName::ChevronDown)
                     .tooltip(t!("host.dialog.serial_ports"))
@@ -2564,7 +2758,7 @@ impl HostForm {
             .child(
                 Button::new("host-serial-rates")
                     .ghost()
-                    .xsmall()
+                    .small()
                     .selected(open_menu == Some(SerialFieldMenu::Rates))
                     .icon(IconName::ChevronDown)
                     .tooltip(t!("host.dialog.baud_rates"))
@@ -2574,8 +2768,7 @@ impl HostForm {
             );
         // The device and its rate in a row of three: a quarter of the form
         // leaves no room for 115200 beside the rate's menu.
-        let line = Form::new()
-            .columns(3)
+        let line = host_form(3)
             .child(
                 Field::new()
                     .label(t!("host.dialog.serial_device"))
@@ -2590,10 +2783,7 @@ impl HostForm {
                                 move |rect, _, _| bounds.set(rect)
                             })
                             .child(
-                                Input::new(&self.device)
-                                    .id("host-serial-device")
-                                    .small()
-                                    .suffix(ports_toggle),
+                                host_input(&self.device, "host-serial-device").suffix(ports_toggle),
                             )
                             .when(open_menu == Some(SerialFieldMenu::Ports), |field| {
                                 field.child(self.render_serial_ports_menu(cx))
@@ -2612,157 +2802,205 @@ impl HostForm {
                                 let bounds = self.baud_bounds.clone();
                                 move |rect, _, _| bounds.set(rect)
                             })
-                            .child(
-                                Input::new(&self.baud)
-                                    .id("host-serial-baud")
-                                    .small()
-                                    .suffix(rates_toggle),
-                            )
+                            .child(host_input(&self.baud, "host-serial-baud").suffix(rates_toggle))
                             .when(open_menu == Some(SerialFieldMenu::Rates), |field| {
                                 field.child(self.render_serial_rates_menu(cx))
                             }),
                     ),
             );
-        form.child(Field::new().label_indent(false).col_span(4).child(line))
-            .child(
-                Field::new().label(t!("host.dialog.data_bits")).child(
-                    Select::new(&self.data_bits)
-                        .id("host-serial-data-bits")
-                        .small(),
-                ),
-            )
-            .child(
-                Field::new()
-                    .label(t!("host.dialog.parity"))
-                    .child(Select::new(&self.parity).id("host-serial-parity").small()),
-            )
-            .child(
-                Field::new().label(t!("host.dialog.stop_bits")).child(
-                    Select::new(&self.stop_bits)
-                        .id("host-serial-stop-bits")
-                        .small(),
-                ),
-            )
-            .child(
-                Field::new()
-                    .label(t!("host.dialog.flow_control"))
-                    .child(Select::new(&self.flow).id("host-serial-flow").small()),
-            )
-            .child(
-                Field::new().col_span(4).label_indent(false).child(
-                    v_flex()
-                        .gap_2()
-                        .child(
+        form.child(
+            Field::new().label_indent(false).col_span(4).child(
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(line)
+                    .when(custom_baud, |col| {
+                        col.child(
                             h_flex()
-                                .gap_4()
-                                .child(
-                                    Checkbox::new("host-serial-dtr")
-                                        .small()
-                                        .label(t!("serial.signals.dtr"))
-                                        .checked(self.serial_dtr)
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.serial_dtr = *checked;
-                                            cx.notify();
-                                        })),
-                                )
-                                .child(
-                                    Checkbox::new("host-serial-rts")
-                                        .small()
-                                        .label(t!("serial.signals.rts"))
-                                        .checked(self.serial_rts)
-                                        .disabled(
-                                            self.flow.read(cx).selected_index(cx).is_some_and(
-                                                |ix| {
-                                                    FlowControl::ALL.get(ix.row)
-                                                        == Some(&FlowControl::RtsCts)
-                                                },
-                                            ),
-                                        )
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.serial_rts = *checked;
-                                            cx.notify();
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_xs()
+                                .id("host-serial-custom-baud-hint")
+                                .test_support()
+                                .aria_label(t!("host.dialog.custom_baud_hint"))
+                                .items_center()
+                                .gap_1p5()
+                                .text_sm()
                                 .text_color(cx.theme().muted_foreground)
-                                .child(t!("serial.signals.help")),
-                        ),
-                ),
-            )
-            .child(
-                Field::new().col_span(4).label_indent(false).child(
-                    Collapsible::new()
-                        .open(self.serial_linux_shell && self.serial_shell_expanded)
-                        .child(
-                            h_flex()
-                                .w_full()
-                                .gap_2()
                                 .child(
-                                    Checkbox::new("host-serial-linux-shell")
-                                        .small()
-                                        .label(t!("serial.shell.enable"))
-                                        .checked(self.serial_linux_shell)
-                                        .tooltip(t!("serial.shell.description"))
-                                        .on_click(cx.listener(|this, checked, _, cx| {
-                                            this.serial_linux_shell = *checked;
-                                            this.serial_shell_expanded = *checked;
-                                            cx.notify();
-                                        })),
+                                    Tag::secondary()
+                                        .rounded_full()
+                                        .xsmall()
+                                        .child(t!("host.dialog.custom_baud_badge")),
                                 )
                                 .child(
-                                    Button::new("host-serial-shell-details")
-                                        .small()
-                                        .ghost()
-                                        .ml_auto()
-                                        .label(t!("serial.shell.settings"))
-                                        .icon(if self.serial_shell_expanded {
-                                            IconName::ChevronDown
-                                        } else {
-                                            IconName::ChevronRight
-                                        })
-                                        .disabled(!self.serial_linux_shell)
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.serial_shell_expanded =
-                                                !this.serial_shell_expanded;
-                                            cx.notify();
-                                        })),
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .child(t!("host.dialog.custom_baud_hint")),
                                 ),
                         )
-                        .content(
-                            Form::new()
-                                .mt_2()
-                                .child(
-                                    Field::new().label(t!("monitor.route.channel")).child(
-                                        Select::new(&self.monitor_channel)
-                                            .id("host-monitor-channel")
-                                            .small(),
+                    }),
+            ),
+        )
+        .child(
+            Field::new().label(t!("host.dialog.data_bits")).child(
+                Select::new(&self.data_bits)
+                    .id("host-serial-data-bits")
+                    .h_9()
+                    .text_base(),
+            ),
+        )
+        .child(
+            Field::new().label(t!("host.dialog.parity")).child(
+                Select::new(&self.parity)
+                    .id("host-serial-parity")
+                    .h_9()
+                    .text_base(),
+            ),
+        )
+        .child(
+            Field::new().label(t!("host.dialog.stop_bits")).child(
+                Select::new(&self.stop_bits)
+                    .id("host-serial-stop-bits")
+                    .h_9()
+                    .text_base(),
+            ),
+        )
+        .child(
+            Field::new().label(t!("host.dialog.flow_control")).child(
+                Select::new(&self.flow)
+                    .id("host-serial-flow")
+                    .h_9()
+                    .text_base(),
+            ),
+        )
+        .child(
+            Field::new().col_span(4).label_indent(false).child(
+                v_flex()
+                    .gap_2()
+                    .pt_1()
+                    .child(
+                        h_flex()
+                            .gap_5()
+                            .child(
+                                Checkbox::new("host-serial-dtr")
+                                    .label(t!("serial.signals.dtr"))
+                                    .checked(self.serial_dtr)
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.serial_dtr = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Checkbox::new("host-serial-rts")
+                                    .label(t!("serial.signals.rts"))
+                                    .checked(self.serial_rts)
+                                    .disabled(self.flow.read(cx).selected_index(cx).is_some_and(
+                                        |ix| {
+                                            FlowControl::ALL.get(ix.row)
+                                                == Some(&FlowControl::RtsCts)
+                                        },
+                                    ))
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.serial_rts = *checked;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("serial.signals.help")),
+                    ),
+            ),
+        )
+        .child(
+            Field::new().col_span(4).label_indent(false).child(
+                Collapsible::new()
+                    .open(self.serial_linux_shell && self.serial_shell_expanded)
+                    .child(
+                        h_flex()
+                            .w_full()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                Checkbox::new("host-serial-linux-shell")
+                                    .label(t!("serial.shell.enable"))
+                                    .checked(self.serial_linux_shell)
+                                    .tooltip(t!("serial.shell.description"))
+                                    .on_click(cx.listener(|this, checked, _, cx| {
+                                        this.serial_linux_shell = *checked;
+                                        this.serial_shell_expanded = *checked;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                Button::new("host-serial-shell-details")
+                                    .small()
+                                    .ghost()
+                                    .ml_auto()
+                                    .label(t!("serial.shell.settings"))
+                                    .icon(if self.serial_shell_expanded {
+                                        IconName::ChevronDown
+                                    } else {
+                                        IconName::ChevronRight
+                                    })
+                                    .disabled(!self.serial_linux_shell)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.serial_shell_expanded = !this.serial_shell_expanded;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .content(
+                        div()
+                            .w_full()
+                            .mt_2()
+                            .p_3()
+                            .rounded(cx.theme().radius)
+                            .border_1()
+                            .border_color(cx.theme().border)
+                            .bg(cx.theme().background)
+                            .child(
+                                host_form(1)
+                                    .child(
+                                        Field::new().label(t!("monitor.route.channel")).child(
+                                            Select::new(&self.monitor_channel)
+                                                .id("host-monitor-channel")
+                                                .h_9()
+                                                .text_base(),
+                                        ),
+                                    )
+                                    .child(
+                                        Field::new().label(t!("monitor.route.adb_device")).child(
+                                            host_input(&self.monitor_adb, "host-monitor-adb"),
+                                        ),
+                                    )
+                                    .child(
+                                        Field::new()
+                                            .label(t!("monitor.route.ssh_host"))
+                                            .child(
+                                                Select::new(&self.monitor_ssh)
+                                                    .id("host-monitor-ssh")
+                                                    .h_9()
+                                                    .text_base(),
+                                            )
+                                            .description_fn(|_, _| {
+                                                div()
+                                                    .text_sm()
+                                                    .child(t!("monitor.route.config_note"))
+                                            }),
                                     ),
-                                )
-                                .child(Field::new().label(t!("monitor.route.adb_device")).child(
-                                    Input::new(&self.monitor_adb).id("host-monitor-adb").small(),
-                                ))
-                                .child(
-                                    Field::new()
-                                        .label(t!("monitor.route.ssh_host"))
-                                        .child(
-                                            Select::new(&self.monitor_ssh)
-                                                .id("host-monitor-ssh")
-                                                .small(),
-                                        )
-                                        .description(t!("monitor.route.config_note")),
-                                ),
-                        ),
-                ),
-            )
+                            ),
+                    ),
+            ),
+        )
     }
 
     /// 「连接方式」: the choice, and below it what the choice needs.
     fn route_field(&self, cx: &mut Context<Self>) -> Field {
         let route = self.route;
         let choice = SegmentedControl::new("host-route")
+            .large()
             .selected_index(RouteChoice::ALL.iter().position(|each| *each == route))
             .on_change(cx.listener(|this, ix: &usize, _, cx| {
                 if let Some(route) = RouteChoice::ALL.get(*ix) {
@@ -2791,6 +3029,7 @@ impl HostForm {
                                 .rounded(cx.theme().radius)
                                 .border_1()
                                 .border_color(cx.theme().border)
+                                .bg(cx.theme().background)
                                 .child(details),
                         )
                     }),
@@ -2934,7 +3173,6 @@ impl HostForm {
         };
         let picker = div().id("jump-add").w_full().child(
             Combobox::new(&self.jump_picker)
-                .small()
                 .disabled(all_added)
                 .search_placeholder(t!("host.dialog.search_hosts"))
                 .empty(move |_, cx| {
@@ -2951,7 +3189,8 @@ impl HostForm {
                         .test_support()
                         .w_full()
                         .justify_center()
-                        .gap_1()
+                        .gap_1p5()
+                        .text_sm()
                         .child(Icon::new(IconName::Plus).xsmall())
                         .child(if all_added {
                             empty_note.clone()
@@ -2983,34 +3222,38 @@ impl HostForm {
         let password = self.proxy_secret.read(cx);
         v_flex()
             .w_full()
-            .gap_2()
+            .gap_3()
             .child(
-                Form::new()
-                    .columns(4)
+                host_form(4)
                     .child(
                         Field::new()
                             .label(t!("host.dialog.proxy_kind"))
                             .col_span(4)
-                            .child(Select::new(&self.proxy_kind).id("host-proxy-kind").small()),
+                            .child(
+                                Select::new(&self.proxy_kind)
+                                    .id("host-proxy-kind")
+                                    .h_9()
+                                    .text_base(),
+                            ),
                     )
                     .child(
                         Field::new()
                             .label(t!("host.dialog.proxy_address"))
                             .required(true)
                             .col_span(3)
-                            .child(Input::new(&self.proxy_host).id("host-proxy-host").small()),
+                            .child(host_input(&self.proxy_host, "host-proxy-host")),
                     )
                     .child(
                         Field::new()
                             .label(t!("host.dialog.port"))
                             .required(true)
-                            .child(Input::new(&self.proxy_port).id("host-proxy-port").small()),
+                            .child(host_input(&self.proxy_port, "host-proxy-port")),
                     )
                     .child(
                         Field::new()
                             .label(t!("host.dialog.user"))
                             .col_span(2)
-                            .child(Input::new(&self.proxy_user).id("host-proxy-user").small()),
+                            .child(host_input(&self.proxy_user, "host-proxy-user")),
                     )
                     .child(
                         Field::new()
@@ -3041,7 +3284,7 @@ fn available_jump_hosts(hosts: &[JumpHost], hops: &[Option<HostId>]) -> Vec<Jump
 }
 
 impl Render for HostForm {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let serial = self.protocol == ProtocolKind::Serial;
         // Whether the form saves a password of the host's own.
         let typed_password = match self.protocol {
@@ -3056,71 +3299,159 @@ impl Render for HostForm {
             (false, ProtocolKind::Telnet) => t!("host.dialog.telnet_no_keychain_note"),
             (false, _) => t!("host.dialog.no_keychain_note"),
         };
-        // Four columns so the address and its port share a row, as they are
-        // written (`host:port`), and a serial line's framing takes one row;
-        // every other field takes a row of its own.
-        let form = Form::new()
-            .columns(4)
+
+        // Primary card: Identity, protocol, connection & auth (or serial parameters).
+        // Keeping name, protocol, endpoint, and login in one card preserves a
+        // single vertical alignment spine across all primary fields.
+        let primary_form = host_form(4)
             .child(self.name_field(cx))
             .child(self.protocol_field(cx));
-        let form = match self.protocol {
-            ProtocolKind::Ssh => self.ssh_fields(form, cx),
-            ProtocolKind::Telnet => self.telnet_fields(form, cx),
-            ProtocolKind::Serial => self.serial_fields(form, cx),
+        let primary_form = match self.protocol {
+            ProtocolKind::Ssh => self.ssh_fields(primary_form, cx),
+            ProtocolKind::Telnet => self.telnet_fields(primary_form, cx),
+            ProtocolKind::Serial => self.serial_fields(primary_form, cx),
         };
-        let form = form.child(
-            Field::new()
-                .label(t!("host.dialog.terminal_encoding"))
-                .col_span(4)
-                .child(
-                    v_flex()
-                        .w_full()
-                        .gap_2()
+        let primary_body = v_flex().w_full().gap_3().child(primary_form).when(
+            !self.temporary && typed_password,
+            |section| {
+                section.child(
+                    h_flex()
+                        .items_center()
+                        .gap_1p5()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
                         .child(
-                            Select::new(&self.terminal_encoding)
-                                .id("host-terminal-encoding")
-                                .small(),
+                            Icon::new(crate::app::CatalogIcon::ShieldCheck)
+                                .xsmall()
+                                .flex_shrink_0(),
                         )
-                        .child(
-                            div()
-                                .id("host-terminal-encoding-note")
-                                .test_support()
-                                .w_full()
-                                .text_xs()
-                                .text_color(cx.theme().muted_foreground)
-                                .child(t!("host.dialog.terminal_encoding_description")),
-                        ),
-                ),
+                        .child(div().flex_1().min_w_0().child(secret_note.clone())),
+                )
+            },
         );
-        // What only a saved host has.
-        let form = if self.temporary {
-            form
-        } else {
-            form.child(
-                Field::new()
-                    .label(t!("host.dialog.group"))
-                    .col_span(4)
-                    .child(Select::new(&self.group).id("host-group").small()),
-            )
-            .when(!serial, |form| form.child(self.route_field(cx)))
-            .child(self.reconnect_field(cx))
-            .child(self.log_file_field(cx))
+        let primary_section = host_section(
+            if serial {
+                crate::app::CatalogIcon::CircuitBoard
+            } else {
+                crate::app::CatalogIcon::Plug
+            },
+            if serial {
+                t!("host.dialog.section_serial")
+            } else {
+                t!("host.dialog.section_connection")
+            },
+            primary_body,
+            cx,
+        );
+
+        // Secondary top card: Terminal encoding, group, and route.
+        let encoding_field = Field::new()
+            .label(t!("host.dialog.terminal_encoding"))
+            .col_span(4)
             .child(
-                Field::new()
-                    .label(t!("host.dialog.notes"))
-                    .col_span(4)
+                v_flex()
+                    .w_full()
+                    .gap_1p5()
+                    .child(
+                        Select::new(&self.terminal_encoding)
+                            .id("host-terminal-encoding")
+                            .h_9()
+                            .text_base(),
+                    )
                     .child(
                         div()
-                            .id("host-notes")
+                            .id("host-terminal-encoding-note")
                             .test_support()
                             .w_full()
-                            .child(Textarea::new(&self.notes).text_sm()),
+                            .text_sm()
+                            .text_color(cx.theme().muted_foreground)
+                            .child(t!("host.dialog.terminal_encoding_description")),
                     ),
-            )
-            .child(self.advanced_field(cx))
+            );
+        let preferences_form = if self.temporary {
+            host_form(4).child(encoding_field)
+        } else {
+            host_form(4)
+                .child(encoding_field)
+                .child(
+                    Field::new()
+                        .label(t!("host.dialog.group"))
+                        .col_span(4)
+                        .child(Select::new(&self.group).id("host-group").h_9().text_base()),
+                )
+                .when(!serial, |form| form.child(self.route_field(cx)))
         };
+        let preferences_section = host_section(
+            crate::app::CatalogIcon::Terminal,
+            if self.temporary {
+                t!("host.dialog.terminal_encoding")
+            } else {
+                t!("host.dialog.section_preferences")
+            },
+            preferences_form,
+            cx,
+        );
+
+        // Secondary bottom card: Automation, logs, notes, and advanced settings.
+        let options_section = (!self.temporary).then(|| {
+            let options_form = host_form(4)
+                .child(self.reconnect_field(cx))
+                .child(self.log_file_field(cx))
+                .child(
+                    Field::new()
+                        .label(t!("host.dialog.notes"))
+                        .col_span(4)
+                        .child(
+                            div()
+                                .id("host-notes")
+                                .test_support()
+                                .w_full()
+                                .child(Textarea::new(&self.notes).text_base()),
+                        ),
+                )
+                .child(self.advanced_field(cx));
+            host_section(
+                crate::app::CatalogIcon::Settings,
+                t!("host.dialog.section_options"),
+                options_form,
+                cx,
+            )
+        });
+
+        let two_columns = !self.temporary
+            && window.viewport_size().width
+                >= rems(TWO_COLUMN_MIN_WIDTH_REMS).to_pixels(window.rem_size());
+
+        let layout = if two_columns {
+            div()
+                .w_full()
+                .grid()
+                .grid_cols(12)
+                .gap_4()
+                .items_start()
+                .child(div().col_span(7).min_w_0().child(primary_section))
+                .child(
+                    v_flex()
+                        .col_span(5)
+                        .min_w_0()
+                        .gap_3()
+                        .child(preferences_section)
+                        .children(options_section),
+                )
+                .into_any_element()
+        } else {
+            v_flex()
+                .w_full()
+                .gap_3()
+                .child(primary_section)
+                .child(preferences_section)
+                .children(options_section)
+                .into_any_element()
+        };
+
         v_flex()
-            .gap_2()
+            .gap_3()
+            .pb_1()
             .w_full()
             .when(self.open_serial_menu.is_some(), |this| {
                 this.capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
@@ -3131,7 +3462,7 @@ impl Render for HostForm {
                     }
                 }))
             })
-            .child(form)
+            .child(layout)
             .when(self.temporary, |form| {
                 form.child(
                     div()
@@ -3143,18 +3474,10 @@ impl Render for HostForm {
                         .child(t!("host.dialog.temporary_note")),
                 )
             })
-            .when(!self.temporary && typed_password, |form| {
-                form.child(
-                    div()
-                        .text_xs()
-                        .text_color(cx.theme().muted_foreground)
-                        .child(secret_note),
-                )
-            })
             .when(self.has_tabs, |form| {
                 form.child(
                     div()
-                        .text_xs()
+                        .text_sm()
                         .text_color(cx.theme().muted_foreground)
                         .child(t!("host.dialog.next_connection_note")),
                 )
@@ -3170,12 +3493,12 @@ impl HostForm {
                 .label(t!("host.dialog.address"))
                 .required(true)
                 .col_span(3)
-                .child(Input::new(&self.address).id("host-address").small()),
+                .child(host_input(&self.address, "host-address")),
         )
         .child(
             Field::new()
                 .label(t!("host.dialog.port"))
-                .child(Input::new(&self.port).id("host-port").small()),
+                .child(host_input(&self.port, "host-port")),
         )
     }
 
@@ -3190,7 +3513,6 @@ impl HostForm {
                 Checkbox::new("host-telnet-auto-login")
                     .label(t!("host.dialog.telnet_auto_login"))
                     .checked(auto_login)
-                    .small()
                     .on_click(cx.listener(|this, checked: &bool, _, cx| {
                         this.telnet_auto_login = *checked;
                         cx.notify();
@@ -3206,6 +3528,7 @@ impl HostForm {
                 .col_span(4)
                 .child(
                     SegmentedControl::new("host-telnet-auth")
+                        .large()
                         .selected_index(TelnetSource::ALL.iter().position(|each| *each == source))
                         .on_change(cx.listener(|this, ix: &usize, _, cx| {
                             if let Some(source) = TelnetSource::ALL.get(*ix) {
@@ -3222,7 +3545,7 @@ impl HostForm {
                     Field::new()
                         .label(t!("host.dialog.user"))
                         .col_span(2)
-                        .child(Input::new(&self.telnet_user).id("host-telnet-user").small()),
+                        .child(host_input(&self.telnet_user, "host-telnet-user")),
                 )
                 .child(
                     Field::new()
@@ -3236,32 +3559,29 @@ impl HostForm {
                 ),
             TelnetSource::Credential => form.child(self.telnet_credential_field(cx)),
         };
-        let prompts = Form::new()
-            .columns(2)
+        let prompts = host_form(2)
             .child(
                 Field::new()
                     .label(t!("host.dialog.telnet_user_prompt"))
-                    .child(
-                        Input::new(&self.telnet_user_prompt)
-                            .id("host-telnet-user-prompt")
-                            .small(),
-                    ),
+                    .child(host_input(
+                        &self.telnet_user_prompt,
+                        "host-telnet-user-prompt",
+                    )),
             )
             .child(
                 Field::new()
                     .label(t!("host.dialog.telnet_password_prompt"))
-                    .child(
-                        Input::new(&self.telnet_password_prompt)
-                            .id("host-telnet-password-prompt")
-                            .small(),
-                    ),
+                    .child(host_input(
+                        &self.telnet_password_prompt,
+                        "host-telnet-password-prompt",
+                    )),
             );
         form.child(
             Field::new()
                 .label_indent(false)
                 .col_span(4)
                 .child(prompts)
-                .description(t!("host.dialog.telnet_prompt_note")),
+                .description_fn(|_, _| div().text_sm().child(t!("host.dialog.telnet_prompt_note"))),
         )
     }
 
@@ -3274,6 +3594,7 @@ impl HostForm {
                 .col_span(4)
                 .child(
                     SegmentedControl::new("host-auth-source")
+                        .large()
                         .selected_index(AuthSource::ALL.iter().position(|each| *each == source))
                         .on_change(cx.listener(|this, ix: &usize, _, cx| {
                             if let Some(source) = AuthSource::ALL.get(*ix) {
@@ -3287,6 +3608,7 @@ impl HostForm {
                         div()
                             .id("host-no-password-note")
                             .test_support()
+                            .text_sm()
                             .aria_label(t!("host.dialog.no_password_note"))
                             .child(t!("host.dialog.no_password_note"))
                     })
@@ -3462,8 +3784,11 @@ pub fn open_host_dialog(
     window.open_dialog(cx, {
         let form = form.clone();
         move |dialog, window, cx| {
+            let (width, max_width) = host_dialog_width(window, true);
             dialog
-                .title(title.clone())
+                .title(div().text_lg().font_semibold().child(title.clone()))
+                .w(width)
+                .max_w(max_width)
                 // Taller than most with a route's details open: it starts
                 // near the top and its body scrolls rather than run off the
                 // window. Dialog geometry is an API boundary that takes
@@ -3488,12 +3813,17 @@ pub fn open_host_dialog(
 fn form_footer(form: &Entity<HostForm>, commit_label: SharedString, cx: &App) -> DialogFooter {
     DialogFooter::new()
         .w_full()
+        .pt_3()
+        .border_t_1()
+        .border_color(cx.theme().border)
         .justify_between()
         .child(
             Button::new("test-connection")
+                .outline()
+                .h_9()
+                .px_3()
                 .label(t!("host.dialog.test_connection"))
                 .icon(crate::app::CatalogIcon::Plug)
-                .small()
                 .loading(form.read(cx).testing_connection)
                 .on_click({
                     let form = form.clone();
@@ -3508,16 +3838,22 @@ fn form_footer(form: &Entity<HostForm>, commit_label: SharedString, cx: &App) ->
             h_flex()
                 .gap_2()
                 .child(
-                    DialogClose::new()
-                        .child(Button::new("cancel").label(t!("common.cancel")).small()),
+                    DialogClose::new().child(
+                        Button::new("cancel")
+                            .outline()
+                            .h_9()
+                            .px_4()
+                            .label(t!("common.cancel")),
+                    ),
                 )
                 .child(
                     DialogAction::new().child(
                         Button::new("commit")
                             .primary()
+                            .h_9()
+                            .px_5()
                             .label(commit_label)
-                            .disabled(form.read(cx).importing_icon)
-                            .small(),
+                            .disabled(form.read(cx).importing_icon),
                     ),
                 ),
         )
@@ -3538,8 +3874,16 @@ pub fn open_temporary_connection_dialog(
     window.open_dialog(cx, {
         let form = form.clone();
         move |dialog, window, cx| {
+            let (width, max_width) = host_dialog_width(window, false);
             dialog
-                .title(t!("host.dialog.title_temporary"))
+                .title(
+                    div()
+                        .text_lg()
+                        .font_semibold()
+                        .child(t!("host.dialog.title_temporary")),
+                )
+                .w(width)
+                .max_w(max_width)
                 .margin_top(window.viewport_size().height * DIALOG_TOP)
                 .max_h(window.viewport_size().height * DIALOG_MAX_HEIGHT)
                 .overlay_closable(false)

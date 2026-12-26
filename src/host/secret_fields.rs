@@ -10,6 +10,7 @@ use gpui_kit::component::{
     h_flex,
     input::{Input, InputContentType, InputEvent, InputState},
 };
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use zeroize::Zeroizing;
 
@@ -43,6 +44,8 @@ pub struct SecretFields {
     /// What is typed stays in memory, as a 临时连接's password does, so the
     /// fields work without a keychain.
     in_memory: bool,
+    /// Match the host dialog's medium/comfortable form controls.
+    comfortable: bool,
     _key_path_subscription: Subscription,
 }
 
@@ -92,6 +95,7 @@ impl SecretFields {
             passphrase_loaded: false,
             password_picker: None,
             in_memory: false,
+            comfortable: false,
             _key_path_subscription: key_path_subscription,
         }
     }
@@ -107,6 +111,14 @@ impl SecretFields {
     /// fields work without a keychain.
     pub fn keep_in_memory(&mut self) {
         self.in_memory = true;
+    }
+
+    /// Render the password input and optional picker at comfortable form size.
+    pub(crate) fn set_comfortable(&mut self, comfortable: bool, cx: &mut Context<Self>) {
+        self.comfortable = comfortable;
+        if let Some(picker) = &self.password_picker {
+            picker.update(cx, |picker, _| picker.set_comfortable(comfortable));
+        }
     }
 
     /// Read what the keychain holds for the login being edited, off the UI
@@ -281,8 +293,12 @@ impl SecretFields {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let comfortable = self.comfortable;
         self.password_picker = Some(cx.new(|cx| {
-            crate::shared::SavedPasswordPicker::new(store, self.password.clone(), window, cx)
+            let mut picker =
+                crate::shared::SavedPasswordPicker::new(store, self.password.clone(), window, cx);
+            picker.set_comfortable(comfortable);
+            picker
         }));
     }
 
@@ -317,7 +333,8 @@ impl SecretFields {
     fn secret_input(&self, state: &Entity<InputState>, id: &'static str) -> Input {
         Input::new(state)
             .id(id)
-            .small()
+            .when(self.comfortable, |input| input.h_9().text_base())
+            .when(!self.comfortable, |input| input.small())
             .mask_toggle()
             .content_type(InputContentType::Password)
             .disabled(!self.in_memory && !self.keychain_available())
@@ -330,16 +347,26 @@ impl SecretFields {
         choose_id: &'static str,
         cx: &App,
     ) -> impl IntoElement + use<> {
-        let key_path = fields.read(cx).key_path.clone();
+        let read = fields.read(cx);
+        let key_path = read.key_path.clone();
+        let comfortable = read.comfortable;
         let fields = fields.clone();
         h_flex()
             .gap_2()
             .w_full()
-            .child(Input::new(&key_path).id(id).small().flex_1())
+            .child(
+                Input::new(&key_path)
+                    .id(id)
+                    .when(comfortable, |input| input.h_9().text_base())
+                    .when(!comfortable, |input| input.small())
+                    .flex_1(),
+            )
             .child(
                 Button::new(choose_id)
+                    .outline()
                     .label(t!("host.secret_fields.choose"))
-                    .small()
+                    .when(comfortable, |button| button.h_9().px_3())
+                    .when(!comfortable, |button| button.small())
                     .on_click(move |_, window, cx| {
                         fields.update(cx, |fields, cx| fields.choose_key(window, cx))
                     }),

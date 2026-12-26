@@ -181,7 +181,11 @@ impl CredentialForm {
                 .placeholder(DEFAULT_USER)
                 .default_value(draft.user.clone())
         });
-        let fields = cx.new(|cx| SecretFields::new(secrets, draft.key_path.clone(), window, cx));
+        let fields = cx.new(|cx| {
+            let mut fields = SecretFields::new(secrets, draft.key_path.clone(), window, cx);
+            fields.set_comfortable(true, cx);
+            fields
+        });
         if let Some(credential) = &credential {
             fields.update(cx, |fields, cx| {
                 fields.load_saved(
@@ -622,6 +626,7 @@ impl CredentialForm {
                 .is_some_and(|kept| fields.key_path(cx) == kept.as_ref());
 
         let sources = SegmentedControl::new("credential-key-source")
+            .large()
             .selected_index(KeySource::ALL.iter().position(|each| *each == source))
             .on_change(cx.listener(|this, ix: &usize, window, cx| {
                 if let Some(source) = KeySource::ALL.get(*ix) {
@@ -654,7 +659,7 @@ impl CredentialForm {
                     .child(
                         Textarea::new(&self.key_text)
                             .font_family(theme.mono_font_family.clone())
-                            .text_xs(),
+                            .text_sm(),
                     )
                     .into_any_element(),
             ),
@@ -675,6 +680,7 @@ impl CredentialForm {
                     .label(t!("credential.dialog.algorithm"))
                     .child(
                         SegmentedControl::new("credential-key-algorithm")
+                            .large()
                             .selected_index(
                                 KeyAlgorithm::ALL
                                     .iter()
@@ -755,8 +761,8 @@ fn public_key_box(line: SharedString, cx: &App) -> impl IntoElement + use<> {
                 .aria_label(line.clone())
                 .flex_1()
                 .min_w_0()
-                .h_6()
-                .px_2()
+                .h_9()
+                .px_3()
                 .flex()
                 .items_center()
                 .rounded(theme.radius)
@@ -764,7 +770,7 @@ fn public_key_box(line: SharedString, cx: &App) -> impl IntoElement + use<> {
                 .border_color(theme.border)
                 .bg(theme.muted)
                 .font_family(theme.mono_font_family.clone())
-                .text_xs()
+                .text_sm()
                 .child(div().w_full().truncate().child(line.clone())),
         )
         .child(
@@ -786,9 +792,11 @@ impl Render for CredentialForm {
         };
         let drops_kept_key = self.drops_kept_key(cx);
         let form = Form::new()
+            .label_text_size(rems(0.9375))
             .child(
                 Field::new().label(t!("credential.dialog.kind")).child(
                     SegmentedControl::new("credential-kind")
+                        .large()
                         .selected_index(CredentialKind::ALL.iter().position(|each| *each == kind))
                         .on_change(cx.listener(|this, ix: &usize, _, cx| {
                             if let Some(kind) = CredentialKind::ALL.get(*ix) {
@@ -802,12 +810,20 @@ impl Render for CredentialForm {
                 Field::new()
                     .label(t!("credential.dialog.name"))
                     .required(true)
-                    .child(Input::new(&self.name).id("credential-name").small()),
+                    .child(
+                        Input::new(&self.name)
+                            .id("credential-name")
+                            .h_9()
+                            .text_base(),
+                    ),
             )
             .child(
-                Field::new()
-                    .label(t!("credential.dialog.user"))
-                    .child(Input::new(&self.user).id("credential-user").small()),
+                Field::new().label(t!("credential.dialog.user")).child(
+                    Input::new(&self.user)
+                        .id("credential-user")
+                        .h_9()
+                        .text_base(),
+                ),
             );
         let form = match kind {
             CredentialKind::Password => form.child(
@@ -894,9 +910,15 @@ pub fn open_credential_dialog(
     };
     window.open_dialog(cx, {
         let form = form.clone();
-        move |dialog, _, _| {
+        move |dialog, window, _| {
             dialog
-                .title(title.clone())
+                .title(
+                    div()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(title.clone()),
+                )
+                .w(rems(36.).to_pixels(window.rem_size()))
                 // Closed by its buttons or Escape, not by a click beside it.
                 .overlay_closable(false)
                 .child(form.clone())

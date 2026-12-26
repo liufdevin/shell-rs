@@ -481,6 +481,12 @@ fn serve_shell(
                     pending_input.clear();
                 }
             }
+            if let Some(command) = shell.poll_transfer() {
+                if let Some(active) = exchange.as_mut() {
+                    active.take_over();
+                }
+                port.write_all(&command)?;
+            }
             if let Some(script) = shell.poll() {
                 lines.extend(script);
                 next_line = Instant::now();

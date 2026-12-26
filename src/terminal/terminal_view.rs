@@ -1480,6 +1480,12 @@ impl TerminalView {
             .problem()
     }
 
+    pub(crate) fn reset_serial_service_retry(&self, cx: &App) {
+        if let Some(service) = self.shared_serial_services(cx) {
+            service.retry_now();
+        }
+    }
+
     pub(crate) fn retry_serial_services(&self, cx: &App) {
         if let Some(service) = self.shared_serial_services(cx) {
             let failed = service.status().problem().is_some();

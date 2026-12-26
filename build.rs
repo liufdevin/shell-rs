@@ -3,10 +3,7 @@
 //! fills. Other platforms take the icon from their package (`packaging/`).
 
 fn main() {
-    let display_version = match env!("CARGO_PKG_VERSION") {
-        "0.1.26-beta-4" => "01.26-beta-4",
-        version => version,
-    };
+    let display_version = env!("CARGO_PKG_VERSION");
     println!("cargo:rustc-env=SHELLLF_DISPLAY_VERSION={display_version}");
     println!("cargo:rerun-if-changed=build.rs");
     // The text `rust_i18n::i18n!` reads while compiling, which the macro

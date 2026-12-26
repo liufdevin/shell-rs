@@ -498,3 +498,69 @@ fn disconnected_ssh_retries_only_the_selected_host_and_recovers() {
     assert!(service.status().problem().is_none());
     assert_eq!(provider.calls.load(Ordering::SeqCst), 2);
 }
+
+#[test]
+fn auto_mode_falls_back_to_serial_silently_when_busy_or_without_adb_ssh() {
+    let provider = Arc::new(Provider::default());
+    provider.unavailable.store(true, Ordering::Release);
+    let busy = Arc::new(AtomicBool::new(true));
+    let network_probes = Arc::new(AtomicUsize::new(0));
+    let (sender, receiver) = mpsc::channel();
+    let busy_thread = busy.clone();
+    let probes_thread = network_probes.clone();
+    let serial = std::thread::spawn(move || {
+        while let Ok(command) = receiver.recv() {
+            let (is_monitor, request) = match command {
+                TerminalTransportCommand::Monitor(request) => (true, request),
+                TerminalTransportCommand::Exec(request) => (false, request),
+                _ => panic!("unexpected serial command"),
+            };
+            if is_monitor && busy_thread.load(Ordering::Acquire) {
+                let _ = request
+                    .reply
+                    .send(Err(crate::terminal::MONITOR_PAUSED.into()));
+                continue;
+            }
+            if request.command == crate::serial::files::NETWORK_COMMAND {
+                probes_thread.fetch_add(1, Ordering::SeqCst);
+                let _ = request.reply.send(Ok(
+                    "@@boot_id\n00000000-0000-4000-8000-000000000001\n@@user\nroot\n".into(),
+                ));
+            } else {
+                let _ = request.reply.send(Ok(request.command));
+            }
+        }
+    });
+
+    let service = SerialServices::new(provider.clone(), MonitorSettings::default(), vec![]);
+    // While serial is busy, Auto mode returns MONITOR_PAUSED without probing empty
+    // identity against ADB/SSH or flashing a discovery error banner.
+    assert_eq!(
+        result(service.execute_with_serial(Some(sender.clone()), "stat".into(), None)).unwrap_err(),
+        crate::terminal::MONITOR_PAUSED
+    );
+    assert_eq!(provider.discoveries.load(Ordering::SeqCst), 0);
+    assert!(service.status().problem().is_none());
+
+    // Once serial becomes idle, discovery runs once, fails quietly, and serial
+    // fallback serves both NETWORK_COMMAND (without duplicating it) and monitor reads.
+    busy.store(false, Ordering::Release);
+    let identity_out = result(service.execute(
+        Some(sender.clone()),
+        crate::serial::files::NETWORK_COMMAND.into(),
+    ))
+    .unwrap();
+    assert!(identity_out.contains("00000000-0000-4000-8000-000000000001"));
+    assert_eq!(provider.discoveries.load(Ordering::SeqCst), 1);
+    assert_eq!(network_probes.load(Ordering::SeqCst), 1);
+    assert!(service.status().problem().is_none());
+
+    assert_eq!(
+        result(service.execute_with_serial(Some(sender.clone()), "stat".into(), None)).unwrap(),
+        "stat"
+    );
+    assert!(service.status().problem().is_none());
+    drop(service);
+    drop(sender);
+    serial.join().unwrap();
+}

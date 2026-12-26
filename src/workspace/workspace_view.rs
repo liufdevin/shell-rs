@@ -4315,7 +4315,25 @@ impl Workspace {
     }
 
     fn on_quick_connect(&mut self, _: &QuickConnect, window: &mut Window, cx: &mut Context<Self>) {
-        open_quick_connect_dialog(self.store.clone(), self.focus_handle.clone(), window, cx);
+        let connected: HashSet<HostId> = self
+            .terminals
+            .values()
+            .filter(|panel| panel.read(cx).connection_state(cx).is_connected())
+            .map(|panel| panel.read(cx).host_id())
+            .chain(
+                self.explorers
+                    .values()
+                    .filter(|panel| panel.read(cx).connection_state().is_connected())
+                    .map(|panel| panel.read(cx).host_id()),
+            )
+            .collect();
+        open_quick_connect_dialog(
+            self.store.clone(),
+            &connected,
+            self.focus_handle.clone(),
+            window,
+            cx,
+        );
     }
 
     /// 在主机列表中定位, from a tab's menu: the host list shown, the
@@ -5571,8 +5589,12 @@ impl Workspace {
             } else {
                 None
             };
+        let active_terminal = match self.active_tab {
+            Some(CenterTab::Terminal(id)) => self.terminals.get(&id).cloned(),
+            _ => None,
+        };
         let board = self.board_status(cx);
-        let status = status.with_system_info(system_info, board, cx);
+        let status = status.with_context(system_info, board, active_terminal, cx);
         let sidebar = self.sidebar_showing(cx);
         let active_host = self.tab_in_window(window).and_then(|tab| match tab {
             CenterTab::Terminal(id) => self
