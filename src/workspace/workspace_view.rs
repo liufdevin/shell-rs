@@ -2364,14 +2364,15 @@ impl Workspace {
             .hosts()
             .iter()
             .filter(|host| host.is_ssh())
-            .filter_map(|host| store.login(host.id))
-            .map(|login| {
+            .filter_map(|host| {
+                let login = store.login(host.id)?;
                 let target = format!("{}@{}", login.user, login.host);
-                if login.port == 22 {
+                let command = if login.port == 22 {
                     format!("ssh {target}")
                 } else {
                     format!("ssh -p {} {target}", login.port)
-                }
+                };
+                Some((host.name.to_string(), command))
             })
             .collect();
         self.command_terminal_history

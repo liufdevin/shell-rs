@@ -359,8 +359,8 @@ terminal.zmodem.busy:
   zh-CN: 终端正在用 ZMODEM 传输文件
   en: The terminal is transferring files with ZMODEM.
 terminal.command.welcome:
-  zh-CN: ShellLF 命令终端 · 输入 ssh 用户名@地址 连接，不保存到主机列表；help 查看用法
-  en: ShellLF command terminal · Connect with ssh user@host without saving a host; type help for usage
+  zh-CN: "ShellLF 命令终端 · ssh 用户名@地址 临时连接，不保存主机\r\nTab 补全主机和命令 · Ctrl+R 搜索历史 · help 查看用法"
+  en: "ShellLF command terminal · Connect with ssh user@host without saving the host\r\nTab completes hosts and commands · Ctrl+R searches history · help shows usage"
 terminal.command.title:
   zh-CN: ShellLF 命令终端
   en: ShellLF command terminal
@@ -374,11 +374,17 @@ terminal.command.closed:
   zh-CN: 命令终端已关闭
   en: Command terminal closed
 terminal.command.usage:
-  zh-CN: 用法：ssh 用户名@地址 [-p 端口] 或 ssh -l 用户名 地址；history 查看历史，history -c 清空历史，Ctrl+R 搜索历史，exit 退出命令提示符
-  en: "Usage: ssh user@host [-p port] or ssh -l user host; history lists commands, history -c clears them, Ctrl+R searches; exit ends the command prompt"
+  zh-CN: "用法：ssh 用户名@地址 [-p 端口] 或 ssh -l 用户名 地址\r\n输入 ssh 和主机名或部分地址，按 Tab 选择已保存的主机。\r\nCtrl+R 搜索历史，再按一次查看更早的匹配。Ctrl+L 清屏。\r\nhistory 查看历史 · history -c 清空历史 · exit 退出命令提示符"
+  en: "Usage: ssh user@host [-p port] or ssh -l user host\r\nType ssh and a name or partial address, then press Tab to choose a saved host.\r\nCtrl+R searches history. Press again for older matches. Ctrl+L clears the screen.\r\nhistory lists commands · history -c clears history · exit ends the prompt"
 terminal.command.history_search:
-  zh-CN: 搜索：%{query}（再按 Ctrl+R 查找更早的匹配）
-  en: "Search: %{query} (press Ctrl+R again for an earlier match)"
+  zh-CN: 搜索历史
+  en: Search history
+terminal.command.menu_hint:
+  zh-CN: ↑↓ 选择 · Tab 或 → 填入 · Enter 执行 · Esc 取消
+  en: "↑↓ Select · Tab or → Fill · Enter Run · Esc Cancel"
+terminal.command.no_matches:
+  zh-CN: 无匹配命令 · 退格修改关键词 · Esc 取消
+  en: "No matches · Backspace to edit · Esc to cancel"
 terminal.command.history_empty:
   zh-CN: 还没有命令历史。
   en: No command history yet.

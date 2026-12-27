@@ -8,7 +8,7 @@ pub(crate) type SharedCommandHistory = Arc<Mutex<CommandHistory>>;
 #[derive(Default)]
 pub(crate) struct CommandHistory {
     commands: Vec<String>,
-    candidates: Vec<String>,
+    candidates: Vec<(String, String)>,
     path: Option<PathBuf>,
     loaded: bool,
 }
@@ -18,7 +18,8 @@ impl CommandHistory {
         Arc::new(Mutex::new(Self::default()))
     }
 
-    pub(crate) fn set_candidates(&mut self, candidates: Vec<String>) {
+    pub(crate) fn set_candidates(&mut self, mut candidates: Vec<(String, String)>) {
+        candidates.retain(|(_, command)| kept(command));
         self.candidates = candidates;
     }
 
@@ -71,6 +72,7 @@ impl CommandHistory {
         self.commands
             .iter()
             .rev()
+            .chain(self.candidates.iter().map(|(_, command)| command))
             .find(|command| command.len() > prefix.len() && command.starts_with(prefix))
             .cloned()
     }
@@ -78,11 +80,31 @@ impl CommandHistory {
     pub(super) fn candidates(&mut self, prefix: &str) -> Vec<String> {
         self.load();
         let mut seen = std::collections::HashSet::new();
+        let target = prefix
+            .strip_prefix("ssh ")
+            .map(str::trim_start)
+            .filter(|target| {
+                !target.is_empty()
+                    && !target.starts_with('-')
+                    && !target.contains(char::is_whitespace)
+            })
+            .map(str::to_lowercase);
+        let saved = self.candidates.iter().filter_map(|(name, command)| {
+            let matches = command.starts_with(prefix)
+                || target.as_ref().is_some_and(|target| {
+                    name.to_lowercase().contains(target)
+                        || command
+                            .rsplit_once(' ')
+                            .is_some_and(|(_, endpoint)| endpoint.to_lowercase().contains(target))
+                });
+            matches.then_some(command)
+        });
         self.commands
             .iter()
             .rev()
-            .chain(self.candidates.iter())
-            .filter(|command| command.starts_with(prefix) && command.as_str() != prefix)
+            .filter(|command| command.starts_with(prefix))
+            .chain(saved)
+            .filter(|command| command.as_str() != prefix)
             .filter(|command| seen.insert(command.as_str()))
             .take(100)
             .cloned()
@@ -92,10 +114,11 @@ impl CommandHistory {
     pub(super) fn search(&mut self, query: &str) -> Vec<String> {
         self.load();
         let mut seen = std::collections::HashSet::new();
+        let query = query.to_lowercase();
         self.commands
             .iter()
             .rev()
-            .filter(|command| command.contains(query))
+            .filter(|command| query.is_empty() || command.to_lowercase().contains(&query))
             .filter(|command| seen.insert(command.as_str()))
             .cloned()
             .collect()

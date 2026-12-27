@@ -107,7 +107,6 @@ pub(crate) fn command_terminal_factory_with_history(
 }
 
 const PROMPT: &[u8] = b"ShellLF> ";
-const SEARCH_PROMPT: &[u8] = b"(history search) ";
 const MENU_ROWS: usize = 8;
 
 #[derive(Default)]
@@ -120,16 +119,18 @@ struct LineEditor {
     menu: Option<CommandMenu>,
 }
 
-enum CommandMenu {
-    Complete {
-        items: Vec<String>,
-        at: usize,
-    },
-    Search {
-        query: String,
-        items: Vec<String>,
-        at: usize,
-    },
+struct CommandMenu {
+    draft: Vec<u8>,
+    cursor: usize,
+    items: Vec<String>,
+    at: usize,
+    searching: bool,
+}
+
+impl CommandMenu {
+    fn selected(&self) -> Option<&str> {
+        self.items.get(self.at).map(String::as_str)
+    }
 }
 
 struct HistoryNavigation {
@@ -140,15 +141,8 @@ struct HistoryNavigation {
 }
 
 impl LineEditor {
-    fn prompt(&self) -> &[u8] {
-        match self.menu {
-            Some(CommandMenu::Search { .. }) => SEARCH_PROMPT,
-            _ => PROMPT,
-        }
-    }
-
-    fn show_completion(&mut self, accept_first: bool) -> bool {
-        let prefix = String::from_utf8_lossy(&self.line).trim_end().to_owned();
+    fn show_completion(&mut self) -> bool {
+        let prefix = String::from_utf8_lossy(&self.line);
         let items = self
             .history
             .lock()
@@ -157,29 +151,25 @@ impl LineEditor {
         if items.is_empty() {
             return false;
         }
-        if accept_first {
-            self.line = items[0].as_bytes().to_vec();
-            self.cursor = self.line.len();
-        }
-        self.menu = Some(CommandMenu::Complete { items, at: 0 });
+        self.menu = Some(CommandMenu {
+            draft: std::mem::replace(&mut self.line, items[0].as_bytes().to_vec()),
+            cursor: self.cursor,
+            items,
+            at: 0,
+            searching: false,
+        });
+        self.cursor = self.line.len();
         true
     }
 
     fn accept_completion(&mut self) -> bool {
-        let Some(menu) = &self.menu else {
+        let Some(command) = self.menu.as_ref().and_then(CommandMenu::selected) else {
             return false;
         };
-        let (items, at) = match menu {
-            CommandMenu::Complete { items, at } | CommandMenu::Search { items, at, .. } => {
-                (items, *at)
-            }
-        };
-        let Some(command) = items.get(at).cloned() else {
-            return false;
-        };
-        self.line = command.into_bytes();
+        self.line = command.as_bytes().to_vec();
         self.cursor = self.line.len();
         self.menu = None;
+        self.navigation = None;
         true
     }
 
@@ -187,50 +177,56 @@ impl LineEditor {
         let Some(menu) = &mut self.menu else {
             return false;
         };
-        let (items, at) = match menu {
-            CommandMenu::Complete { items, at } | CommandMenu::Search { items, at, .. } => {
-                (items, at)
-            }
-        };
-        if items.is_empty() {
+        let count = menu.items.len();
+        if count < 2 {
             return false;
         }
-        *at = if down {
-            (*at + 1) % items.len()
-        } else {
-            (*at + items.len() - 1) % items.len()
-        };
-        self.line = items[*at].as_bytes().to_vec();
-        self.cursor = self.line.len();
+        menu.at = (menu.at + if down { 1 } else { count - 1 }) % count;
+        if !menu.searching {
+            self.line = menu.items[menu.at].as_bytes().to_vec();
+            self.cursor = self.line.len();
+        }
         true
     }
 
     fn start_search(&mut self) -> bool {
-        if let Some(CommandMenu::Search { items, at, .. }) = &mut self.menu {
-            if items.is_empty() {
-                return false;
-            }
-            *at = (*at + items.len() - 1) % items.len();
-            self.line = items[*at].as_bytes().to_vec();
-            self.cursor = self.line.len();
-            return true;
+        if self.menu.as_ref().is_some_and(|menu| menu.searching) {
+            return self.menu_move(true);
         }
-        let query = String::from_utf8_lossy(&self.line).trim_end().to_owned();
-        let items = self
-            .history
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .search(&query);
-        if items.is_empty() {
-            return false;
-        }
-        self.line = items[0].as_bytes().to_vec();
-        self.cursor = self.line.len();
-        self.menu = Some(CommandMenu::Search {
-            query,
-            items,
+        self.cancel_menu();
+        self.menu = Some(CommandMenu {
+            draft: self.line.clone(),
+            cursor: self.cursor,
+            items: Vec::new(),
             at: 0,
+            searching: true,
         });
+        self.edited();
+        true
+    }
+
+    fn edited(&mut self) {
+        self.navigation = None;
+        if let Some(menu) = &mut self.menu
+            && menu.searching
+        {
+            menu.items = self
+                .history
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .search(&String::from_utf8_lossy(&self.line));
+            menu.at = 0;
+        } else {
+            self.menu = None;
+        }
+    }
+
+    fn cancel_menu(&mut self) -> bool {
+        let Some(menu) = self.menu.take() else {
+            return false;
+        };
+        self.line = menu.draft;
+        self.cursor = menu.cursor;
         true
     }
 
@@ -279,41 +275,21 @@ impl LineEditor {
 
     fn suggestion(&self) -> Option<String> {
         let line = String::from_utf8_lossy(&self.line);
-        let line = line.trim_end();
-        if self.cursor != self.line.len() {
+        if self.menu.is_some() || self.cursor != self.line.len() {
             return None;
         }
         self.history
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .suggestion(line)
-            .map(|command| command.strip_prefix(line).unwrap_or_default().to_owned())
-            .filter(|suffix| !suffix.is_empty())
+            .suggestion(&line)
+            .map(|command| command[line.len()..].to_owned())
     }
 
     fn complete(&mut self) -> bool {
         if self.menu.is_some() {
             return self.accept_completion();
         }
-        self.show_completion(true)
-    }
-
-    fn complete_suggestion(&mut self) -> bool {
-        let line = String::from_utf8_lossy(&self.line);
-        let line = line.trim_end().to_owned();
-        let Some(command) = self
-            .history
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .suggestion(&line)
-        else {
-            return false;
-        };
-        self.line = command.into_bytes();
-        self.cursor = self.line.len();
-        self.navigation = None;
-        self.menu = None;
-        true
+        self.show_completion()
     }
 
     fn record(&mut self) {
@@ -334,8 +310,7 @@ impl LineEditor {
         self.line
             .splice(self.cursor..self.cursor, pending.iter().copied());
         self.cursor += pending.len();
-        self.navigation = None;
-        self.menu = None;
+        self.edited();
         true
     }
 
@@ -353,7 +328,13 @@ impl LineEditor {
             return self.accept_completion();
         }
         if self.cursor == self.line.len() {
-            return self.complete_suggestion() || self.show_completion(true);
+            let Some(suffix) = self.suggestion() else {
+                return false;
+            };
+            self.line.extend_from_slice(suffix.as_bytes());
+            self.cursor = self.line.len();
+            self.navigation = None;
+            return true;
         }
         let cursor = next_boundary(&self.line, self.cursor);
         if cursor == self.cursor {
@@ -382,7 +363,7 @@ impl LineEditor {
         }
         self.line.drain(start..self.cursor);
         self.cursor = start;
-        self.navigation = None;
+        self.edited();
         true
     }
 
@@ -392,18 +373,30 @@ impl LineEditor {
             return false;
         }
         self.line.drain(self.cursor..end);
-        self.navigation = None;
+        self.edited();
         true
     }
 
     fn delete_to_end(&mut self) -> bool {
-        let changed = self.cursor < self.line.len();
+        if self.cursor == self.line.len() {
+            return false;
+        }
         self.line.truncate(self.cursor);
-        self.navigation = None;
-        changed
+        self.edited();
+        true
     }
 
     fn delete_word(&mut self) -> bool {
+        let end = self.cursor;
+        if !self.word_left() {
+            return false;
+        }
+        self.line.drain(self.cursor..end);
+        self.edited();
+        true
+    }
+
+    fn word_left(&mut self) -> bool {
         let mut start = self.cursor;
         while start > 0 && self.line[start - 1].is_ascii_whitespace() {
             start -= 1;
@@ -414,9 +407,22 @@ impl LineEditor {
         if start == self.cursor {
             return false;
         }
-        self.line.drain(start..self.cursor);
         self.cursor = start;
-        self.navigation = None;
+        true
+    }
+
+    fn word_right(&mut self) -> bool {
+        let mut end = self.cursor;
+        while end < self.line.len() && !self.line[end].is_ascii_whitespace() {
+            end = next_boundary(&self.line, end);
+        }
+        while end < self.line.len() && self.line[end].is_ascii_whitespace() {
+            end = next_boundary(&self.line, end);
+        }
+        if end == self.cursor {
+            return false;
+        }
+        self.cursor = end;
         true
     }
 
@@ -429,54 +435,84 @@ impl LineEditor {
     }
 
     fn text(&self) -> String {
+        if let Some(menu) = &self.menu {
+            return menu.selected().unwrap_or_default().trim().to_owned();
+        }
         String::from_utf8_lossy(&self.line).trim().to_owned()
     }
 
-    fn redraw(&self, events: &Sender<TerminalTransportEvent>) {
+    fn redraw(&self, events: &Sender<TerminalTransportEvent>, size: TerminalSize) {
+        let width = size.columns().saturating_sub(1);
         let mut output = b"\r\x1b[J".to_vec();
-        let prompt = self.prompt();
-        output.extend_from_slice(prompt);
-        output.extend_from_slice(&self.line);
-        let suggestion = self.suggestion();
-        let hint = suggestion.as_deref().unwrap_or_default();
-        if !hint.is_empty() {
+        let mut before = if self.menu.as_ref().is_some_and(|menu| menu.searching) {
+            format!("{}> ", t!("terminal.command.history_search")).into_bytes()
+        } else {
+            PROMPT.to_vec()
+        };
+        before.extend_from_slice(&self.line[..self.cursor]);
+        let after = String::from_utf8_lossy(&self.line[self.cursor..]);
+        let mut cursor = display_columns(&before);
+        let left_limit = if cursor > width {
+            width - display_columns(after.as_bytes()).min(width / 2)
+        } else {
+            width
+        };
+        let mut start = 0;
+        while cursor > left_limit {
+            let end = next_boundary(&before, start);
+            cursor -= display_columns(&before[start..end]);
+            start = end;
+        }
+        output.extend_from_slice(&before[start..]);
+        let remaining = width - cursor;
+        output.extend_from_slice(fit_columns(&after, remaining).as_bytes());
+        if let Some(hint) = self.suggestion() {
             output.extend_from_slice(b"\x1b[2m");
-            output.extend_from_slice(hint.as_bytes());
+            output.extend_from_slice(fit_columns(&hint, remaining).as_bytes());
             output.extend_from_slice(b"\x1b[0m");
         }
-        let columns = display_columns(&self.line[self.cursor..]) + display_columns(hint.as_bytes());
-        if columns > 0 {
-            output.extend_from_slice(format!("\x1b[{columns}D").as_bytes());
-        }
-        if let Some(menu) = &self.menu {
-            let (items, at) = match menu {
-                CommandMenu::Complete { items, at } | CommandMenu::Search { items, at, .. } => {
-                    (items, *at)
-                }
-            };
-            output.extend_from_slice(b"\x1b[s");
-            if let CommandMenu::Search { query, .. } = menu {
-                output.extend_from_slice(b"\r\n\x1b[2m");
-                output.extend_from_slice(
-                    t!("terminal.command.history_search", query = query).as_bytes(),
-                );
-                output.extend_from_slice(b"\x1b[0m");
-            }
-            let start = at.saturating_sub(MENU_ROWS.saturating_sub(1) / 2);
-            for (ix, item) in items.iter().enumerate().skip(start).take(MENU_ROWS) {
+        if let Some(menu) = &self.menu
+            && size.rows() > 1
+        {
+            let available = size.rows() - 1;
+            let rows = MENU_ROWS
+                .min(available.saturating_sub(1).max(1))
+                .min(menu.items.len());
+            let start = menu
+                .at
+                .saturating_sub(rows / 2)
+                .min(menu.items.len() - rows);
+            for (ix, item) in menu.items.iter().enumerate().skip(start).take(rows) {
                 output.extend_from_slice(b"\r\n");
-                if ix == at {
-                    output.extend_from_slice(b"\x1b[1;36m> ");
-                } else {
-                    output.extend_from_slice(b"  ");
+                if ix == menu.at {
+                    output.extend_from_slice(b"\x1b[1;7m");
                 }
-                output.extend_from_slice(item.as_bytes());
-                if ix == at {
+                let marker = if ix == menu.at { "> " } else { "  " };
+                output.extend_from_slice(fit_columns(marker, width).as_bytes());
+                output.extend_from_slice(fit_columns(item, width.saturating_sub(2)).as_bytes());
+                if ix == menu.at {
                     output.extend_from_slice(b"\x1b[0m");
                 }
             }
-            output.extend_from_slice(b"\x1b[u");
+            let hint_row = rows < available;
+            if hint_row {
+                let hint = if rows == 0 {
+                    t!("terminal.command.no_matches").to_string()
+                } else {
+                    format!(
+                        "{}/{}  {}",
+                        menu.at + 1,
+                        menu.items.len(),
+                        t!("terminal.command.menu_hint")
+                    )
+                };
+                output.extend_from_slice(b"\r\n\x1b[2m");
+                output.extend_from_slice(fit_columns(&hint, width).as_bytes());
+                output.extend_from_slice(b"\x1b[0m");
+            }
+            output.extend_from_slice(format!("\x1b[{}A", rows + usize::from(hint_row)).as_bytes());
         }
+        output.extend_from_slice(format!("\x1b[{}G", cursor + 1).as_bytes());
         send_event(events, TerminalTransportEvent::Output(output));
     }
 }
@@ -503,6 +539,17 @@ fn next_boundary(bytes: &[u8], index: usize) -> usize {
     end
 }
 
+fn fit_columns(text: &str, mut remaining: usize) -> &str {
+    for (index, character) in text.char_indices() {
+        let width = character.width().unwrap_or(0);
+        if width > remaining {
+            return &text[..index];
+        }
+        remaining -= width;
+    }
+    text
+}
+
 fn display_columns(bytes: &[u8]) -> usize {
     String::from_utf8_lossy(bytes)
         .chars()
@@ -521,6 +568,8 @@ fn apply_escape(sequence: &[u8], editor: &mut LineEditor) -> bool {
     match final_byte {
         b'A' => editor.navigate(true),
         b'B' => editor.navigate(false),
+        b'C' if matches!(body, b"1;3" | b"1;5") => editor.word_right(),
+        b'D' if matches!(body, b"1;3" | b"1;5") => editor.word_left(),
         b'C' => editor.right(),
         b'D' => editor.left(),
         b'H' => editor.home(),
@@ -549,7 +598,7 @@ impl TerminalTransportFactory for CommandTerminal {
 impl TerminalTransport for CommandTerminal {
     fn run(
         self: Box<Self>,
-        _: TerminalSize,
+        mut size: TerminalSize,
         commands: mpsc::Receiver<TerminalTransportCommand>,
         events: Sender<TerminalTransportEvent>,
     ) -> Result<()> {
@@ -570,6 +619,12 @@ impl TerminalTransport for CommandTerminal {
         while let Ok(command) = commands.recv() {
             match command {
                 TerminalTransportCommand::Shutdown => break,
+                TerminalTransportCommand::Resize(next) => {
+                    size = next;
+                    if !connecting && (editor.menu.is_some() || !editor.line.is_empty()) {
+                        editor.redraw(&events, size);
+                    }
+                }
                 TerminalTransportCommand::ResumeCommandPrompt(mut output) if connecting => {
                     connecting = false;
                     previous_cr = false;
@@ -583,24 +638,36 @@ impl TerminalTransport for CommandTerminal {
                     send_event(&events, TerminalTransportEvent::Output(output));
                 }
                 TerminalTransportCommand::Write(bytes) if !connecting => {
-                    for byte in bytes {
+                    let mut bytes = bytes.into_iter().peekable();
+                    while let Some(byte) = bytes.next() {
+                        let skip_lf = previous_cr && byte == b'\n';
+                        previous_cr = byte == b'\r';
+                        if skip_lf {
+                            continue;
+                        }
                         if !escape.is_empty() {
                             escape.push(byte);
-                            if escape.len() == 2 && byte != b'[' && byte != b'O' {
-                                escape.clear();
-                            } else if escape.len() > 2 && (0x40..=0x7e).contains(&byte) {
+                            if escape.len() > 2 && (0x40..=0x7e).contains(&byte) {
                                 let sequence = std::mem::take(&mut escape);
                                 if apply_escape(&sequence, &mut editor) {
-                                    editor.redraw(&events);
+                                    editor.redraw(&events, size);
                                 }
                             }
                             continue;
                         }
                         if byte == 27 {
-                            if editor.flush() {
-                                editor.redraw(&events);
+                            let mut dirty = editor.flush();
+                            match bytes.peek() {
+                                Some(b'[' | b'O') => escape.push(byte),
+                                Some(8 | 127) => {
+                                    bytes.next();
+                                    dirty |= editor.delete_word();
+                                }
+                                _ => dirty |= editor.cancel_menu(),
                             }
-                            escape.push(byte);
+                            if dirty {
+                                editor.redraw(&events, size);
+                            }
                             continue;
                         }
                         if byte >= 32 && byte != 127 {
@@ -610,22 +677,21 @@ impl TerminalTransport for CommandTerminal {
                         let mut dirty = editor.flush();
                         match byte {
                             b'\r' | b'\n' => {
-                                if byte == b'\n' && previous_cr {
-                                    previous_cr = false;
+                                if editor.menu.is_some() && !editor.accept_completion() {
+                                    editor.redraw(&events, size);
                                     continue;
                                 }
-                                previous_cr = byte == b'\r';
-                                if dirty {
-                                    editor.redraw(&events);
-                                    dirty = false;
-                                }
+                                dirty = false;
                                 let text = editor.text();
-                                editor.record();
+                                if !matches!(text.as_str(), "history" | "history -c") {
+                                    editor.record();
+                                }
+                                let mut submitted = b"\r\x1b[J".to_vec();
+                                submitted.extend_from_slice(PROMPT);
+                                submitted.extend_from_slice(&editor.line);
+                                submitted.extend_from_slice(b"\r\n");
                                 editor.clear();
-                                send_event(
-                                    &events,
-                                    TerminalTransportEvent::Output(b"\r\n".to_vec()),
-                                );
+                                send_event(&events, TerminalTransportEvent::Output(submitted));
                                 if text == "exit" {
                                     send_event(
                                         &events,
@@ -704,8 +770,14 @@ impl TerminalTransport for CommandTerminal {
                             }
                             3 | 21 => {
                                 editor.clear();
-                                editor.redraw(&events);
-                                dirty = false;
+                                dirty = true;
+                            }
+                            12 => {
+                                send_event(
+                                    &events,
+                                    TerminalTransportEvent::Output(b"\x1b[2J\x1b[H".to_vec()),
+                                );
+                                dirty = true;
                             }
                             8 | 127 => dirty |= editor.backspace(),
                             9 => dirty |= editor.complete(),
@@ -714,15 +786,15 @@ impl TerminalTransport for CommandTerminal {
                             5 => dirty |= editor.end(),
                             11 => dirty |= editor.delete_to_end(),
                             23 => dirty |= editor.delete_word(),
+                            7 => dirty |= editor.cancel_menu(),
                             _ => {}
                         }
                         if dirty {
-                            editor.redraw(&events);
+                            editor.redraw(&events, size);
                         }
-                        previous_cr = byte == b'\r';
                     }
                     if editor.flush() {
-                        editor.redraw(&events);
+                        editor.redraw(&events, size);
                     }
                 }
                 _ => {}
@@ -841,7 +913,7 @@ mod tests {
         history
             .lock()
             .unwrap()
-            .set_candidates(vec!["ssh admin@board".into()]);
+            .set_candidates(vec![("board".into(), "ssh admin@board".into())]);
         let mut editor = LineEditor {
             history,
             ..LineEditor::default()
@@ -950,5 +1022,226 @@ mod tests {
 
         cmd_tx.send(TerminalTransportCommand::Shutdown).unwrap();
         worker.join().unwrap().unwrap();
+    }
+
+    fn type_text(editor: &mut LineEditor, text: &str) {
+        editor.pending.extend_from_slice(text.as_bytes());
+        assert!(editor.flush());
+    }
+
+    fn prompt_events(
+        history: SharedCommandHistory,
+        writes: &[&[u8]],
+    ) -> Vec<TerminalTransportEvent> {
+        let transport = Box::new(CommandTerminal { history });
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (evt_tx, evt_rx) = async_channel::unbounded();
+        for write in writes {
+            cmd_tx
+                .send(TerminalTransportCommand::Write(write.to_vec()))
+                .unwrap();
+        }
+        cmd_tx.send(TerminalTransportCommand::Shutdown).unwrap();
+        transport
+            .run(TerminalSize::DEFAULT, cmd_rx, evt_tx)
+            .unwrap();
+        std::iter::from_fn(|| evt_rx.try_recv().ok()).collect()
+    }
+
+    fn prompt_output(events: &[TerminalTransportEvent]) -> String {
+        let mut bytes = Vec::new();
+        for event in events {
+            if let TerminalTransportEvent::Output(chunk) = event {
+                bytes.extend_from_slice(chunk);
+            }
+        }
+        String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    #[test]
+    fn saved_hosts_complete_by_name_address_or_endpoint_without_auto_running() {
+        let mut history = CommandHistory::default();
+        history.set_candidates(vec![
+            ("Build Box".into(), "ssh deploy@10.0.0.18".into()),
+            ("Board".into(), "ssh -p 2222 admin@board.example".into()),
+            ("Unsafe".into(), "ssh user@host\x1b[2J".into()),
+        ]);
+        assert_eq!(history.candidates("ssh bu"), ["ssh deploy@10.0.0.18"]);
+        assert_eq!(
+            history.candidates("ssh 10.0.0.18"),
+            ["ssh deploy@10.0.0.18"]
+        );
+        assert_eq!(
+            history.candidates("ssh BOARD"),
+            ["ssh -p 2222 admin@board.example"]
+        );
+        assert_eq!(
+            history.candidates("ssh -p 22"),
+            ["ssh -p 2222 admin@board.example"]
+        );
+        assert_eq!(history.candidates("ssh ").len(), 2);
+        assert!(history.candidates("ssh missing").is_empty());
+        assert_eq!(
+            history.suggestion("ssh -p"),
+            Some("ssh -p 2222 admin@board.example".into())
+        );
+    }
+
+    #[test]
+    fn reverse_search_filters_as_you_type_and_escape_restores_the_draft() {
+        let history = Arc::new(Mutex::new(CommandHistory::default()));
+        history.lock().unwrap().record("ssh admin@prod.example");
+        history.lock().unwrap().record("ssh staging.example");
+        history.lock().unwrap().record("ssh root@board.example");
+        let mut editor = LineEditor {
+            history,
+            ..LineEditor::default()
+        };
+        type_text(&mut editor, "ssh");
+        assert!(editor.start_search());
+        assert_eq!(editor.text(), "ssh root@board.example");
+        assert!(editor.start_search());
+        assert_eq!(editor.text(), "ssh staging.example");
+        assert!(editor.start_search());
+        assert_eq!(editor.text(), "ssh admin@prod.example");
+        assert!(editor.start_search());
+        assert_eq!(editor.text(), "ssh root@board.example");
+
+        type_text(&mut editor, " ro");
+        assert_eq!(editor.text(), "ssh root@board.example");
+        assert!(!editor.navigate(false));
+        type_text(&mut editor, "错");
+        assert!(!editor.accept_completion());
+        assert!(editor.backspace());
+        assert_eq!(editor.text(), "ssh root@board.example");
+        assert!(editor.cancel_menu());
+        assert_eq!(editor.text(), "ssh");
+        assert_eq!(editor.cursor, 3);
+        assert!(editor.menu.is_none());
+
+        assert!(editor.left());
+        assert!(editor.complete());
+        assert!(editor.navigate(false));
+        assert!(editor.cancel_menu());
+        assert_eq!(editor.cursor, 2);
+        assert_eq!(editor.text(), "ssh");
+        assert!(editor.end());
+        assert!(editor.complete());
+        assert!(editor.complete());
+        assert_eq!(editor.text(), "ssh root@board.example");
+    }
+
+    #[test]
+    fn menu_at_the_bottom_of_a_narrow_screen_keeps_the_prompt_and_cursor_together() {
+        use alacritty_terminal::Term;
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::index::{Column, Line, Point};
+        use alacritty_terminal::term::Config;
+        use alacritty_terminal::vte::ansi::Processor;
+
+        let mut editor = LineEditor::default();
+        for number in 0..10 {
+            editor
+                .history
+                .lock()
+                .unwrap()
+                .record(&format!("ssh 开发服务器-{number}"));
+        }
+        type_text(&mut editor, "ssh ");
+        let size = TerminalSize::new(18, 4, 8, 16);
+        let mut term = Term::new(Config::default(), &size, VoidListener);
+        let mut processor: Processor = Processor::new();
+        processor.advance(&mut term, b"\r\n\r\n\r\n");
+        let (sender, receiver) = async_channel::unbounded();
+        let mut draw = |editor: &LineEditor, term: &mut Term<VoidListener>| {
+            editor.redraw(&sender, size);
+            let TerminalTransportEvent::Output(bytes) = receiver.try_recv().unwrap() else {
+                panic!("expected a prompt");
+            };
+            processor.advance(term, &bytes);
+        };
+        assert!(editor.complete());
+        assert!(editor.navigate(true));
+        draw(&editor, &mut term);
+        assert_eq!(term.grid().cursor.point.line, Line(0));
+        assert_eq!(term.grid()[Line(2)][Column(0)].c, '>');
+        assert!(editor.cancel_menu());
+        draw(&editor, &mut term);
+        assert_eq!(term.grid().cursor.point, Point::new(Line(0), Column(13)));
+        assert_eq!(term.grid()[Line(2)][Column(0)].c, ' ');
+        assert_eq!(editor.line, b"ssh ");
+    }
+
+    #[test]
+    fn control_arrows_move_by_word() {
+        let mut editor = LineEditor::default();
+        type_text(&mut editor, "one two three");
+        assert!(apply_escape(b"\x1b[1;5D", &mut editor));
+        assert_eq!(editor.cursor, 8);
+        assert!(apply_escape(b"\x1b[1;5D", &mut editor));
+        assert_eq!(editor.cursor, 4);
+        type_text(&mut editor, "X");
+        assert_eq!(editor.text(), "one Xtwo three");
+        assert!(apply_escape(b"\x1b[1;5C", &mut editor));
+        assert_eq!(editor.cursor, 9);
+        assert!(apply_escape(b"\x1b[3~", &mut editor));
+        assert_eq!(editor.text(), "one Xtwo hree");
+    }
+
+    #[test]
+    fn escape_restores_search_without_swallowing_the_next_character_or_word_delete() {
+        let history = CommandHistory::memory();
+        history.lock().unwrap().record("ssh admin@prod.example");
+        let events = prompt_events(
+            history.clone(),
+            &[
+                b"ssh draft",
+                b"\x12",
+                b"missing\r",
+                b"\x1b",
+                b"x",
+                b" ",
+                b"tail",
+                b"\x1b\x7f",
+                b"!",
+            ],
+        );
+        let output = prompt_output(&events);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TerminalTransportEvent::ConnectSsh(_)))
+        );
+        assert!(output.contains("ShellLF> ssh draftx tail"));
+        assert!(output.contains("ShellLF> ssh draftx !"));
+        assert!(history.lock().unwrap().matching("ssh draft").is_empty());
+    }
+
+    #[test]
+    fn enter_runs_the_filtered_history_match_while_tab_only_accepts_it() {
+        let history = CommandHistory::memory();
+        history
+            .lock()
+            .unwrap()
+            .record("ssh -p 2222 admin@board.example");
+        history.lock().unwrap().record("help");
+        let events = prompt_events(history.clone(), &[b"\x12", b"BOARD", b"\r"]);
+        assert!(events.iter().any(|event| matches!(
+            event,
+            TerminalTransportEvent::ConnectSsh(command)
+                if command.address == "board.example"
+                    && command.user == "admin"
+                    && command.port == 2222
+        )));
+        assert!(prompt_output(&events).contains("ShellLF> ssh -p 2222 admin@board.example\r\n"));
+
+        let events = prompt_events(history, &[b"\x12", b"help", b"\t", b" --all", b"\r"]);
+        let output = prompt_output(&events);
+        assert!(output.contains("ShellLF> help --all\r\n"));
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, TerminalTransportEvent::ConnectSsh(_)))
+        );
     }
 }

@@ -1310,6 +1310,62 @@ async fn command_terminal_browses_history_by_prefix_and_restores_the_draft(
 }
 
 #[gpui_kit::test]
+async fn command_terminal_filters_history_and_cancels_without_losing_input(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) = open_workspace_with_store(cx, HostStore::empty());
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(shellrs::app::NewCommandTerminal), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, _| {
+        window
+            .try_find("status-connection")
+            .is_some_and(|status| status.label() == Some("ShellLF 命令终端"))
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click(("local-terminal", 1_u64), cx);
+        window.input("alpha demo", cx);
+        window.press("enter", cx);
+        window.input("beta demo", cx);
+        window.press("enter", cx);
+        window.press("ctrl-l", cx);
+        window.press("ctrl-r", cx);
+        window.input("alpha", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        let screen = local_screen(&workspace, cx);
+        screen.contains("搜索历史> alpha") && screen.contains("1/1")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        let screen = local_screen(&workspace, cx);
+        assert!(screen.contains("搜索历史> alpha"), "{screen:?}");
+        assert!(screen.contains("> alpha demo"), "{screen:?}");
+        assert!(!screen.contains("beta demo"), "{screen:?}");
+        window.input("z", cx);
+        window.press("enter", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        local_screen(&workspace, cx).contains("无匹配命令")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.press("backspace", cx);
+        window.press("tab", cx);
+        window.press("ctrl-left", cx);
+        window.press("ctrl-r", cx);
+        window.press("escape", cx);
+        window.input("X", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |_, cx| {
+        let screen = local_screen(&workspace, cx);
+        screen.contains("ShellLF> alpha Xdemo") && !screen.contains("搜索历史>")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
 async fn ctrl_c_cancels_a_terminal_that_is_still_connecting(cx: &mut TestAppContext) {
     let mut store = HostStore::empty();
     let host = store.insert_unnotified(HostDraft::new(
@@ -1382,7 +1438,26 @@ async fn command_terminal_completion_lists_saved_ssh_hosts(cx: &mut TestAppConte
     .await;
     in_frame(cx, handle, |window, cx| {
         window.click(("local-terminal", 1_u64), cx);
-        window.input("ssh ", cx);
+        window.input("ssh boa", cx);
+        window.press("tab", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        let screen = local_screen(&workspace, cx);
+        screen.contains("1/1") && screen.contains("10.0.0.18")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.press("escape", cx);
+        window.input("rd!", cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        let screen = local_screen(&workspace, cx);
+        screen.contains("ShellLF> ssh board!") && !screen.contains("10.0.0.18")
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.press("ctrl-u", cx);
+        window.input("ssh 10.0", cx);
         window.press("tab", cx);
         window.press("right", cx);
     });
