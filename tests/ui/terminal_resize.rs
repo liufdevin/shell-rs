@@ -5,6 +5,7 @@ use shellrs::terminal::TerminalView;
 const INITIAL: &str = "\x1b[?2026h\x1b[2J\x1b[H完整画面 Codex ready\r\n> \x1b[?2026l";
 
 struct RedrawFactory {
+    starts: Arc<Mutex<Vec<TerminalSize>>>,
     ready: Mutex<mpsc::Receiver<async_channel::Sender<TerminalTransportEvent>>>,
     sender: mpsc::Sender<async_channel::Sender<TerminalTransportEvent>>,
     resizes: Arc<Mutex<Vec<TerminalSize>>>,
@@ -16,6 +17,7 @@ impl RedrawFactory {
     fn new(initial: &'static str) -> Self {
         let (sender, ready) = mpsc::channel();
         Self {
+            starts: Arc::default(),
             ready: Mutex::new(ready),
             sender,
             resizes: Arc::default(),
@@ -28,6 +30,7 @@ impl RedrawFactory {
 impl TerminalTransportFactory for RedrawFactory {
     fn create(&self) -> Box<dyn TerminalTransport> {
         Box::new(RedrawTransport {
+            starts: self.starts.clone(),
             sender: self.sender.clone(),
             resizes: self.resizes.clone(),
             writes: self.writes.clone(),
@@ -37,6 +40,7 @@ impl TerminalTransportFactory for RedrawFactory {
 }
 
 struct RedrawTransport {
+    starts: Arc<Mutex<Vec<TerminalSize>>>,
     sender: mpsc::Sender<async_channel::Sender<TerminalTransportEvent>>,
     resizes: Arc<Mutex<Vec<TerminalSize>>>,
     writes: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -46,10 +50,11 @@ struct RedrawTransport {
 impl TerminalTransport for RedrawTransport {
     fn run(
         self: Box<Self>,
-        _: TerminalSize,
+        initial_size: TerminalSize,
         commands: mpsc::Receiver<TerminalTransportCommand>,
         events: async_channel::Sender<TerminalTransportEvent>,
     ) -> anyhow::Result<()> {
+        self.starts.lock().unwrap().push(initial_size);
         self.sender.send(events.clone())?;
         events.send_blocking(TerminalTransportEvent::Started)?;
         events.send_blocking(TerminalTransportEvent::Output(
@@ -153,6 +158,106 @@ async fn output(
     cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
         window.render_frame(cx);
         terminal.read(cx).latency(cx) == Some(latency)
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn wide_terminal_serial_default_and_live_layout(cx: &mut TestAppContext) {
+    use shellrs::terminal::{WideColumns, WideScope};
+
+    let factory = Arc::new(RedrawFactory::new("ready"));
+    let (mut store, ssh) = one_host_store(AuthKind::NoPassword);
+    let serial = store.insert_unnotified(HostDraft::serial(
+        "console",
+        "TEST-COM",
+        shellrs::host::SerialSettings::default(),
+        None,
+    ));
+    let (handle, workspace) = open_workspace_with_terminals(
+        cx,
+        store,
+        factory.clone(),
+        Arc::new(FixedSerialTerminalTransportProvider::new(factory.clone())),
+    );
+    let settings = cx.update(|cx| workspace.read(cx).settings().clone());
+    cx.update(|cx| {
+        settings.update(cx, |store, cx| {
+            store.update(
+                |s| {
+                    s.terminal_font.size = 20.;
+                    s.wide_terminal.enabled = true;
+                    s.wide_terminal.scope = WideScope::Serial;
+                    s.wide_terminal.columns = WideColumns::Custom;
+                    s.wide_terminal.custom_columns = 212;
+                },
+                cx,
+            )
+        })
+    });
+    for host in [ssh, serial] {
+        in_frame(cx, handle, |window, cx| {
+            window.dispatch_action(Box::new(ConnectHost(host)), cx)
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+            window.render_frame(cx);
+            let sizes = factory.resizes.lock().unwrap();
+            sizes.last().is_some_and(|size| {
+                if host == serial {
+                    size.columns() == 212
+                } else {
+                    size.columns() < 212
+                }
+            })
+        })
+        .await;
+    }
+    assert_eq!(
+        factory
+            .starts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(TerminalSize::columns)
+            .collect::<Vec<_>>(),
+        [80, 212]
+    );
+    let original = *factory.resizes.lock().unwrap().last().unwrap();
+    cx.update(|cx| {
+        settings.update(cx, |store, cx| {
+            store.update(
+                |s| {
+                    s.wide_terminal.enabled = false;
+                    s.wide_terminal.columns = WideColumns::Col200;
+                    s.wide_terminal.auto_fit = true;
+                },
+                cx,
+            )
+        })
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        factory
+            .resizes
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|size| size.columns() == 200 && size.cell_width() < original.cell_width())
+    })
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(TerminalFont::current(cx).size, px(20.));
+        window.click(("terminal", 2_u64), cx);
+        window.dispatch_action(Box::new(shellrs::app::ToggleWideTerminal), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        factory
+            .resizes
+            .lock()
+            .unwrap()
+            .last()
+            .is_some_and(|size| size.columns() < 200 && size.cell_width() == original.cell_width())
     })
     .await;
 }

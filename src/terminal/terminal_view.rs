@@ -53,7 +53,8 @@ use super::{
     BackspaceKey, MiddleClick, RightClick, SearchDirection, SerialExchangeOutcome, SerialExpect,
     SharedTerminalTransportFactory, TerminalColors, TerminalEngine, TerminalEvent, TerminalFont,
     TerminalInput, TerminalInputEvent, TerminalInteraction, TerminalLifecycle, TerminalSize,
-    TerminalSnapshot, TerminalStatus, TerminalTheme, ZmodemReply,
+    TerminalSnapshot, TerminalStatus, TerminalTheme, WideColumns, WideTerminalSettings,
+    ZmodemReply,
 };
 
 pub const TERMINAL_KEY_CONTEXT: &str = "Terminal";
@@ -298,8 +299,6 @@ struct TerminalViewport {
     cursor_bounds: Bounds<Pixels>,
     clip_bounds: Bounds<Pixels>,
 }
-
-const WIDE_MIN_COLUMNS: usize = 240;
 
 #[derive(Clone, Copy, PartialEq)]
 struct HeldColumns {
@@ -682,7 +681,21 @@ impl TerminalView {
         let translation_id: SharedString = format!("terminal-translation-{element_id}").into();
         let translation_split_id: ElementId =
             format!("terminal-translation-split-{element_id}").into();
-        let engine = cx.new(|cx| TerminalEngine::new_connection(factory, options, cx));
+        // The standalone serial assistant has no remote host.
+        let protocol = options.remote_protocol.or_else(|| {
+            options
+                .serial
+                .as_ref()
+                .map(|_| crate::host::ProtocolKind::Serial)
+        });
+        let wide = WideTerminalSettings::current(cx);
+        let (wide_scroll, requested_size) = if wide.starts_wide(protocol) {
+            (Some(WideScrollHandle::default()), wide.initial_size())
+        } else {
+            (None, TerminalSize::DEFAULT)
+        };
+        let engine =
+            cx.new(|cx| TerminalEngine::new_connection(factory, options, requested_size, cx));
         let focus_handle = cx.focus_handle();
         let translation_split = cx.new(|_| ResizableState::default());
         let subscriptions = vec![
@@ -731,6 +744,12 @@ impl TerminalView {
                 this.received_output_revision = this.engine.read(cx).received_output_revision();
                 if !super::TerminalTabIndicators::is_enabled(cx) {
                     this.unread_output = false;
+                    cx.notify();
+                }
+            }),
+            cx.observe_global::<WideTerminalSettings>(|this, cx| {
+                // Keep the user's per-tab toggle. Only the grid layout changes live.
+                if this.wide_scroll.is_some() {
                     cx.notify();
                 }
             }),
@@ -824,10 +843,10 @@ impl TerminalView {
             marked_selection: 0..0,
             viewport: None,
             ime_cursor_bounds: None,
-            requested_size: TerminalSize::DEFAULT,
+            requested_size,
             pending_size: Rc::default(),
             held_columns: None,
-            wide_scroll: None,
+            wide_scroll,
             selecting: false,
             edge_scroll: None,
             edge_scroll_task: None,
@@ -2633,6 +2652,12 @@ impl TerminalView {
         let engine = self.engine.read(cx);
         let has_selection = engine.has_selection();
         let wide_mode = self.wide_scroll.is_some();
+        let wide = WideTerminalSettings::current(cx);
+        let wide_label = if wide.columns == WideColumns::Auto {
+            t!("terminal.menu.wide_auto")
+        } else {
+            t!("terminal.menu.wide", columns = wide.minimum(0))
+        };
         let lifecycle = engine.lifecycle().clone();
         let can_clear = engine.accepts_clear();
         let can_paste = lifecycle.accepts_input()
@@ -2696,11 +2721,7 @@ impl TerminalView {
                     Box::new(ClearTerminal),
                     !can_clear,
                 )
-                .menu_with_check(
-                    t!("terminal.menu.wide", columns = WIDE_MIN_COLUMNS),
-                    wide_mode,
-                    Box::new(ToggleWideTerminal),
-                )
+                .menu_with_check(wide_label, wide_mode, Box::new(ToggleWideTerminal))
                 .menu_with_check(
                     t!("terminal.menu.compose"),
                     compose_shown,
@@ -3740,8 +3761,8 @@ impl Element for TerminalElement {
     ) -> Self::PrepaintState {
         let bounds = window.pixel_snap_bounds(bounds);
         let text_style = window.text_style();
-        let font_size = text_style.font_size.to_pixels(window.rem_size());
-        let cell_width = font::cell_width(text_style.font(), font_size, window);
+        let mut font_size = text_style.font_size.to_pixels(window.rem_size());
+        let mut cell_width = font::cell_width(text_style.font(), font_size, window);
         let line_height = self.line_height;
         let available_columns = ((bounds.size.width / cell_width).floor() as usize).max(2);
         let window_id = window.window_handle().window_id();
@@ -3765,7 +3786,19 @@ impl Element for TerminalElement {
             held.columns.min(available_columns)
         });
         if self.wide_scroll.is_some() {
-            columns = columns.max(WIDE_MIN_COLUMNS);
+            let wide = WideTerminalSettings::current(cx);
+            columns = columns.max(wide.minimum(columns));
+            // Keep the logical width and row height stable as glyphs shrink.
+            // Timestamps, scrollback and the grid must share their row geometry.
+            if wide.auto_fit && cell_width * columns as f32 > bounds.size.width {
+                (font_size, cell_width) = font::fit_columns(
+                    text_style.font(),
+                    font_size,
+                    bounds.size.width,
+                    columns,
+                    window,
+                );
+            }
         }
         let rows = ((bounds.size.height / line_height).floor() as usize).max(1);
         let requested_size = TerminalSize::new(

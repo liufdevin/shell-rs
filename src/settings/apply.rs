@@ -9,7 +9,7 @@ use crate::i18n::UiLocale;
 use crate::terminal::{BackgroundImage, TerminalBackground};
 use crate::terminal::{
     HighlightColor, TerminalColors, TerminalFont, TerminalHighlights, TerminalInteraction,
-    is_font_installed,
+    WideTerminalSettings, is_font_installed,
 };
 
 use super::app_theme::{editor_highlight_theme, ui_theme, ui_theme_name};
@@ -134,6 +134,10 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
     if cx.try_global::<TerminalFont>() != Some(&font) {
         cx.set_global(font);
         window.refresh();
+    }
+
+    if cx.try_global::<WideTerminalSettings>() != Some(&settings.wide_terminal) {
+        cx.set_global(settings.wide_terminal);
     }
 
     // Terminals observe cursor changes; mouse behavior is read on input.

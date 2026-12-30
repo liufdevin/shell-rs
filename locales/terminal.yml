@@ -179,6 +179,9 @@ terminal.menu.find:
 terminal.menu.clear:
   zh-CN: 清屏
   en: Clear screen
+terminal.menu.wide_auto:
+  zh-CN: 宽屏模式（自动列数）
+  en: Wide mode (automatic columns)
 terminal.menu.wide:
   zh-CN: "宽屏模式（至少 %{columns} 列）"
   en: "Wide mode (%{columns} columns minimum)"

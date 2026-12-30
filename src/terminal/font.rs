@@ -80,6 +80,29 @@ pub(super) fn cell_width(font: Font, size: Pixels, window: &Window) -> Pixels {
     window.pixel_snap(width).max(px(1.))
 }
 
+/// Find the largest smaller whole font size that fits, accounting for
+/// device-pixel rounding. At the minimum, keep horizontal scrolling.
+pub(super) fn fit_columns(
+    font: Font,
+    size: Pixels,
+    width: Pixels,
+    columns: usize,
+    window: &Window,
+) -> (Pixels, Pixels) {
+    let mut low = *FONT_SIZE_RANGE.start() as u32;
+    let mut high = size.as_f32() as u32;
+    while low + 1 < high {
+        let mid = low.midpoint(high);
+        if cell_width(font.clone(), px(mid as f32), window) * columns as f32 <= width {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    let size = px(low as f32).min(size);
+    (size, cell_width(font, size, window))
+}
+
 /// Whether the system has `family`. GPUI substitutes another font for a
 /// family it cannot find, so a family from the settings file is only used
 /// when it is installed. The list is read once per process.

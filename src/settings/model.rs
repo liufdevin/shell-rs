@@ -16,7 +16,8 @@ use crate::sftp::{DEFAULT_PARALLEL_TRANSFERS, PARALLEL_TRANSFERS_RANGE};
 use crate::terminal::{
     DEFAULT_FONT_SIZE, DEFAULT_LINE_HEIGHT, FONT_SIZE_RANGE, HighlightColor, HighlightRule,
     LINE_HEIGHT_RANGE, LocalTerminalKind, MiddleClick, RightClick, TerminalCursorStyle,
-    TerminalInteraction, TerminalTheme, default_rules,
+    TerminalInteraction, TerminalTheme, WideColumns, WideScope, WideTerminalSettings,
+    default_rules,
 };
 use crate::update::Channel;
 
@@ -41,6 +42,7 @@ pub struct AppSettings {
     pub host_details: bool,
     pub status_system_info: bool,
     pub terminal_font: TerminalFontSettings,
+    pub wide_terminal: WideTerminalSettings,
     /// 终端 → 终端交互.
     pub terminal_interaction: TerminalInteraction,
     pub serial_preferences: crate::terminal::SerialPreferences,
@@ -821,6 +823,59 @@ impl Choice for FileIconStyle {
     }
 }
 
+impl Choice for WideScope {
+    const ALL: &'static [Self] = &[Self::All, Self::Serial, Self::Ssh, Self::Local];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Serial => "serial",
+            Self::Ssh => "ssh",
+            Self::Local => "local",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::All => t!("settings.wide.all"),
+            Self::Serial => t!("settings.wide.serial"),
+            Self::Ssh => t!("settings.wide.ssh"),
+            Self::Local => t!("settings.wide.local"),
+        }
+    }
+}
+
+impl Choice for WideColumns {
+    const ALL: &'static [Self] = &[
+        Self::Auto,
+        Self::Col160,
+        Self::Col200,
+        Self::Col240,
+        Self::Col320,
+        Self::Custom,
+    ];
+
+    fn key(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Col160 => "160",
+            Self::Col200 => "200",
+            Self::Col240 => "240",
+            Self::Col320 => "320",
+            Self::Custom => "custom",
+        }
+    }
+
+    fn label(self) -> SharedString {
+        match self {
+            Self::Auto => t!("settings.wide.auto"),
+            Self::Custom => t!("settings.wide.custom"),
+            Self::Col240 => t!("settings.default_option", value = self.key()),
+            _ => self.key().into(),
+        }
+    }
+}
+
 impl Choice for TerminalCursorStyle {
     const ALL: &'static [Self] = &[Self::Block, Self::Underline, Self::Beam];
 
@@ -987,6 +1042,11 @@ impl AppSettings {
             .sidebar_width
             .filter(|width| width.is_finite() && *width > 0.);
         self.terminal_font = self.terminal_font.normalized();
+        let range = WideTerminalSettings::RANGE;
+        self.wide_terminal.custom_columns = self
+            .wide_terminal
+            .custom_columns
+            .clamp(*range.start(), *range.end());
         self.sidebar_download_directory = self
             .sidebar_download_directory
             .filter(|directory| directory.is_absolute());

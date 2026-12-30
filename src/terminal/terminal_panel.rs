@@ -190,8 +190,7 @@ impl TerminalPanel {
                         .read(cx)
                         .timestamps_enabled(&format!("host:{}", host.public_id)),
                     encoding: host.terminal_encoding,
-                    remote: true,
-                    shared_shell: protocol != ProtocolKind::Ssh,
+                    remote_protocol: Some(protocol),
                     serial: (protocol == ProtocolKind::Serial)
                         .then(|| (host.name.to_string(), serial_modes)),
                     log: host.log_enabled.then(|| {

@@ -182,8 +182,7 @@ impl DailyLog {
 pub(super) struct TerminalOptions {
     pub timestamps: bool,
     pub encoding: crate::host::TerminalEncoding,
-    pub remote: bool,
-    pub shared_shell: bool,
+    pub remote_protocol: Option<crate::host::ProtocolKind>,
     pub serial: Option<(String, SerialDataModes)>,
     pub log: Option<DailyLog>,
     pub reconnect: TerminalConnectionSettings,

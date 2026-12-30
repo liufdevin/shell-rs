@@ -79,7 +79,8 @@ pub use local_terminal_panel::{LocalTerminalPanel, LocalTerminalPanelEvent, Save
 pub use model::TerminalTabIndicators;
 pub use model::{
     LocalTerminalId, MiddleClick, RemoteTerminalId, RightClick, TerminalCursorStyle,
-    TerminalInteraction, TerminalLifecycle, TerminalSize, TerminalStatus,
+    TerminalInteraction, TerminalLifecycle, TerminalSize, TerminalStatus, WideColumns, WideScope,
+    WideTerminalSettings,
 };
 pub use notices::TerminalNotice;
 pub use plain_text::TerminalText;

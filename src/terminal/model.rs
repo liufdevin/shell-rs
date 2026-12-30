@@ -155,6 +155,94 @@ impl TerminalStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WideScope {
+    #[default]
+    All,
+    Serial,
+    Ssh,
+    Local,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WideColumns {
+    Auto,
+    #[serde(rename = "160")]
+    Col160,
+    #[serde(rename = "200")]
+    Col200,
+    #[default]
+    #[serde(rename = "240")]
+    Col240,
+    #[serde(rename = "320")]
+    Col320,
+    Custom,
+}
+
+/// Defaults for new terminals and layout preferences shared by wide tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WideTerminalSettings {
+    pub enabled: bool,
+    pub scope: WideScope,
+    pub columns: WideColumns,
+    pub custom_columns: usize,
+    pub auto_fit: bool,
+}
+
+impl Default for WideTerminalSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            scope: WideScope::default(),
+            columns: WideColumns::default(),
+            custom_columns: 240,
+            auto_fit: false,
+        }
+    }
+}
+
+impl Global for WideTerminalSettings {}
+
+impl WideTerminalSettings {
+    pub(crate) const RANGE: std::ops::RangeInclusive<usize> = 80..=512;
+
+    pub(super) fn current(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    pub(super) fn starts_wide(self, protocol: Option<crate::host::ProtocolKind>) -> bool {
+        use crate::host::ProtocolKind;
+        self.enabled
+            && match self.scope {
+                WideScope::All => true,
+                WideScope::Serial => protocol == Some(ProtocolKind::Serial),
+                WideScope::Ssh => protocol == Some(ProtocolKind::Ssh),
+                WideScope::Local => protocol.is_none(),
+            }
+    }
+
+    pub(super) fn initial_size(self) -> TerminalSize {
+        TerminalSize {
+            columns: self.minimum(TerminalSize::DEFAULT.columns()),
+            ..TerminalSize::DEFAULT
+        }
+    }
+
+    pub(super) fn minimum(self, visible: usize) -> usize {
+        match self.columns {
+            WideColumns::Auto => visible.max(160).next_multiple_of(40),
+            WideColumns::Col160 => 160,
+            WideColumns::Col200 => 200,
+            WideColumns::Col240 => 240,
+            WideColumns::Col320 => 320,
+            WideColumns::Custom => self.custom_columns,
+        }
+    }
+}
+
 /// 终端 → 终端交互: mouse behavior and the default cursor. A
 /// global, set from the settings, because terminals do not depend on them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,4 +346,34 @@ pub enum MiddleClick {
     Nothing,
     Paste,
     Enter,
+}
+
+#[cfg(test)]
+mod wide_terminal_tests {
+    use super::{WideColumns, WideScope, WideTerminalSettings};
+    use crate::host::ProtocolKind::{Serial, Ssh, Telnet};
+
+    #[test]
+    fn wide_terminal_scope_and_automatic_columns() {
+        let mut settings = WideTerminalSettings::default();
+        assert!(!settings.starts_wide(Some(Serial)));
+        assert_eq!(settings.initial_size().columns(), 240);
+        settings.enabled = true;
+        for protocol in [None, Some(Serial), Some(Ssh), Some(Telnet)] {
+            for (scope, applies) in [
+                (WideScope::All, true),
+                (WideScope::Local, protocol.is_none()),
+                (WideScope::Serial, protocol == Some(Serial)),
+                (WideScope::Ssh, protocol == Some(Ssh)),
+            ] {
+                settings.scope = scope;
+                assert_eq!(settings.starts_wide(protocol), applies);
+            }
+        }
+        settings.columns = WideColumns::Auto;
+        assert_eq!(settings.initial_size().columns(), 160);
+        assert_eq!(settings.minimum(165), 200);
+        assert_eq!(settings.minimum(240), 240);
+        assert_eq!(settings.minimum(321), 360);
+    }
 }

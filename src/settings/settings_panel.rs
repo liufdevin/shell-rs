@@ -34,8 +34,8 @@ use crate::shared::{ClosableTabTitle, Segment, SegmentedControl, close_tab_items
 use crate::sync::SyncService;
 use crate::terminal::{
     FONT_SIZE_RANGE, LINE_HEIGHT_RANGE, TerminalColors, TerminalCursorStyle, TerminalFont,
-    TerminalFontPreview, TerminalHighlights, is_font_installed, monospace_font_families,
-    system_font_families,
+    TerminalFontPreview, TerminalHighlights, WideColumns, WideTerminalSettings, is_font_installed,
+    monospace_font_families, system_font_families,
 };
 use crate::update::{build_info, platform};
 
@@ -624,8 +624,85 @@ fn terminal_groups(panel: &SettingsPanel, cx: &App) -> Vec<SettingGroup> {
         interaction_group(store),
         sidebar_tools_group(store),
         notification_group(store),
+        wide_terminal_group(store, cx),
         local_terminal_group(panel),
     ]
+}
+
+fn wide_terminal_group(store: &Entity<SettingsStore>, cx: &App) -> SettingGroup {
+    let defaults = WideTerminalSettings::default();
+    let range = WideTerminalSettings::RANGE;
+    let (reader, writer) = (store.clone(), store.clone());
+    let (fit_reader, fit_writer) = (store.clone(), store.clone());
+    SettingGroup::new().title(t!("settings.wide.title")).items([
+        SettingItem::new(
+            t!("settings.wide.enabled"),
+            SettingField::switch(
+                move |cx| reader.read(cx).settings().wide_terminal.enabled,
+                move |on, cx| {
+                    writer.update(cx, |store, cx| {
+                        store.update(|settings| settings.wide_terminal.enabled = on, cx)
+                    })
+                },
+            )
+            .default_value(defaults.enabled),
+        )
+        .description(t!("settings.wide.enabled_description"))
+        .keywords(keywords(t!("settings.wide.keywords"))),
+        SettingItem::new(
+            t!("settings.wide.scope"),
+            choice_field(
+                store,
+                |s| s.wide_terminal.scope,
+                |s, scope| s.wide_terminal.scope = scope,
+            ),
+        ),
+        SettingItem::new(
+            t!("settings.wide.columns"),
+            choice_field(
+                store,
+                |s| s.wide_terminal.columns,
+                |s, columns| s.wide_terminal.columns = columns,
+            ),
+        )
+        .description(t!("settings.wide.columns_description")),
+        SettingItem::new(
+            t!("settings.wide.custom_columns"),
+            number_field(
+                store,
+                NumberFieldOptions {
+                    min: *range.start() as f64,
+                    max: *range.end() as f64,
+                    step: 1.,
+                },
+                |s| s.wide_terminal.custom_columns as f32,
+                |s, count| s.wide_terminal.custom_columns = count.round() as usize,
+            )
+            .default_value(defaults.custom_columns as f64),
+        )
+        .description(t!(
+            "settings.wide.custom_description",
+            min = *range.start(),
+            max = *range.end()
+        ))
+        .disabled(store.read(cx).settings().wide_terminal.columns != WideColumns::Custom),
+        SettingItem::new(
+            t!("settings.wide.fit"),
+            SettingField::switch(
+                move |cx| fit_reader.read(cx).settings().wide_terminal.auto_fit,
+                move |on, cx| {
+                    fit_writer.update(cx, |store, cx| {
+                        store.update(|settings| settings.wide_terminal.auto_fit = on, cx)
+                    })
+                },
+            )
+            .default_value(defaults.auto_fit),
+        )
+        .description(t!(
+            "settings.wide.fit_description",
+            min = *FONT_SIZE_RANGE.start()
+        )),
+    ])
 }
 
 /// 终端 → 本地终端: the program a local terminal runs, and whether 项目's

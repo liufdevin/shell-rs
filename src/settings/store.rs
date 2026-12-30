@@ -489,6 +489,35 @@ mod tests {
     }
 
     #[test]
+    fn wide_terminal_defaults_and_saved_preferences() {
+        use crate::terminal::{WideColumns, WideScope, WideTerminalSettings};
+
+        let defaults: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults.wide_terminal, WideTerminalSettings::default());
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("settings.json");
+        let (mut store, _) = SettingsStore::load(path.clone());
+        let mut wide = WideTerminalSettings {
+            enabled: true,
+            scope: WideScope::Serial,
+            columns: WideColumns::Custom,
+            custom_columns: 180,
+            auto_fit: true,
+        };
+        for (written, kept) in [(180, 180), (0, 80), (9999, 512)] {
+            wide.custom_columns = written;
+            store
+                .update_unnotified(|settings| settings.wide_terminal = wide)
+                .unwrap()
+                .unwrap();
+            let (reloaded, error) = SettingsStore::load(path.clone());
+            assert!(error.is_none());
+            wide.custom_columns = kept;
+            assert_eq!(reloaded.settings().wide_terminal, wide);
+        }
+    }
+
+    #[test]
     fn device_log_font_defaults_are_bounded_and_survive_reloading() {
         let defaults: AppSettings = serde_json::from_str("{}").unwrap();
         assert_eq!(defaults.device_logs.font_size, 14);

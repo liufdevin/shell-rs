@@ -313,6 +313,56 @@ async fn cmder_settings_choose_a_directory_and_return_to_auto_detection(cx: &mut
 }
 
 #[gpui_kit::test]
+fn wide_terminal_settings_can_be_enabled_and_reset(cx: &mut TestAppContext) {
+    use shellrs::terminal::WideTerminalSettings;
+
+    let (handle, workspace) = open_workspace(cx);
+    let settings = cx.update(|cx| workspace.read(cx).settings().clone());
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    for id in ["0-1", "0-1-4"] {
+        in_frame(cx, handle, |window, cx| {
+            window.within("settings").click(id, cx)
+        });
+    }
+    in_frame(cx, handle, |window, cx| {
+        let mut page = window.within("settings");
+        let mut group = page.within("group-4");
+        assert_eq!(
+            dropdown_value(group.within("item-1").find("btn").label()).as_deref(),
+            Some("所有终端")
+        );
+        assert!(
+            group
+                .within("item-2")
+                .find("btn")
+                .label()
+                .unwrap()
+                .contains("240")
+        );
+        group.within("item-0").click("check", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window
+            .within("settings")
+            .within("group-4")
+            .within("item-4")
+            .click("check", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        let wide = settings.read(cx).settings().wide_terminal;
+        assert!(wide.enabled && wide.auto_fit);
+        assert_eq!(cx.try_global::<WideTerminalSettings>(), Some(&wide));
+        window.within("settings").click("reset", cx);
+    });
+    cx.update(|cx| {
+        assert_eq!(
+            settings.read(cx).settings().wide_terminal,
+            WideTerminalSettings::default()
+        )
+    });
+}
+
+#[gpui_kit::test]
 fn tab_output_indicator_can_be_changed_from_terminal_notifications(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx);
     in_frame(cx, handle, |window, cx| window.click("open-settings", cx));

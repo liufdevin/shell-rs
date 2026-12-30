@@ -574,15 +574,20 @@ impl TerminalEngine {
         Some(output)
     }
     pub fn new(factory: SharedTerminalTransportFactory, cx: &mut gpui_kit::Context<Self>) -> Self {
-        Self::new_connection(factory, TerminalOptions::default(), cx)
+        Self::new_connection(
+            factory,
+            TerminalOptions::default(),
+            TerminalSize::DEFAULT,
+            cx,
+        )
     }
 
     pub(super) fn new_connection(
         factory: SharedTerminalTransportFactory,
         options: TerminalOptions,
+        size: TerminalSize,
         cx: &mut gpui_kit::Context<Self>,
     ) -> Self {
-        let size = TerminalSize::DEFAULT;
         let generation = 1;
         // A timer drains this standard channel on the UI thread. Parser
         // threads therefore never wake GPUI's local executor directly, and a
@@ -595,8 +600,7 @@ impl TerminalEngine {
         let TerminalOptions {
             timestamps,
             encoding,
-            remote,
-            shared_shell,
+            remote_protocol,
             serial,
             log,
             reconnect,
@@ -605,7 +609,9 @@ impl TerminalEngine {
         let (serial_name, modes) = serial
             .map(|(name, modes)| (Some(name), modes))
             .unwrap_or_default();
-        let shared_shell = shared_shell || serial_name.is_some();
+        let remote = remote_protocol.is_some();
+        let shared_shell =
+            remote_protocol.is_some_and(|protocol| !protocol.is_ssh()) || serial_name.is_some();
         io.serial.store(serial_name.is_some(), Ordering::Release);
         io.receive_hex.store(modes.receive_hex, Ordering::Release);
         io.send_hex.store(modes.send_hex, Ordering::Release);

@@ -273,6 +273,58 @@ settings.terminal.preview_keywords:
   zh-CN: 预览,字体,字号,行高
   en: preview,font,size,line height
 
+settings.wide.title:
+  zh-CN: 宽屏模式
+  en: Wide mode
+settings.wide.enabled:
+  zh-CN: 宽屏模式
+  en: Wide mode
+settings.wide.enabled_description:
+  zh-CN: 每行显示更多字符，减少换行。
+  en: Show more characters per line to reduce wrapping.
+settings.wide.keywords:
+  zh-CN: 宽屏,横向滚动,串口,cpu_monitor
+  en: wide mode,horizontal scrolling,serial,cpu_monitor
+settings.wide.scope:
+  zh-CN: 默认开启范围
+  en: Enable by default for
+settings.wide.all:
+  zh-CN: 所有终端
+  en: All terminals
+settings.wide.serial:
+  zh-CN: 仅串口
+  en: Serial only
+settings.wide.ssh:
+  zh-CN: 仅 SSH
+  en: SSH only
+settings.wide.local:
+  zh-CN: 仅本地终端
+  en: Local only
+settings.wide.columns:
+  zh-CN: 最小列数
+  en: Minimum columns
+settings.wide.columns_description:
+  zh-CN: 自动模式按窗口可见列数向上取整到 40 的倍数，至少 160 列。
+  en: Automatic rounds the visible column count up to a multiple of 40, with a minimum of 160.
+settings.wide.auto:
+  zh-CN: 自动
+  en: Automatic
+settings.wide.custom:
+  zh-CN: 自定义
+  en: Custom
+settings.wide.custom_columns:
+  zh-CN: 自定义列数
+  en: Custom columns
+settings.wide.custom_description:
+  zh-CN: 选择「自定义」后可输入 %{min}–%{max} 之间的整数。
+  en: Select Custom to enter a whole number from %{min} to %{max}.
+settings.wide.fit:
+  zh-CN: 自动适应窗口宽度
+  en: Fit to window width
+settings.wide.fit_description:
+  zh-CN: 仅在宽屏模式下缩小字号，最小为 %{min}。仍放不下时可横向滚动。
+  en: Shrink text in wide mode down to size %{min}. Scroll horizontally if columns still extend beyond the window.
+
 settings.interaction.title:
   zh-CN: 终端交互
   en: Interaction
