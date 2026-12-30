@@ -80,9 +80,42 @@ pub(super) fn cell_width(font: Font, size: Pixels, window: &Window) -> Pixels {
     window.pixel_snap(width).max(px(1.))
 }
 
+pub(super) struct GridMetrics {
+    pub columns: usize,
+    pub font_size: Pixels,
+    pub cell_width: Pixels,
+}
+
+/// Wide mode fits the glyphs after choosing the column count. Keep the row
+/// height independent so timestamps and scrollback stay aligned.
+pub(super) fn grid_metrics(
+    font: Font,
+    size: Pixels,
+    width: Pixels,
+    held: Option<usize>,
+    wide: Option<super::WideTerminalSettings>,
+    window: &Window,
+) -> GridMetrics {
+    let mut font_size = size;
+    let mut cell_width = cell_width(font.clone(), font_size, window);
+    let available = ((width / cell_width).floor() as usize).max(2);
+    let mut columns = held.unwrap_or(available).min(available);
+    if let Some(wide) = wide {
+        columns = columns.max(wide.minimum(columns));
+        if wide.auto_fit && cell_width * columns as f32 > width {
+            (font_size, cell_width) = fit_columns(font, size, width, columns, window);
+        }
+    }
+    GridMetrics {
+        columns,
+        font_size,
+        cell_width,
+    }
+}
+
 /// Find the largest smaller whole font size that fits, accounting for
 /// device-pixel rounding. At the minimum, keep horizontal scrolling.
-pub(super) fn fit_columns(
+fn fit_columns(
     font: Font,
     size: Pixels,
     width: Pixels,

@@ -393,6 +393,7 @@ impl Render for AdminTerminalWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         v_flex()
             .key_context("Workspace")
+            .on_action(super::terminal_size::on_zoom_terminal)
             .on_action(cx.listener(|this, _: &RestartLocalTerminal, window, cx| {
                 this.panel.update(cx, |panel, cx| {
                     panel.restart(this.factory.clone(), window, cx)

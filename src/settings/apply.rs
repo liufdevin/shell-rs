@@ -1,4 +1,6 @@
-use gpui_kit::component::{ActiveTheme as _, Theme, ThemeMode};
+use gpui_kit::component::{
+    ActiveTheme as _, Theme, ThemeMode, WindowExt as _, notification::Notification,
+};
 use gpui_kit::*;
 
 use crate::explorer::{
@@ -170,6 +172,12 @@ pub fn apply(settings: AppSettings, window: &mut Window, cx: &mut App) {
     // Rebuilds the keymap only when the user's changes differ from the
     // ones it was built with.
     crate::app::apply_shortcuts(&settings.shortcuts, &settings.snippet_shortcuts, cx);
+    if let Some(message) = crate::app::take_system_hotkey_warning(cx) {
+        // On startup the window's Root is not installed until construction returns.
+        window.defer(cx, move |window, cx| {
+            window.push_notification(Notification::warning(message), cx);
+        });
+    }
 
     if cx.try_global::<FileSizeFormat>() != Some(&settings.file_size_format) {
         cx.set_global(settings.file_size_format);

@@ -194,9 +194,24 @@ app.shortcut_refusal.needs_digit:
 app.shortcut_refusal.used_by:
   zh-CN: "%{keys} 已用于「%{label}」。"
   en: "%{keys} is already used by “%{label}”."
+app.shortcut_notice.shared:
+  zh-CN: "%{keys} 在%{scope}中优先执行「%{local}」，其他位置执行「%{global}」。"
+  en: "%{keys} runs “%{local}” in %{scope} and “%{global}” elsewhere."
+app.shortcut_notice.find_input:
+  zh-CN: "%{keys} 可在终端中缩放。在查找框内，该按键仍用于编辑文字。"
+  en: "%{keys} zooms the terminal. In the search field it still edits text."
+app.shortcut_refusal.reset:
+  zh-CN: "无法恢复「%{label}」的默认快捷键"
+  en: "Could not restore the default shortcut for “%{label}”"
 app.shortcut_refusal.reserved:
   zh-CN: "%{keys} 已被输入框等内置功能使用。"
   en: "%{keys} is used by text fields and other built-in features."
+hotkey.unavailable:
+  zh-CN: "系统全局快捷键服务不可用，%{keys} 无法显示或隐藏 ShellLF。"
+  en: "System-wide shortcuts are unavailable. %{keys} cannot show or hide ShellLF."
+hotkey.registration_failed:
+  zh-CN: "显示或隐藏 ShellLF 的全局快捷键 %{keys} 未生效，可能已被其他应用占用。请在「设置 → 键盘快捷键」中更换组合键。"
+  en: "The shortcut %{keys} to show or hide ShellLF is inactive. Another app may be using it. Choose a different key combination in Settings → Keyboard shortcuts."
 app.shortcut_refusal.unavailable:
   zh-CN: "%{keys} 不能用作全局快捷键，可能已被其他程序占用。"
   en: "%{keys} can’t be used system-wide. Another app may be using it."

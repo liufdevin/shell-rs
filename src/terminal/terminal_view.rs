@@ -32,8 +32,9 @@ use unicode_width::UnicodeWidthChar as _;
 use crate::app::{
     CatalogIcon, ClearTerminal, CopyTerminal, CopyTerminalFindResults, DismissTerminalFind,
     FindInTerminal, FindNextInTerminal, FindPreviousInTerminal, PasteTerminal, SelectAllTerminal,
-    ShowTool, ToggleComposePane, ToggleTerminalFindOption, ToggleWideTerminal, ToolKind,
-    TranslateSelection, TranslateTerminalBuffer, ZoomTerminalIn, ZoomTerminalOut, parse_keys,
+    ShowTool, TerminalZoom, ToggleComposePane, ToggleTerminalFindOption, ToggleWideTerminal,
+    ToolKind, TranslateSelection, TranslateTerminalBuffer, ZoomTerminalAt, ZoomTerminalIn,
+    ZoomTerminalOut, ZoomTerminalReset, parse_keys,
 };
 use crate::connection::{ConnectionPromptReply, Latency};
 use crate::i18n::{UiLocale, t};
@@ -194,7 +195,35 @@ struct FindBar {
     filter_task: Option<Task<()>>,
     revision: u64,
     source_revision: u64,
+    filtered_output: Option<(u64, u64)>,
     _subscription: Subscription,
+}
+
+impl FindBar {
+    /// A uniform list normally keeps its pixel offset when row height changes.
+    /// Keep the first visible result instead, or the tail when already there.
+    fn preserve_scroll_on_zoom(&self) {
+        let count = self.results.lines.len();
+        if !self.matching_lines || count == 0 {
+            return;
+        }
+        let state = self.scroll.0.borrow();
+        let Some(size) = state.last_item_size else {
+            return;
+        };
+        if state.deferred_scroll_to_item.is_some() || size.contents.height <= size.item.height {
+            return;
+        }
+        let offset = -state.base_handle.offset().y;
+        let row_height = size.contents.height / count as f32;
+        drop(state);
+        if self.scroll.is_scrolled_to_end() == Some(true) {
+            self.scroll.scroll_to_bottom();
+        } else {
+            let top = (offset / row_height).floor() as usize;
+            self.scroll.scroll_to_item_strict(top, ScrollStrategy::Top);
+        }
+    }
 }
 
 gpui_kit::actions!(shellrs_terminal, [SendTab, SendBackTab, CopyIfSelected]);
@@ -253,18 +282,19 @@ impl ScrollAccumulator {
             self.target = Some(target);
         }
 
-        match delta {
+        // High-resolution wheels can send fractions of a line. Preserve
+        // those for zoom without changing how programs receive scrolling.
+        self.fractional_lines += match delta {
+            ScrollDelta::Lines(delta) if target == ScrollTarget::FontZoom => delta.y,
             ScrollDelta::Lines(delta) => {
                 self.fractional_lines = 0.;
-                delta.y.round() as i32
+                return delta.y.round() as i32;
             }
-            ScrollDelta::Pixels(delta) => {
-                self.fractional_lines += delta.y.as_f32() / line_height.as_f32().max(1.);
-                let complete_lines = self.fractional_lines.trunc() as i32;
-                self.fractional_lines -= complete_lines as f32;
-                complete_lines.clamp(-12, 12)
-            }
-        }
+            ScrollDelta::Pixels(delta) => delta.y.as_f32() / line_height.as_f32().max(1.),
+        };
+        let complete_lines = self.fractional_lines.trunc() as i32;
+        self.fractional_lines -= complete_lines as f32;
+        complete_lines.clamp(-12, 12)
     }
 }
 
@@ -292,6 +322,7 @@ impl TerminalGeometry {
 struct TerminalViewport {
     window_id: WindowId,
     window_size: Size<Pixels>,
+    font_size: Pixels,
     geometry: TerminalGeometry,
     columns: usize,
     rows: usize,
@@ -394,6 +425,8 @@ pub struct TerminalView {
     /// had with the sidebar open. A window resize clears this and adapts.
     held_columns: Option<HeldColumns>,
     wide_scroll: Option<WideScrollHandle>,
+    /// Owned by this view, including across reconnects and window transfers.
+    font_size_override: Option<Pixels>,
     /// A selection drag is under way.
     selecting: bool,
     /// A selection drag held past the top or the bottom: how many lines
@@ -847,6 +880,7 @@ impl TerminalView {
             pending_size: Rc::default(),
             held_columns: None,
             wide_scroll,
+            font_size_override: None,
             selecting: false,
             edge_scroll: None,
             edge_scroll_task: None,
@@ -1975,6 +2009,7 @@ impl TerminalView {
                     filter_task: None,
                     revision: 0,
                     source_revision: self.engine.read(cx).output_revision(),
+                    filtered_output: None,
                     _subscription: subscription,
                 });
                 input
@@ -2060,6 +2095,7 @@ impl TerminalView {
             return;
         };
         find.pending = None;
+        find.filtered_output = None;
         let query = find.input.read(cx).value();
         let options = find.options;
         self.engine.update(cx, |engine, cx| {
@@ -2135,6 +2171,7 @@ impl TerminalView {
             return;
         }
         let source = self.engine.read(cx).log_source();
+        let output = self.received_output_revision;
         let options = find.options;
         let revision = find.revision;
         find.filter_task = Some(cx.spawn(async move |this, cx| {
@@ -2171,7 +2208,11 @@ impl TerminalView {
                     })
                     .or_else(|| (!result.lines.is_empty()).then_some(0));
                 find.results = Rc::new(result);
-                if this.engine.read(cx).output_follows() && !find.results.lines.is_empty() {
+                // Reflow also triggers a new filter pass, without receiving new output.
+                if find.filtered_output.replace(output) != Some(output)
+                    && this.engine.read(cx).output_follows()
+                    && !find.results.lines.is_empty()
+                {
                     find.scroll
                         .scroll_to_item(find.results.lines.len() - 1, ScrollStrategy::Bottom);
                 }
@@ -2357,6 +2398,96 @@ impl TerminalView {
             self.engine
                 .update(cx, |engine, cx| engine.scroll(lines, cx));
         }
+    }
+
+    fn font(&self, cx: &App) -> TerminalFont {
+        let mut font = TerminalFont::current(cx);
+        if let Some(size) = self.font_size_override {
+            font.size = size;
+        }
+        font
+    }
+
+    /// Current text size, including any shrinkage to fit a wide grid.
+    pub fn font_size(&self, cx: &App) -> Pixels {
+        if let Some(size) = self.font_size_override {
+            return size;
+        }
+        if self.wide_scroll.is_some()
+            && WideTerminalSettings::current(cx).auto_fit
+            && !self.find.as_ref().is_some_and(|find| find.matching_lines)
+            && let Some(viewport) = self.viewport
+        {
+            return viewport.font_size;
+        }
+        TerminalFont::current(cx).size
+    }
+
+    pub(crate) fn zoom(&mut self, zoom: TerminalZoom, window: &Window, cx: &mut Context<Self>) {
+        let next = match zoom {
+            TerminalZoom::Reset => {
+                self.scroll_accumulator.reset();
+                None
+            }
+            TerminalZoom::In | TerminalZoom::Out => {
+                let wide = WideTerminalSettings::current(cx);
+                let auto_fit = self.wide_scroll.is_some() && wide.auto_fit;
+                let default = TerminalFont::current(cx);
+                let size = if let Some(size) = self.font_size_override {
+                    size
+                } else if auto_fit
+                    && !self.find.as_ref().is_some_and(|find| find.matching_lines)
+                    && let Some(viewport) = self.viewport
+                {
+                    // Reset and zoom can arrive before paint updates the old
+                    // manual size. Measure the default against the current grid.
+                    font::grid_metrics(
+                        gpui_kit::font(default.family(cx)),
+                        default.size,
+                        viewport.clip_bounds.size.width,
+                        self.held_columns.map(|held| held.columns),
+                        Some(wide),
+                        window,
+                    )
+                    .font_size
+                } else {
+                    default.size
+                };
+                let step = if zoom == TerminalZoom::In { 1. } else { -1. };
+                let range = font::FONT_SIZE_RANGE;
+                let next = px((size.as_f32() + step).clamp(*range.start(), *range.end()));
+                if next == size {
+                    return;
+                }
+                // Returning to the configured size should follow future default
+                // changes. In auto-fit mode an explicit size still overrides fit.
+                (auto_fit || next != default.size).then_some(next)
+            }
+        };
+        if self.font_size_override != next {
+            if let Some(find) = &self.find {
+                find.preserve_scroll_on_zoom();
+            }
+            self.font_size_override = next;
+            self.held_columns = None;
+            self.hover_link(None, cx);
+            cx.notify();
+        }
+    }
+
+    /// Resolve both keyboard and pointer actions on the owning terminal's
+    /// dispatch path. A split can be active without having keyboard focus.
+    fn zoom_handler<A: Action>(
+        &self,
+        direction: TerminalZoom,
+        cx: &Context<Self>,
+    ) -> impl Fn(&A, &mut Window, &mut App) + 'static {
+        let action = ZoomTerminalAt {
+            target: cx.weak_entity(),
+            direction,
+        };
+        let focus = self.focus_handle.clone();
+        move |_, window, cx| focus.dispatch_action(&action, window, cx)
     }
 
     fn zoom_with_wheel(
@@ -2863,7 +2994,7 @@ impl Render for TerminalView {
             .engine
             .read(cx)
             .display_snapshot(TerminalInteraction::current(cx).hide_ai_citations);
-        let font = TerminalFont::current(cx);
+        let font = self.font(cx);
         let scrollback = ScrollbackHandle::new(
             self.engine.read(cx).scrollback(),
             &snapshot,
@@ -2882,6 +3013,7 @@ impl Render for TerminalView {
             pending_size: self.pending_size.clone(),
             held_columns: self.held_columns,
             wide_scroll: self.wide_scroll.clone(),
+            manual_zoom: self.font_size_override.is_some(),
             line_height: font.row_height(window),
         };
 
@@ -3125,6 +3257,9 @@ impl Render for TerminalView {
             );
 
         let terminal_column = v_flex()
+            .on_action(self.zoom_handler::<ZoomTerminalIn>(TerminalZoom::In, cx))
+            .on_action(self.zoom_handler::<ZoomTerminalOut>(TerminalZoom::Out, cx))
+            .on_action(self.zoom_handler::<ZoomTerminalReset>(TerminalZoom::Reset, cx))
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -3582,6 +3717,7 @@ impl TerminalView {
     }
 
     fn render_filtered_logs(&self, find: &FindBar, cx: &Context<Self>) -> impl IntoElement {
+        let font = self.font(cx);
         let results = find.results.clone();
         let count = results.lines.len();
         let selected = find.selected;
@@ -3629,12 +3765,7 @@ impl TerminalView {
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
-                    .on_scroll(cx.listener(|this, event: &ScrollEvent, window, cx| {
-                        let line_height = TerminalFont::current(cx).row_height(window);
-                        if this.zoom_with_wheel(event, line_height, window, cx) {
-                            cx.stop_propagation();
-                        }
-                    }))
+                    .relative()
                     .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                         window.focus(&focus, cx)
                     })
@@ -3658,9 +3789,9 @@ impl TerminalView {
                                         .aria_label(line.text.clone())
                                         .px_2()
                                         .py_1()
-                                        .text_size(TerminalFont::current(cx).size)
+                                        .text_size(font.size)
                                         .whitespace_nowrap()
-                                        .font_family(TerminalFont::current(cx).family(cx))
+                                        .font_family(font.family(cx))
                                         .when(focused, |row| row.bg(cx.theme().list_active))
                                         .when(timestamps, |row| {
                                             let stamp = line
@@ -3688,6 +3819,15 @@ impl TerminalView {
                         )
                         .with_width_from_item(measure),
                     )
+                    // Handle zoom before the list's own wheel listener changes its offset.
+                    .child(div().absolute().inset_0().on_scroll(cx.listener(
+                        |this, event: &ScrollEvent, window, cx| {
+                            let line_height = this.font(cx).row_height(window);
+                            if this.zoom_with_wheel(event, line_height, window, cx) {
+                                cx.stop_propagation();
+                            }
+                        },
+                    )))
                     .vertical_scrollbar(&find.scroll),
             )
     }
@@ -3704,6 +3844,7 @@ struct TerminalElement {
     pending_size: Rc<Cell<Option<TerminalSize>>>,
     held_columns: Option<HeldColumns>,
     wide_scroll: Option<WideScrollHandle>,
+    manual_zoom: bool,
     line_height: Pixels,
 }
 
@@ -3761,10 +3902,7 @@ impl Element for TerminalElement {
     ) -> Self::PrepaintState {
         let bounds = window.pixel_snap_bounds(bounds);
         let text_style = window.text_style();
-        let mut font_size = text_style.font_size.to_pixels(window.rem_size());
-        let mut cell_width = font::cell_width(text_style.font(), font_size, window);
         let line_height = self.line_height;
-        let available_columns = ((bounds.size.width / cell_width).floor() as usize).max(2);
         let window_id = window.window_handle().window_id();
         let window_size = window.viewport_size();
         let stable = self
@@ -3782,24 +3920,23 @@ impl Element for TerminalElement {
                 });
             });
         }
-        let mut columns = stable.map_or(available_columns, |held| {
-            held.columns.min(available_columns)
+        let wide = self.wide_scroll.as_ref().map(|_| {
+            let mut wide = WideTerminalSettings::current(cx);
+            wide.auto_fit &= !self.manual_zoom;
+            wide
         });
-        if self.wide_scroll.is_some() {
-            let wide = WideTerminalSettings::current(cx);
-            columns = columns.max(wide.minimum(columns));
-            // Keep the logical width and row height stable as glyphs shrink.
-            // Timestamps, scrollback and the grid must share their row geometry.
-            if wide.auto_fit && cell_width * columns as f32 > bounds.size.width {
-                (font_size, cell_width) = font::fit_columns(
-                    text_style.font(),
-                    font_size,
-                    bounds.size.width,
-                    columns,
-                    window,
-                );
-            }
-        }
+        let font::GridMetrics {
+            columns,
+            font_size,
+            cell_width,
+        } = font::grid_metrics(
+            text_style.font(),
+            text_style.font_size.to_pixels(window.rem_size()),
+            bounds.size.width,
+            stable.map(|held| held.columns),
+            wide,
+            window,
+        );
         let rows = ((bounds.size.height / line_height).floor() as usize).max(1);
         let requested_size = TerminalSize::new(
             columns,
@@ -3825,7 +3962,7 @@ impl Element for TerminalElement {
         let mut geometry_bounds = bounds;
         if let Some(scroll) = &self.wide_scroll {
             let width = cell_width * self.snapshot.columns as f32;
-            geometry_bounds.origin.x -= window.pixel_snap(scroll.layout(bounds, width));
+            geometry_bounds.origin.x -= window.pixel_snap(scroll.layout(bounds, width, cell_width));
             geometry_bounds.size.width = width.max(bounds.size.width);
         }
         let geometry = TerminalGeometry {
@@ -4000,6 +4137,7 @@ impl Element for TerminalElement {
         let viewport = TerminalViewport {
             window_id,
             window_size,
+            font_size,
             geometry,
             columns: self.snapshot.columns,
             rows: self.snapshot.rows,

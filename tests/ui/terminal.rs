@@ -329,43 +329,52 @@ async fn control_wheel_zooms_terminal_text_without_reporting_to_the_program(
         })
     };
     let original = sizes(cx);
+    let height = last_cell_height(&factory).unwrap();
     let wheel = |cx: &mut TestAppContext, amount: f32| {
         in_frame(cx, handle, |window, cx| {
             let position = window.find(("local-terminal", 1u64)).bounds().center();
-            window.dispatch_event(
-                gpui_kit::ScrollEvent {
-                    position,
-                    delta: gpui_kit::ScrollDelta::Lines(point(0., amount)),
-                    modifiers: gpui_kit::Modifiers {
-                        control: true,
-                        ..Default::default()
-                    },
-                    touch_phase: gpui_kit::TouchPhase::Moved,
-                    source: gpui_kit::ScrollSource::Pointer,
-                }
-                .to_platform_input(),
-                cx,
-            );
+            control_wheel(window, position, amount, cx);
         });
     };
     wheel(cx, 1.);
-    assert_eq!(sizes(cx), (original.0 + 1., original.1));
-    wheel(cx, -1.);
+    assert_eq!(
+        cx.read(|cx| local_font_size(&workspace, cx)),
+        original.0 + 1.
+    );
     assert_eq!(sizes(cx), original);
-    cx.update(|cx| {
-        settings.update(cx, |store, cx| {
-            store.update(|settings| settings.terminal_font.size = 28., cx)
-        })
-    });
-    wheel(cx, 1.);
-    assert_eq!(sizes(cx).0, 28.);
-    cx.update(|cx| {
-        settings.update(cx, |store, cx| {
-            store.update(|settings| settings.terminal_font.size = 10., cx)
-        })
-    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        last_cell_height(&factory).is_some_and(|actual| actual > height)
+    })
+    .await;
     wheel(cx, -1.);
-    assert_eq!(sizes(cx).0, 10.);
+    assert_eq!(cx.read(|cx| local_font_size(&workspace, cx)), original.0);
+    assert_eq!(sizes(cx), original);
+    // Returning to the default by wheel alone resumes following settings.
+    // A blocked step at either limit must not pin the tab at that size.
+    let set_default = |cx: &mut TestAppContext, size| {
+        cx.update(|cx| {
+            settings.update(cx, |store, cx| {
+                store.update(|settings| settings.terminal_font.size = size, cx)
+            })
+        });
+        cx.run_until_parked();
+        assert_eq!(cx.read(|cx| local_font_size(&workspace, cx)), size);
+    };
+    for (limit, outward) in [(28., 1.), (10., -1.)] {
+        set_default(cx, limit);
+        wheel(cx, outward);
+        assert_eq!(cx.read(|cx| local_font_size(&workspace, cx)), limit);
+        assert_eq!(sizes(cx), (limit, original.1));
+    }
+    set_default(cx, 16.);
+    for _ in 0..3 {
+        wheel(cx, -0.25);
+        assert_eq!(cx.read(|cx| local_font_size(&workspace, cx)), 16.);
+    }
+    wheel(cx, -0.25);
+    assert_eq!(cx.read(|cx| local_font_size(&workspace, cx)), 15.);
+    assert_eq!(sizes(cx), (16., original.1));
     assert!(factory.written_text().is_empty());
 }
 
@@ -398,41 +407,15 @@ async fn regex_log_filter_highlights_copies_and_restores_terminal_output(cx: &mu
         window.click("terminal-find-lines", cx)
     });
     wait_for_find_count(cx, handle, "1/2").await;
+    let original_size = cx.read(|cx| local_font_size(&workspace, cx));
     in_frame(cx, handle, |window, cx| {
         assert!(window.find("terminal-filtered-logs").visible());
-        let original_size = workspace
-            .read(cx)
-            .settings()
-            .read(cx)
-            .settings()
-            .terminal_font
-            .size;
         let position = window.find("terminal-filter-results").bounds().center();
-        window.dispatch_event(
-            gpui_kit::ScrollEvent {
-                position,
-                delta: gpui_kit::ScrollDelta::Lines(point(0., 1.)),
-                modifiers: gpui_kit::Modifiers {
-                    control: true,
-                    ..Default::default()
-                },
-                touch_phase: gpui_kit::TouchPhase::Moved,
-                source: gpui_kit::ScrollSource::Pointer,
-            }
-            .to_platform_input(),
-            cx,
-        );
-        window.render_frame(cx);
-        assert_eq!(
-            workspace
-                .read(cx)
-                .settings()
-                .read(cx)
-                .settings()
-                .terminal_font
-                .size,
-            original_size + 1.
-        );
+        control_wheel(window, position, 1., cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(local_font_size(&workspace, cx), original_size + 1.);
+        assert_eq!(TerminalFont::current(cx).size, px(original_size));
         window.click("terminal-find-copy-results", cx);
     });
     cx.update(|cx| {
@@ -469,6 +452,73 @@ async fn regex_log_filter_highlights_copies_and_restores_terminal_output(cx: &mu
         cx.read(|cx| local_screen(&workspace, cx)).trim_end(),
         before.trim_end()
     );
+}
+
+#[gpui_kit::test]
+async fn filtered_log_zoom_keeps_the_tail_or_first_visible_result(cx: &mut TestAppContext) {
+    let text = (0..120)
+        .map(|i| format!("entry {i}"))
+        .collect::<Vec<_>>()
+        .join("\r\n");
+    let (handle, workspace, _) =
+        terminal_printing(cx, Box::leak(text.into_boxed_str()), "entry 119").await;
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(FindInTerminal), cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.input("entry", cx);
+        window.click("terminal-find-lines", cx);
+    });
+    wait_for_find_count(cx, handle, "1/120").await;
+
+    let scroll = |cx: &mut TestAppContext, lines| {
+        in_frame(cx, handle, |window, cx| {
+            let position = window.find("terminal-filter-results").bounds().center();
+            window.dispatch_event(
+                gpui_kit::ScrollEvent {
+                    position,
+                    delta: gpui_kit::ScrollDelta::Lines(point(0., lines)),
+                    modifiers: gpui_kit::Modifiers::default(),
+                    touch_phase: gpui_kit::TouchPhase::Moved,
+                    source: gpui_kit::ScrollSource::Pointer,
+                }
+                .to_platform_input(),
+                cx,
+            );
+        })
+    };
+    let zoom = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            let position = window.find("terminal-filter-results").bounds().center();
+            control_wheel(window, position, 3., cx);
+            control_wheel(window, position, 3., cx);
+        })
+    };
+    let visible_rows = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, _| {
+            let bounds = window.find("terminal-filter-results").bounds();
+            window
+                .within("terminal-filter-results")
+                .elements()
+                .into_iter()
+                .filter(|row| {
+                    row.bounds().bottom() > bounds.top() && row.bounds().top() < bounds.bottom()
+                })
+                .filter_map(|row| row.label()?.strip_prefix("entry ")?.parse::<usize>().ok())
+                .collect::<Vec<_>>()
+        })
+    };
+    scroll(cx, -500.);
+    assert_eq!(visible_rows(cx).last(), Some(&119));
+    let original = cx.read(|cx| local_font_size(&workspace, cx));
+    zoom(cx);
+    assert!(cx.read(|cx| local_font_size(&workspace, cx)) > original);
+    assert_eq!(visible_rows(cx).last(), Some(&119));
+    scroll(cx, 16.);
+    let rows = visible_rows(cx);
+    assert!(rows[0] > 0 && *rows.last().unwrap() < 119);
+    zoom(cx);
+    assert_eq!(visible_rows(cx)[0], rows[0]);
 }
 
 #[gpui_kit::test]
@@ -2581,6 +2631,18 @@ async fn the_terminal_font_setting_reaches_open_terminals_and_the_preview(cx: &m
     .unwrap();
 }
 
+fn local_font_size(workspace: &Entity<Workspace>, cx: &App) -> f32 {
+    workspace
+        .read(cx)
+        .local_terminal(LocalTerminalId(1))
+        .unwrap()
+        .read(cx)
+        .terminal()
+        .read(cx)
+        .font_size(cx)
+        .as_f32()
+}
+
 fn local_screen(workspace: &Entity<Workspace>, cx: &App) -> String {
     workspace
         .read(cx)
@@ -4251,29 +4313,23 @@ async fn crowded_htop_shows_hint_with_zoom_copy_and_mute(cx: &mut TestAppContext
     })
     .await;
 
-    let size_before = cx.update(|cx| {
+    let terminal = cx.read(|cx| {
         workspace
             .read(cx)
-            .settings()
+            .remote_terminal(terminal_id)
+            .unwrap()
             .read(cx)
-            .settings()
-            .terminal_font
-            .size
+            .terminal()
+            .clone()
     });
+    let size_before = cx.read(|cx| terminal.read(cx).font_size(cx));
     in_frame(cx, handle, |window, cx| {
         window.click("terminal-htop-zoom-out", cx);
     });
-    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
-        workspace
-            .read(cx)
-            .settings()
-            .read(cx)
-            .settings()
-            .terminal_font
-            .size
-            < size_before
-    })
-    .await;
+    cx.read(|cx| {
+        assert_eq!(terminal.read(cx).font_size(cx), size_before - px(1.));
+        assert_eq!(TerminalFont::current(cx).size, size_before);
+    });
 
     in_frame(cx, handle, |window, cx| {
         window.click("terminal-htop-copy-config", cx);

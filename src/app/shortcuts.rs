@@ -64,6 +64,14 @@ pub struct Shortcut {
 const TERMINAL: &[&str] = &[TERMINAL_KEY_CONTEXT];
 /// The find keys work from the terminal and from inside the find bar.
 const TERMINAL_AND_FIND: &[&str] = &[TERMINAL_KEY_CONTEXT, TERMINAL_FIND_KEY_CONTEXT];
+const TERMINAL_FIND_INPUT: &str = "TerminalFind > Input";
+/// Interface zoom has the depth of the focused input, so terminal zoom must
+/// match the input itself to take precedence over the global binding.
+const TERMINAL_ZOOM: &[&str] = &[
+    TERMINAL_KEY_CONTEXT,
+    TERMINAL_FIND_KEY_CONTEXT,
+    TERMINAL_FIND_INPUT,
+];
 const EDITOR: &[&str] = &[EDITOR_CONTEXT];
 /// The file body, below the editor tab's toolbar. Line commands belong here
 /// so they cannot intercept the same keys in forms or side panels.
@@ -432,7 +440,7 @@ pub static SHORTCUTS: [Shortcut; 51] = [
         "terminal-zoom-in",
         "app.shortcut.terminal_zoom_in",
         Terminal,
-        TERMINAL_AND_FIND,
+        TERMINAL_ZOOM,
         "cmd-=",
         "ctrl-=",
         ZoomTerminalIn
@@ -441,7 +449,7 @@ pub static SHORTCUTS: [Shortcut; 51] = [
         "terminal-zoom-out",
         "app.shortcut.terminal_zoom_out",
         Terminal,
-        TERMINAL_AND_FIND,
+        TERMINAL_ZOOM,
         "cmd--",
         "ctrl--",
         ZoomTerminalOut
@@ -450,7 +458,7 @@ pub static SHORTCUTS: [Shortcut; 51] = [
         "terminal-zoom-reset",
         "app.shortcut.terminal_zoom_reset",
         Terminal,
-        TERMINAL_AND_FIND,
+        TERMINAL_ZOOM,
         "cmd-0",
         "ctrl-0",
         ZoomTerminalReset
@@ -566,6 +574,105 @@ pub static SHORTCUTS: [Shortcut; 51] = [
 ];
 
 impl Shortcut {
+    /// Compare the actual keys, including every digit of a numbered binding.
+    fn overlap(
+        &self,
+        keys: &str,
+        overrides: &ShortcutOverrides,
+        include: impl Fn(&Shortcut) -> bool,
+    ) -> Option<(&'static Shortcut, Keystroke)> {
+        let pressed = self.keystrokes(keys);
+        for other in &SHORTCUTS {
+            if other.id == self.id || !include(other) {
+                continue;
+            }
+            let Some(other_keys) = overrides.keys(other) else {
+                continue;
+            };
+            for (key, _) in other.keystrokes(&other_keys) {
+                if pressed
+                    .iter()
+                    .any(|(pressed, _)| same_keystroke(pressed, &key))
+                {
+                    return Some((other, key));
+                }
+            }
+        }
+        None
+    }
+
+    fn used_by(&self, keys: &str, overrides: &ShortcutOverrides) -> Option<Refusal> {
+        self.overlap(keys, overrides, |other| other.shares_scope(self))
+            .map(|(other, _)| Refusal::UsedBy(other.id))
+    }
+
+    /// Check saved or restored keys against other configurable commands. The
+    /// built-in defaults can intentionally share a key with native controls.
+    pub(crate) fn conflict(
+        &self,
+        keys: &str,
+        overrides: &ShortcutOverrides,
+        snippets: &SnippetShortcuts,
+    ) -> Option<Refusal> {
+        // Shipped defaults are conflict-free. Most rows have never been
+        // customized, so only parse keys that could introduce a collision.
+        let original = overrides.is_default(self);
+        self.overlap(keys, overrides, |other| {
+            (!original || !overrides.is_default(other)) && other.shares_scope(self)
+        })
+        .map(|(other, _)| Refusal::UsedBy(other.id))
+        .or_else(|| {
+            self.conflicts_with_snippets(keys, snippets)
+                .then_some(Refusal::SnippetUsed)
+        })
+    }
+
+    /// Context-specific bindings can coexist with app-wide bindings. Explain
+    /// which command wins when a customization introduces a new overlap.
+    pub(crate) fn scope_notice(
+        &self,
+        keys: &str,
+        overrides: &ShortcutOverrides,
+        cx: &App,
+    ) -> Option<SharedString> {
+        if self.is_system_wide() {
+            return None;
+        }
+        let custom = !same_keys(keys, self.default_keys());
+        if self.contexts.contains(&TERMINAL_FIND_INPUT)
+            && custom
+            && let Ok(key) = parse_keys(keys)
+            && input_uses_key(&key, cx)
+        {
+            return Some(t!(
+                "app.shortcut_notice.find_input",
+                keys = key_text(keys, false)
+            ));
+        }
+        let (other, key) = self.overlap(keys, overrides, |other| {
+            !other.is_system_wide()
+                && other.is_global() != self.is_global()
+                && (!overrides.is_default(other) || custom)
+        })?;
+        let (local, global) = if self.is_global() {
+            (other, self)
+        } else {
+            (self, other)
+        };
+        let scope = if local.group == ShortcutGroup::Editor {
+            ShortcutGroup::Editor
+        } else {
+            ShortcutGroup::Terminal
+        };
+        Some(t!(
+            "app.shortcut_notice.shared",
+            keys = key_text(&unparse_keys(&key), false),
+            scope = scope.title(),
+            local = local.label(),
+            global = global.label()
+        ))
+    }
+
     pub fn conflicts_with_snippets(&self, keys: &str, snippets: &SnippetShortcuts) -> bool {
         (self.is_global() || self.system_wide || self.contexts.contains(&TERMINAL_KEY_CONTEXT))
             && self
@@ -658,6 +765,10 @@ impl Shortcut {
         let mut bindings = Vec::new();
         for context in contexts {
             for (keystroke, digit) in self.keystrokes(&keys) {
+                // A custom zoom key such as Ctrl+A still edits the find query.
+                if context == Some(TERMINAL_FIND_INPUT) && input_uses_key(&keystroke, cx) {
+                    continue;
+                }
                 bindings.extend(load_binding(
                     &unparse_keys(&keystroke),
                     (self.action)(digit),
@@ -852,23 +963,10 @@ pub fn check(
         return Err(Refusal::NeedsModifier);
     }
     let keys = unparse_keys(&keystroke);
-    let pressed = shortcut.keystrokes(&keys);
-    for other in SHORTCUTS.iter() {
-        if std::ptr::eq(other, shortcut) || !other.shares_scope(shortcut) {
-            continue;
-        }
-        let Some(other_keys) = overrides.keys(other) else {
-            continue;
-        };
-        let taken = other.keystrokes(&other_keys);
-        if pressed.iter().any(|(pressed, _)| {
-            taken
-                .iter()
-                .any(|(taken, _)| same_keystroke(pressed, taken))
-        }) {
-            return Err(Refusal::UsedBy(other.id));
-        }
+    if let Some(conflict) = shortcut.used_by(&keys, overrides) {
+        return Err(conflict);
     }
+    let pressed = shortcut.keystrokes(&keys);
     // One that works anywhere would win over a text field's or a list's
     // key, so those keep theirs.
     if shortcut.is_global() {
@@ -970,6 +1068,18 @@ pub fn key_text(keys: &str, numbered: bool) -> String {
 struct KitBindings(Vec<KeyBinding>);
 
 impl Global for KitBindings {}
+
+fn input_uses_key(key: &Keystroke, cx: &App) -> bool {
+    let input = [KeyContext::parse("Input").unwrap()];
+    cx.try_global::<KitBindings>().is_some_and(|kit| {
+        kit.0.iter().any(|binding| {
+            matches!(binding.keystrokes(), [first] if same_keystroke(key, first.inner()))
+                && binding
+                    .predicate()
+                    .is_some_and(|predicate| predicate.eval(&input))
+        })
+    })
+}
 
 /// The changes the keymap was last built with.
 #[derive(PartialEq)]
@@ -1446,6 +1556,27 @@ mod tests {
 
     use super::{Refusal, SHORTCUTS, Shortcut, ShortcutOverrides, check, check_snippet, key_caps};
     use crate::app::{SnippetShortcut, SnippetShortcuts, parse_keys, unparse_keys};
+
+    #[gpui_kit::test]
+    fn default_keys_have_no_conflicts_or_cross_scope_notices(cx: &mut TestAppContext) {
+        let overrides = ShortcutOverrides::default();
+        for shortcut in &SHORTCUTS {
+            if let Some(keys) = overrides.keys(shortcut) {
+                assert_eq!(
+                    shortcut.used_by(&keys, &overrides),
+                    None,
+                    "{}",
+                    shortcut.id()
+                );
+                assert!(
+                    cx.read(|cx| shortcut.scope_notice(&keys, &overrides, cx))
+                        .is_none(),
+                    "{}",
+                    shortcut.id()
+                );
+            }
+        }
+    }
 
     #[gpui_kit::test]
     fn snippet_keys_require_a_modifier_and_cannot_take_existing_shortcuts(cx: &mut TestAppContext) {

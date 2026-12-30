@@ -42,7 +42,7 @@ use crate::app::{
     SetFileSizeFormat, SetHostMenuSort, ShowOrHideApp, StartLocalTerminal, StartTerminalRecording,
     StopTerminalRecording, ToggleFrontSyncBrowsing, ToggleHiddenFiles, ToggleHostDetails,
     ToggleHostPanel, ToggleTerminalFindOption, ToggleTheme, ToggleWideTerminal, ToolKind, ZoomIn,
-    ZoomOut, ZoomReset, ZoomTerminalIn, ZoomTerminalOut, ZoomTerminalReset,
+    ZoomOut, ZoomReset,
 };
 use crate::app::{
     ClearTerminalLog, DeleteTerminalLog, SetSerialBackspace, ToggleSerialReceiveHex,
@@ -93,13 +93,12 @@ use crate::ssh::{
 };
 use crate::sync::{SyncEvent, SyncService};
 use crate::terminal::{
-    CommandHistory, DEFAULT_FONT_SIZE, HostTerminalTransports, LocalPtyTransportProvider,
-    LocalTerminalId, LocalTerminalKind, LocalTerminalPanel, LocalTerminalPanelEvent,
-    RemoteTerminalId, SavedName, SearchDirection, SharedCommandHistory,
-    SharedLocalTerminalTransportProvider, SharedRemoteTerminalTransportProvider,
-    SharedSerialTerminalTransportProvider, SharedTelnetTerminalTransportProvider,
-    SharedTerminalTransportFactory, TerminalCopy, TerminalLifecycle, TerminalPanel,
-    TerminalPanelEvent, TerminalView,
+    CommandHistory, HostTerminalTransports, LocalPtyTransportProvider, LocalTerminalId,
+    LocalTerminalKind, LocalTerminalPanel, LocalTerminalPanelEvent, RemoteTerminalId, SavedName,
+    SearchDirection, SharedCommandHistory, SharedLocalTerminalTransportProvider,
+    SharedRemoteTerminalTransportProvider, SharedSerialTerminalTransportProvider,
+    SharedTelnetTerminalTransportProvider, SharedTerminalTransportFactory, TerminalCopy,
+    TerminalLifecycle, TerminalPanel, TerminalPanelEvent, TerminalView,
 };
 use crate::update::{UpdateServices, Updater, UpdaterEvent};
 
@@ -4773,39 +4772,6 @@ impl Workspace {
     fn on_zoom_reset(&mut self, _: &ZoomReset, _: &mut Window, cx: &mut Context<Self>) {
         self.change_interface_font_size(|_| DEFAULT_INTERFACE_FONT_SIZE, cx);
     }
-
-    /// The terminals' text a pixel larger or smaller, through the settings
-    /// (终端 › 字号), which keep it in range and for the next launch.
-    fn change_terminal_font_size(&mut self, size: impl FnOnce(f32) -> f32, cx: &mut App) {
-        self.settings.update(cx, |store, cx| {
-            store.update(
-                |settings| settings.terminal_font.size = size(settings.terminal_font.size),
-                cx,
-            )
-        });
-    }
-
-    fn on_zoom_terminal_in(&mut self, _: &ZoomTerminalIn, _: &mut Window, cx: &mut Context<Self>) {
-        self.change_terminal_font_size(|size| size + 1., cx);
-    }
-
-    fn on_zoom_terminal_out(
-        &mut self,
-        _: &ZoomTerminalOut,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.change_terminal_font_size(|size| size - 1., cx);
-    }
-
-    fn on_zoom_terminal_reset(
-        &mut self,
-        _: &ZoomTerminalReset,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.change_terminal_font_size(|_| DEFAULT_FONT_SIZE, cx);
-    }
 }
 
 fn new_terminal_panel(
@@ -5935,9 +5901,7 @@ impl Workspace {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_zoom_reset))
-            .on_action(cx.listener(Self::on_zoom_terminal_in))
-            .on_action(cx.listener(Self::on_zoom_terminal_out))
-            .on_action(cx.listener(Self::on_zoom_terminal_reset))
+            .on_action(super::terminal_size::on_zoom_terminal)
             .relative()
             .size_full()
             .flex()

@@ -285,6 +285,136 @@ fn a_shortcut_turned_off_does_nothing_until_put_back(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn enabling_or_resetting_a_taken_shortcut_preserves_the_previous_keys(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) = open_workspace(cx);
+    open_shortcuts(cx, handle);
+    in_frame(cx, handle, |window, cx| {
+        window.click("shortcut-disable-new-host", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.click("shortcut-keys-new-group", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.press(default_keys("new-host"), cx)
+    });
+    let previous = overrides(&workspace, cx);
+    assert_eq!(previous["new-group"], primary("n"));
+    for id in ["shortcut-disable-new-host", "shortcut-reset-new-host"] {
+        in_frame(cx, handle, |window, cx| window.click(id, cx));
+        assert_eq!(overrides(&workspace, cx), previous);
+        in_frame(cx, handle, |window, cx| {
+            assert_eq!(window.find("shortcut-keys-new-host").label(), Some("无"));
+            assert_eq!(window.notifications(cx).len(), 1, "{id}");
+            window.clear_notifications(cx);
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+            window.render_frame(cx);
+            window.notifications(cx).is_empty()
+        })
+        .await;
+    }
+    // The whole page can restore both rows in one operation.
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("reset", cx)
+    });
+    assert_eq!(overrides(&workspace, cx), serde_json::json!({}));
+}
+
+#[gpui_kit::test]
+fn restoring_a_shortcut_does_not_override_a_snippet(cx: &mut TestAppContext) {
+    use shellrs::app::SnippetShortcut;
+    let (handle, workspace) = open_workspace(cx);
+    let settings = cx.read(|cx| workspace.read(cx).settings().clone());
+    cx.update(|cx| {
+        settings.update(cx, |store, cx| {
+            store.update(
+                |settings| {
+                    settings
+                        .shortcuts
+                        .disable(Shortcut::find("new-host").unwrap());
+                    settings.snippet_shortcuts.set(
+                        "fixture".into(),
+                        Some(SnippetShortcut::new(primary("n"), false)),
+                    );
+                },
+                cx,
+            )
+        })
+    });
+    open_shortcuts(cx, handle);
+    in_frame(cx, handle, |window, cx| {
+        window.click("shortcut-reset-new-host", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+        assert_eq!(window.find("shortcut-keys-new-host").label(), Some("无"));
+    });
+    assert_eq!(
+        overrides(&workspace, cx),
+        serde_json::json!({"new-host": null})
+    );
+}
+
+#[gpui_kit::test]
+fn saved_shortcut_conflicts_name_the_other_command_and_clear_on_reassignment(
+    cx: &mut TestAppContext,
+) {
+    let (handle, workspace) = open_workspace(cx);
+    let settings = cx.read(|cx| workspace.read(cx).settings().clone());
+    cx.update(|cx| {
+        settings.update(cx, |store, cx| {
+            store.update(
+                |settings| {
+                    settings
+                        .shortcuts
+                        .set(Shortcut::find("new-group").unwrap(), primary("n"));
+                },
+                cx,
+            )
+        })
+    });
+    open_shortcuts(cx, handle);
+    in_frame(cx, handle, |window, cx| {
+        let message = window.find("shortcut-conflict-new-host");
+        assert!(message.label().unwrap().contains("新建分组"));
+        assert!(
+            window
+                .find("shortcut-conflict-new-group")
+                .label()
+                .unwrap()
+                .contains("新建主机")
+        );
+        window.click("shortcut-reset-new-group", cx);
+    });
+    in_frame(cx, handle, |window, _| {
+        assert!(window.try_find("shortcut-conflict-new-host").is_none());
+        assert!(window.try_find("shortcut-conflict-new-group").is_none());
+    });
+}
+
+#[gpui_kit::test]
+fn cross_scope_shortcut_is_saved_with_a_notice(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    open_shortcuts(cx, handle);
+    in_frame(cx, handle, |window, cx| {
+        window.click("shortcut-keys-new-host", cx)
+    });
+    let key = default_keys("terminal-wide");
+    in_frame(cx, handle, |window, cx| window.press(key, cx));
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.notifications(cx).len(), 1);
+        assert!(window.try_find("shortcut-recorder-new-host").is_none());
+        assert!(window.try_find("shortcut-conflict-new-host").is_none());
+    });
+    assert_eq!(
+        overrides(&workspace, cx)["new-host"],
+        unparse_keys(&parse_keys(key).unwrap())
+    );
+}
+
+#[gpui_kit::test]
 fn keys_that_are_taken_or_plain_are_refused_and_escape_gives_up(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx);
     open_shortcuts(cx, handle);
@@ -350,17 +480,73 @@ fn the_system_wide_shortcut_starts_with_no_key_and_takes_one_the_system_knows(
 }
 
 #[gpui_kit::test]
+fn terminal_zoom_preserves_find_input_editing_keys(cx: &mut TestAppContext) {
+    let (handle, workspace) = open_workspace(cx);
+    let view = cx.read(|cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))
+            .unwrap()
+            .read(cx)
+            .terminal()
+            .clone()
+    });
+    let size = |cx: &TestAppContext| cx.read(|cx| view.read(cx).font_size(cx));
+    let press = |keys: &str, cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| window.press(keys, cx))
+    };
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx)
+    });
+    press(default_keys("terminal-find"), cx);
+    for (key, expected) in [("=", 14.), ("-", 13.), ("-", 12.), ("0", 13.)] {
+        press(&primary(key), cx);
+        assert_eq!(size(cx), px(expected));
+    }
+    press("escape", cx);
+    cx.update(|cx| {
+        let store = workspace.read(cx).settings().clone();
+        store.update(cx, |store, cx| {
+            store.update(
+                |settings| {
+                    let keys = &mut settings.shortcuts;
+                    // On macOS Cmd+A is also the terminal's default Select All.
+                    keys.disable(Shortcut::find("terminal-select-all").unwrap());
+                    keys.set(Shortcut::find("terminal-zoom-in").unwrap(), primary("a"));
+                    keys.set(Shortcut::find("terminal-zoom-out").unwrap(), "f8".into());
+                },
+                cx,
+            );
+        });
+    });
+    press(&primary("a"), cx);
+    assert_eq!(size(cx), px(14.));
+    press(default_keys("terminal-find"), cx);
+    in_frame(cx, handle, |window, cx| window.input("old query", cx));
+    press(&primary("a"), cx);
+    in_frame(cx, handle, |window, cx| window.input("new", cx));
+    assert_eq!(size(cx), px(14.));
+    in_frame(cx, handle, |window, _| {
+        assert_eq!(window.find("terminal-find").value(), Some("new"));
+    });
+    press("f8", cx);
+    assert_eq!(size(cx), px(13.));
+}
+
+#[gpui_kit::test]
 fn the_zoom_keys_size_a_terminals_text_and_the_interface_elsewhere(cx: &mut TestAppContext) {
     let (handle, workspace) = open_workspace(cx);
     let terminal_size = |cx: &mut TestAppContext| {
         cx.update(|cx| {
             workspace
                 .read(cx)
-                .settings()
+                .remote_terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL))
+                .unwrap()
                 .read(cx)
-                .settings()
-                .terminal_font
-                .size
+                .terminal()
+                .read(cx)
+                .font_size(cx)
+                .as_f32()
         })
     };
     // What the interface is drawn at, and what 外观 › 界面字号 holds.
@@ -393,9 +579,26 @@ fn the_zoom_keys_size_a_terminals_text_and_the_interface_elsewhere(cx: &mut Test
     // 外观 › 界面字号 by default: 16, or 14 on Windows.
     let default = DEFAULT_INTERFACE_FONT_SIZE;
 
-    // In a terminal: its text, a pixel a step, kept in the settings.
+    // In a terminal only its own text changes, a pixel a step.
     press(primary("="), cx);
     assert_eq!((terminal_size(cx), interface_size(cx)), (14., default));
+    cx.read(|cx| {
+        assert_eq!(
+            workspace
+                .read(cx)
+                .settings()
+                .read(cx)
+                .settings()
+                .terminal_font
+                .size,
+            13.
+        );
+        let other = workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(INITIAL_STAGING_TERMINAL))
+            .unwrap();
+        assert_eq!(other.read(cx).terminal().read(cx).font_size(cx), px(13.));
+    });
     press(primary("-"), cx);
     press(primary("-"), cx);
     assert_eq!((terminal_size(cx), interface_size(cx)), (12., default));

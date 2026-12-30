@@ -34,6 +34,23 @@ async fn dragging_a_terminal_out_opens_a_window_without_reconnecting_and_can_ret
             .entity_id()
     });
     let starts = factory.starts.load(Ordering::SeqCst);
+    let font_size = |cx: &App| {
+        workspace
+            .read(cx)
+            .terminal(HostId(WEB_01), cx)
+            .unwrap()
+            .read(cx)
+            .terminal()
+            .read(cx)
+            .font_size(cx)
+    };
+    in_frame(cx, main, |window, cx| {
+        let center = window
+            .find(("terminal", INITIAL_WEB_TERMINAL))
+            .bounds()
+            .center();
+        control_wheel(window, center, 1., cx);
+    });
     in_frame(cx, main, |window, cx| {
         let from = window
             .find(("terminal-tab", INITIAL_WEB_TERMINAL))
@@ -45,6 +62,7 @@ async fn dragging_a_terminal_out_opens_a_window_without_reconnecting_and_can_ret
     let detached = other_window(cx, main);
     in_frame(cx, detached, |window, cx| {
         assert!(window.find("detached-tab-content").visible());
+        assert_eq!(font_size(cx), px(14.));
         assert!(window.find(("terminal", INITIAL_WEB_TERMINAL)).visible());
         window.click(("terminal", INITIAL_WEB_TERMINAL), cx);
         window.input("kept-connection", cx);
@@ -61,6 +79,19 @@ async fn dragging_a_terminal_out_opens_a_window_without_reconnecting_and_can_ret
     });
     in_frame(cx, detached, |window, cx| {
         assert!(window.find("terminal-find").visible());
+        assert_eq!(window.find("terminal-find").focused(), Some(true));
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-="
+            } else {
+                "ctrl-="
+            },
+            cx,
+        );
+    });
+    in_frame(cx, detached, |window, cx| {
+        assert_eq!(font_size(cx), px(15.));
+        assert_eq!(cx.theme().font_size, px(DEFAULT_INTERFACE_FONT_SIZE));
         window.press("escape", cx);
     });
     cx.wait_for(detached.into(), Duration::from_secs(2), |_, _| {
@@ -81,8 +112,9 @@ async fn dragging_a_terminal_out_opens_a_window_without_reconnecting_and_can_ret
     in_frame(cx, detached, |window, cx| {
         window.click("return-detached-tab", cx)
     });
-    in_frame(cx, main, |window, _| {
+    in_frame(cx, main, |window, cx| {
         assert!(window.find(("terminal", INITIAL_WEB_TERMINAL)).visible());
+        assert_eq!(font_size(cx), px(15.));
     });
     assert_eq!(cx.update(|cx| cx.windows().len()), 1);
     assert_eq!(factory.starts.load(Ordering::SeqCst), starts);

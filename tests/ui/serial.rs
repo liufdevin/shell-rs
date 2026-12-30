@@ -1489,6 +1489,87 @@ async fn serial_hex_logs_are_append_only_and_a_bad_path_does_not_disconnect(
 }
 
 #[gpui_kit::test]
+async fn serial_zoom_survives_reconnect_but_not_reopening_the_same_host(cx: &mut TestAppContext) {
+    let (store, host) = serial_store();
+    let (handle, workspace) = open_workspace_with_terminals(
+        cx,
+        store,
+        Arc::new(FakeTerminalFactory::default()),
+        fake_serial_terminals(),
+    );
+    let settings = cx.read(|cx| workspace.read(cx).settings().clone());
+    let set_default = |size, cx: &mut TestAppContext| {
+        cx.update(|cx| {
+            settings.update(cx, |store, cx| {
+                store.update(|s| s.terminal_font.size = size, cx)
+            })
+        });
+        cx.run_until_parked();
+    };
+    let size = |id, cx: &mut TestAppContext| {
+        cx.read(|cx| {
+            workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(id))
+                .unwrap()
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .font_size(cx)
+        })
+    };
+    let zoom = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            let center = window.find(("terminal", 1_u64)).bounds().center();
+            control_wheel(window, center, 1., cx);
+        })
+    };
+    set_default(16., cx);
+    connect(cx, handle, host).await;
+    zoom(cx);
+    assert_eq!(size(1, cx), px(17.));
+    assert_eq!(
+        cx.read(|cx| settings.read(cx).settings().terminal_font.size),
+        16.
+    );
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(ReconnectTerminal(RemoteTerminalId(1))), cx)
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(2), |_, cx| {
+        has_running_serial(&workspace, cx)
+    })
+    .await;
+    assert_eq!(size(1, cx), px(17.));
+    set_default(15., cx);
+    assert_eq!(size(1, cx), px(17.));
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal", 1_u64), cx);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd-0"
+            } else {
+                "ctrl-0"
+            },
+            cx,
+        );
+    });
+    assert_eq!(size(1, cx), px(15.));
+    zoom(cx);
+    assert_eq!(size(1, cx), px(16.));
+    in_frame(cx, handle, |window, cx| {
+        window.dispatch_action(Box::new(CloseTerminal(RemoteTerminalId(1))), cx)
+    });
+    assert!(cx.read(|cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(1))
+            .is_none()
+    }));
+    connect(cx, handle, host).await;
+    assert_eq!(size(2, cx), px(15.));
+}
+
+#[gpui_kit::test]
 async fn serial_hex_modes_are_independent_per_tab_and_remembered_per_host(cx: &mut TestAppContext) {
     let (mut store, first) = serial_store();
     let second = store.insert_unnotified(HostDraft::serial(

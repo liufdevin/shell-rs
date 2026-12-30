@@ -17,36 +17,58 @@ use super::engine::Scrollback;
 
 #[derive(Clone, Default)]
 pub(super) struct WideScrollHandle {
-    viewport: Rc<Cell<Bounds<Pixels>>>,
-    width: Rc<Cell<Pixels>>,
-    left: Rc<Cell<Pixels>>,
+    state: Rc<WideScrollState>,
+}
+
+#[derive(Default)]
+struct WideScrollState {
+    viewport: Cell<Bounds<Pixels>>,
+    width: Cell<Pixels>,
+    cell_width: Cell<Pixels>,
+    left: Cell<Pixels>,
 }
 
 impl WideScrollHandle {
-    pub(super) fn layout(&self, viewport: Bounds<Pixels>, width: Pixels) -> Pixels {
-        self.viewport.set(viewport);
-        self.width.set(width);
-        let left = self.left.get().min(self.overflow());
-        self.left.set(left);
+    pub(super) fn layout(
+        &self,
+        viewport: Bounds<Pixels>,
+        width: Pixels,
+        cell_width: Pixels,
+    ) -> Pixels {
+        let previous = self.state.left.get();
+        let at_end = previous > Pixels::ZERO && previous == self.overflow();
+        let old_cell = self.state.cell_width.replace(cell_width);
+        self.state.viewport.set(viewport);
+        self.state.width.set(width);
+        // Keep the last column visible at the right edge. Elsewhere anchor
+        // the leftmost visible column, including any fractional offset.
+        let left = if at_end {
+            self.overflow()
+        } else if old_cell > Pixels::ZERO && old_cell != cell_width {
+            (cell_width * (previous / old_cell)).min(self.overflow())
+        } else {
+            previous.min(self.overflow())
+        };
+        self.state.left.set(left);
         left
     }
 
     pub(super) fn set_track_bottom(&self, bottom: Pixels) {
-        let mut bounds = self.viewport.get();
+        let mut bounds = self.state.viewport.get();
         bounds.size.height = (bottom - bounds.top()).max(Pixels::ZERO);
-        self.viewport.set(bounds);
+        self.state.viewport.set(bounds);
     }
 
     pub(super) fn overflow(&self) -> Pixels {
-        (self.width.get() - self.viewport.get().size.width).max(Pixels::ZERO)
+        (self.state.width.get() - self.state.viewport.get().size.width).max(Pixels::ZERO)
     }
 
     pub(super) fn scroll_by(&self, delta: Pixels) {
-        self.set_offset(point(delta - self.left.get(), Pixels::ZERO));
+        self.set_offset(point(delta - self.state.left.get(), Pixels::ZERO));
     }
 
     pub(super) fn reveal(&self, cell: Bounds<Pixels>) {
-        let viewport = self.viewport.get();
+        let viewport = self.state.viewport.get();
         if cell.left() < viewport.left() {
             self.scroll_by(viewport.left() - cell.left());
         } else if cell.right() > viewport.right() {
@@ -57,21 +79,22 @@ impl WideScrollHandle {
 
 impl ScrollbarHandle for WideScrollHandle {
     fn viewport_bounds(&self) -> Bounds<Pixels> {
-        self.viewport.get()
+        self.state.viewport.get()
     }
 
     fn offset(&self) -> Point<Pixels> {
-        point(-self.left.get(), Pixels::ZERO)
+        point(-self.state.left.get(), Pixels::ZERO)
     }
 
     fn set_offset(&self, offset: Point<Pixels>) {
-        self.left
+        self.state
+            .left
             .set((-offset.x).clamp(Pixels::ZERO, self.overflow()));
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        let viewport = self.viewport.get().size;
-        size(self.width.get().max(viewport.width), viewport.height)
+        let viewport = self.state.viewport.get().size;
+        size(self.state.width.get().max(viewport.width), viewport.height)
     }
 }
 
@@ -146,6 +169,20 @@ fn lines_from_top(offset: Pixels, line_height: Pixels) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wide_zoom_preserves_the_left_column_or_the_right_edge() {
+        let scroll = WideScrollHandle::default();
+        let bounds = Bounds::new(point(px(0.), px(0.)), size(px(800.), px(400.)));
+        let layout = |cell| scroll.layout(bounds, px(cell * 200.), px(cell));
+        assert_eq!(layout(8.), px(0.));
+        scroll.scroll_by(px(-84.));
+        assert_eq!(layout(10.), px(105.));
+        scroll.scroll_by(px(-2000.));
+        assert_eq!(layout(12.), px(1600.));
+        assert_eq!(layout(4.), px(0.));
+        assert_eq!(layout(8.), px(0.));
+    }
 
     #[test]
     fn the_offset_counts_whole_lines_from_the_oldest() {

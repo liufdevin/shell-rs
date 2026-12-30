@@ -250,11 +250,11 @@ gpui_kit::actions!(
         ZoomOut,
         /// Reset the application base font.
         ZoomReset,
-        /// Make the terminals' text one size larger (设置 › 终端 › 字号).
+        /// Temporarily enlarge this terminal's text.
         ZoomTerminalIn,
-        /// Make the terminals' text one size smaller.
+        /// Temporarily shrink this terminal's text.
         ZoomTerminalOut,
-        /// Put the terminals' text back to its default size.
+        /// Follow the configured terminal font size again.
         ZoomTerminalReset,
         /// Quit the application.
         Quit,
@@ -330,6 +330,22 @@ macro_rules! id_actions {
             pub struct $name(pub $id);
         )*
     };
+}
+
+/// The requested change to a single terminal's temporary font size.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TerminalZoom {
+    In,
+    Out,
+    Reset,
+}
+
+/// The terminal receiving input may be in a split without keyboard focus.
+#[derive(Action, Clone, PartialEq, Eq)]
+#[action(namespace = shellrs, no_json)]
+pub struct ZoomTerminalAt {
+    pub target: WeakEntity<crate::terminal::TerminalView>,
+    pub direction: TerminalZoom,
 }
 
 /// The Backspace sequence chosen for one serial terminal.

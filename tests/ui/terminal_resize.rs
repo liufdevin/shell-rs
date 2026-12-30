@@ -245,9 +245,38 @@ async fn wide_terminal_serial_default_and_live_layout(cx: &mut TestAppContext) {
             .is_some_and(|size| size.columns() == 200 && size.cell_width() < original.cell_width())
     })
     .await;
-    in_frame(cx, handle, |window, cx| {
-        assert_eq!(TerminalFont::current(cx).size, px(20.));
+    // Manual zoom starts at the fitted size and takes precedence until reset.
+    let terminal = cx.read(|cx| {
+        workspace
+            .read(cx)
+            .remote_terminal(RemoteTerminalId(2))
+            .unwrap()
+            .read(cx)
+            .terminal()
+            .clone()
+    });
+    let fitted = in_frame(cx, handle, |window, cx| {
+        let fitted = terminal.read(cx).font_size(cx);
+        assert!(fitted < px(20.));
         window.click(("terminal", 2_u64), cx);
+        let center = window.find(("terminal", 2_u64)).bounds().center();
+        control_wheel(window, center, 1., cx);
+        fitted
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(terminal.read(cx).font_size(cx), fitted + px(1.));
+        // Both shortcuts can arrive before the next paint. The second must
+        // start from the fitted size, not the last frame's manual zoom.
+        window.dispatch_action(Box::new(shellrs::app::ZoomTerminalReset), cx);
+        window.dispatch_action(Box::new(shellrs::app::ZoomTerminalIn), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(terminal.read(cx).font_size(cx), fitted + px(1.));
+        window.dispatch_action(Box::new(shellrs::app::ZoomTerminalReset), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(terminal.read(cx).font_size(cx), fitted);
+        assert_eq!(TerminalFont::current(cx).size, px(20.));
         window.dispatch_action(Box::new(shellrs::app::ToggleWideTerminal), cx);
     });
     cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
@@ -362,8 +391,26 @@ async fn wide_terminal_keeps_the_last_column_visible_without_changing_font(
             select_end(window, cx, "LEFT");
             window.press("alt-shift-right", cx);
         });
+        let previous = *factory.resizes.lock().unwrap().last().unwrap();
         in_frame(cx, handle, |window, cx| {
             select_end(window, cx, "LAST");
+            for _ in 0..4 {
+                window.dispatch_action(Box::new(shellrs::app::ZoomTerminalIn), cx);
+            }
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+            window.render_frame(cx);
+            factory
+                .resizes
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|size| size.cell_width() > previous.cell_width())
+        })
+        .await;
+        in_frame(cx, handle, |window, cx| {
+            select_end(window, cx, "LAST");
+            window.dispatch_action(Box::new(shellrs::app::ZoomTerminalReset), cx);
             window.dispatch_action(Box::new(shellrs::app::ToggleWideTerminal), cx);
         });
         cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {

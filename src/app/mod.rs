@@ -35,6 +35,7 @@ pub use shortcuts::{
     check_snippet, fixed_bindings, key_caps, key_text, listen_for_system_hotkey,
 };
 pub use snippet_shortcuts::{SnippetShortcut, SnippetShortcuts};
+pub(crate) use system_hotkey::take_system_hotkey_warning;
 pub use system_hotkey::{system_hotkey_available, take_system_hotkey_press};
 #[cfg(windows)]
 pub use tray::listen_for_tray;

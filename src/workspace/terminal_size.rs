@@ -1,4 +1,4 @@
-//! Keeping a terminal's layout while the host sidebar hides.
+//! Terminal zoom and keeping a terminal's layout while the host sidebar hides.
 //!
 //! Hiding the sidebar widens the center. A plain reflow would send a resize
 //! to every running program and make vi, htop and similar screens redraw
@@ -10,7 +10,17 @@
 use gpui_kit::*;
 
 use super::Workspace;
+use crate::app::ZoomTerminalAt;
 use crate::terminal::TerminalView;
+
+/// The wheel listener may still hold the view while dispatching. Keep the
+/// original target even if the user changes focus before the update runs.
+pub(super) fn on_zoom_terminal(action: &ZoomTerminalAt, window: &mut Window, cx: &mut App) {
+    let ZoomTerminalAt { target, direction } = action.clone();
+    window.defer(cx, move |window, cx| {
+        let _ = target.update(cx, |view, cx| view.zoom(direction, window, cx));
+    });
+}
 
 impl Workspace {
     fn terminal_views(&self, cx: &App) -> Vec<Entity<TerminalView>> {

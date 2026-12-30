@@ -261,8 +261,8 @@ settings.terminal.size:
   zh-CN: 字号
   en: Font size
 settings.terminal.size_description:
-  zh-CN: 以像素计。
-  en: In pixels.
+  zh-CN: 终端的默认字号。单独缩放的标签保留临时字号。
+  en: Default size in pixels. Tabs with their own zoom keep that size.
 settings.terminal.line_height:
   zh-CN: 行高
   en: Line height

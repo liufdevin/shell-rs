@@ -169,6 +169,28 @@ pub fn modified_click(
     click_at(window, position, modifiers, cx);
 }
 
+pub fn control_wheel(
+    window: &mut gpui_kit::Window,
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    amount: f32,
+    cx: &mut App,
+) {
+    window.dispatch_event(
+        gpui_kit::ScrollEvent {
+            position,
+            delta: gpui_kit::ScrollDelta::Lines(point(0., amount)),
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            touch_phase: gpui_kit::TouchPhase::Moved,
+            source: gpui_kit::ScrollSource::Pointer,
+        }
+        .to_platform_input(),
+        cx,
+    );
+}
+
 /// A left click at a point, for places without an element of their own.
 pub fn click_at(
     window: &mut gpui_kit::Window,

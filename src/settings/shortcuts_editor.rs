@@ -8,6 +8,7 @@ use gpui_kit::component::{
     h_flex,
     notification::Notification,
     setting::{RenderOptions, SettingField, SettingGroup, SettingItem},
+    tooltip::Tooltip,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -24,6 +25,7 @@ use super::SettingsStore;
 pub struct ShortcutsEditor {
     store: Entity<SettingsStore>,
     recording: Option<&'static Shortcut>,
+    pending_resets: Vec<&'static Shortcut>,
     /// The box that says 按下组合键; while it has the keyboard, every key
     /// pressed is taken as the new shortcut instead of doing anything.
     focus_handle: FocusHandle,
@@ -41,6 +43,7 @@ impl ShortcutsEditor {
         Self {
             store,
             recording: None,
+            pending_resets: Vec::new(),
             focus_handle,
             previous_focus: None,
             intercept: None,
@@ -113,8 +116,12 @@ impl ShortcutsEditor {
             });
         match checked {
             Ok(keys) => {
+                let notice = shortcut.scope_notice(&keys, &overrides, cx);
                 self.change(|overrides| overrides.set(shortcut, keys), cx);
                 self.finish(window, cx);
+                if let Some(message) = notice {
+                    window.push_notification(Notification::info(message), cx);
+                }
             }
             // Still listening, for another try.
             Err(refusal) => {
@@ -127,6 +134,41 @@ impl ShortcutsEditor {
                 window.push_notification(Notification::warning(message), cx);
             }
         }
+    }
+
+    /// The page calls reset once per matching row. Validate their combined
+    /// result so swapped keys can be reset together without a false conflict.
+    fn reset(&mut self, shortcut: &'static Shortcut, window: &Window, cx: &mut Context<Self>) {
+        if self.pending_resets.is_empty() {
+            cx.defer_in(window, Self::apply_resets);
+        }
+        self.pending_resets.push(shortcut);
+    }
+
+    fn apply_resets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut pending = std::mem::take(&mut self.pending_resets);
+        let settings = self.store.read(cx).settings();
+        let mut candidate = settings.shortcuts;
+        pending.retain(|shortcut| !candidate.is_default(shortcut));
+        for shortcut in &pending {
+            candidate.reset(shortcut);
+        }
+        for shortcut in &pending {
+            let Some(keys) = candidate.keys(shortcut) else {
+                continue;
+            };
+            if let Some(refusal) = shortcut.conflict(&keys, &candidate, &settings.snippet_shortcuts)
+            {
+                let message = refusal.message(&key_text(&keys, shortcut.is_numbered()));
+                window.push_notification(
+                    Notification::warning(message)
+                        .title(t!("app.shortcut_refusal.reset", label = shortcut.label())),
+                    cx,
+                );
+                return;
+            }
+        }
+        self.change(|overrides| *overrides = candidate, cx);
     }
 
     fn change(&self, change: impl FnOnce(&mut ShortcutOverrides), cx: &mut App) {
@@ -167,10 +209,8 @@ fn shortcut_item(editor: &Entity<ShortcutsEditor>, shortcut: &'static Shortcut) 
                     .shortcuts
                     .is_default(shortcut)
             },
-            move |_, cx| {
-                reset.update(cx, |editor, cx| {
-                    editor.change(|overrides| overrides.reset(shortcut), cx)
-                });
+            move |window, cx| {
+                reset.update(cx, |editor, cx| editor.reset(shortcut, window, cx));
             },
         ),
     )
@@ -188,7 +228,8 @@ fn render_field(
     cx: &mut App,
 ) -> AnyElement {
     let state = editor.read(cx);
-    let overrides = state.store.read(cx).settings().shortcuts;
+    let settings = state.store.read(cx).settings();
+    let overrides = settings.shortcuts;
     let recording = state
         .recording
         .is_some_and(|recording| std::ptr::eq(recording, shortcut));
@@ -197,6 +238,11 @@ fn render_field(
     let keys = overrides.keys(shortcut);
     let disabled = overrides.is_disabled(shortcut);
     let is_default = overrides.is_default(shortcut);
+    let conflict = keys.as_deref().and_then(|keys| {
+        shortcut
+            .conflict(keys, &overrides, &settings.snippet_shortcuts)
+            .map(|reason| reason.message(&key_text(keys, shortcut.is_numbered())))
+    });
     let theme = cx.theme();
 
     let keys_area = if recording {
@@ -230,8 +276,13 @@ fn render_field(
         Button::new(element_id("keys", shortcut))
             .ghost()
             .with_size(size)
-            .accessibility_label(spoken)
-            .tooltip(t!("settings.shortcuts.change"))
+            .accessibility_label(conflict.clone().unwrap_or(spoken))
+            .tooltip(
+                conflict
+                    .clone()
+                    .map(SharedString::from)
+                    .unwrap_or_else(|| t!("settings.shortcuts.change")),
+            )
             .child(key_caps_element(
                 keys.as_deref(),
                 shortcut.is_numbered(),
@@ -246,6 +297,20 @@ fn render_field(
     let (toggle, reset) = (editor.clone(), editor.clone());
     h_flex()
         .gap_1()
+        .when_some(conflict, |row, message| {
+            row.child(
+                div()
+                    .id(element_id("conflict", shortcut))
+                    .test_support()
+                    .aria_label(message.clone())
+                    .tooltip(move |window, cx| Tooltip::new(message.clone()).build(window, cx))
+                    .child(
+                        Icon::new(CatalogIcon::CircleAlert)
+                            .small()
+                            .text_color(theme.warning),
+                    ),
+            )
+        })
         .child(keys_area)
         .child(
             Button::new(element_id("disable", shortcut))
@@ -260,18 +325,13 @@ fn render_field(
                 } else {
                     t!("settings.shortcuts.disable")
                 })
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, window, cx| {
                     toggle.update(cx, |editor, cx| {
-                        editor.change(
-                            |overrides| {
-                                if disabled {
-                                    overrides.reset(shortcut)
-                                } else {
-                                    overrides.disable(shortcut)
-                                }
-                            },
-                            cx,
-                        )
+                        if disabled {
+                            editor.reset(shortcut, window, cx)
+                        } else {
+                            editor.change(|overrides| overrides.disable(shortcut), cx)
+                        }
                     })
                 }),
         )
@@ -282,10 +342,8 @@ fn render_field(
                 .icon(Icon::new(CatalogIcon::RotateCcw))
                 .tooltip(t!("settings.shortcuts.reset"))
                 .disabled(is_default)
-                .on_click(move |_, _, cx| {
-                    reset.update(cx, |editor, cx| {
-                        editor.change(|overrides| overrides.reset(shortcut), cx)
-                    })
+                .on_click(move |_, window, cx| {
+                    reset.update(cx, |editor, cx| editor.reset(shortcut, window, cx))
                 }),
         )
         .into_any_element()

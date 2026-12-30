@@ -142,6 +142,58 @@ async fn open_local(cx: &mut TestAppContext, fixture: &Fixture) {
 }
 
 #[gpui_kit::test]
+async fn split_zoom_targets_pointer_and_keyboard_separately(cx: &mut TestAppContext) {
+    let fixture = open(cx).await;
+    let handle = fixture.handle;
+    select_pair(cx, handle);
+    let web = ("terminal", INITIAL_WEB_TERMINAL);
+    let staging = ("terminal", INITIAL_STAGING_TERMINAL);
+    in_frame(cx, handle, |window, cx| window.click(web, cx));
+    let quarter_step = |cx: &mut TestAppContext, pane: (&'static str, u64)| {
+        in_frame(cx, handle, |window, cx| {
+            let position = window.find(pane).bounds().center();
+            control_wheel(window, position, 0.25, cx);
+        });
+    };
+    let sizes = |cx: &App| {
+        [web, staging].map(|(_, id)| {
+            fixture
+                .workspace
+                .read(cx)
+                .remote_terminal(RemoteTerminalId(id))
+                .unwrap()
+                .read(cx)
+                .terminal()
+                .read(cx)
+                .font_size(cx)
+        })
+    };
+    // A partial wheel step in another pane cannot complete staging's step.
+    for pane in [staging, staging, staging, web] {
+        quarter_step(cx, pane);
+        cx.read(|cx| assert_eq!(sizes(cx), [px(13.), px(13.)]));
+    }
+    quarter_step(cx, staging);
+    cx.read(|cx| assert_eq!(sizes(cx), [px(13.), px(14.)]));
+    for _ in 0..3 {
+        quarter_step(cx, web);
+    }
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(window.find(web).focused(), Some(true));
+        assert_eq!(sizes(cx), [px(14.), px(14.)]);
+        window.press(
+            if cfg!(target_os = "macos") {
+                "cmd--"
+            } else {
+                "ctrl--"
+            },
+            cx,
+        );
+    });
+    cx.read(|cx| assert_eq!(sizes(cx), [px(13.), px(14.)]));
+}
+
+#[gpui_kit::test]
 async fn manual_split_dialog_arranges_terminals_without_broadcasting(cx: &mut TestAppContext) {
     let fixture = open(cx).await;
     let source = CenterTab::Terminal(RemoteTerminalId(INITIAL_WEB_TERMINAL));
