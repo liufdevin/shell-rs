@@ -120,6 +120,7 @@ pub struct TerminalStatus {
     lifecycle: TerminalLifecycle,
     columns: usize,
     rows: usize,
+    wide_visible_columns: Option<usize>,
     encoding: crate::host::TerminalEncoding,
 }
 
@@ -129,6 +130,7 @@ impl TerminalStatus {
             lifecycle,
             columns,
             rows,
+            wide_visible_columns: None,
             encoding: crate::host::TerminalEncoding::default(),
         }
     }
@@ -152,6 +154,16 @@ impl TerminalStatus {
 
     pub fn rows(&self) -> usize {
         self.rows
+    }
+
+    /// How many full columns fit in the viewport when wide mode is active.
+    pub fn wide_visible_columns(&self) -> Option<usize> {
+        self.wide_visible_columns
+    }
+
+    pub(super) fn with_wide_viewport(mut self, visible: usize) -> Self {
+        self.wide_visible_columns = Some(visible.min(self.columns));
+        self
     }
 }
 

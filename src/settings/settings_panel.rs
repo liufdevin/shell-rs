@@ -43,6 +43,7 @@ use super::background_images::{BackgroundImagesEditor, background_group};
 use super::external_editor_editor::{ExternalEditorEditor, external_editor_field};
 use super::highlight_rules::HighlightRulesEditor;
 use super::local_shell_editor::{LocalShellEditor, local_shell_field};
+use super::settings_scroll::SettingsScroll;
 use super::shortcuts_editor::{ShortcutsEditor, shortcut_groups};
 use super::sidebar_tools::sidebar_tools_group;
 use super::terminal_tab_appearance::TerminalTabAppearanceEditor;
@@ -97,6 +98,7 @@ pub struct SettingsPanel {
     /// choice in element state, which goes while the tab is hidden; its
     /// page header records the category it draws.
     shown_category: Rc<Cell<usize>>,
+    scroll: Rc<SettingsScroll>,
     /// How many times a category was shown by asking for it: part of the
     /// id `Settings` keeps its choice under.
     restarts: u64,
@@ -177,6 +179,7 @@ impl SettingsPanel {
             font_families: &[],
             interface_font_families: &[],
             shown_category: Rc::default(),
+            scroll: Rc::default(),
             restarts: 0,
             focus_handle: cx.focus_handle(),
             tab_group: None,
@@ -297,7 +300,8 @@ impl Panel for SettingsPanel {
 }
 
 impl Render for SettingsPanel {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.scroll.begin_frame(window, cx);
         div()
             .id("settings")
             .test_support()
@@ -443,7 +447,15 @@ impl Category {
                 shown.set(ix);
                 Empty
             })
-            .groups((self.groups)(panel, cx))
+            .groups(
+                (self.groups)(panel, cx)
+                    .into_iter()
+                    .enumerate()
+                    .map(|(group_ix, group)| {
+                        let scroll = panel.scroll.clone();
+                        group.footer(move |_, _| scroll.marker(ix, group_ix))
+                    }),
+            )
     }
 }
 

@@ -163,6 +163,164 @@ async fn output(
 }
 
 #[gpui_kit::test]
+async fn serial_history_position_survives_settings_round_trip(cx: &mut TestAppContext) {
+    let (handle, workspace, terminal, _factory, sender) = open_redraw(cx, true, "ready").await;
+    let settings = cx.read(|cx| workspace.read(cx).settings().clone());
+    let text = (0..150)
+        .map(|i| format!("history line {i:03}\r\n"))
+        .collect::<String>();
+    output(
+        cx,
+        handle,
+        &terminal,
+        &sender,
+        &format!("\x1b[2J\x1b[H{text}"),
+        1,
+    )
+    .await;
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal", 1_u64), cx);
+        window.dispatch_action(Box::new(shellrs::app::ToggleWideTerminal), cx);
+    });
+    let scroll = |cx: &mut TestAppContext, amount: f32| {
+        in_frame(cx, handle, |window, cx| {
+            let position = window.find(("terminal", 1_u64)).bounds().center();
+            for _ in 0..4 {
+                window.dispatch_event(
+                    gpui_kit::ScrollEvent {
+                        position,
+                        delta: gpui_kit::ScrollDelta::Lines(point(0., amount)),
+                        modifiers: gpui_kit::Modifiers::default(),
+                        touch_phase: gpui_kit::TouchPhase::Moved,
+                        source: gpui_kit::ScrollSource::Pointer,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+            }
+        })
+    };
+    scroll(cx, 5.);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        let screen = terminal.read(cx).screen_text(cx);
+        screen.contains("history line ") && !screen.contains("history line 149")
+    })
+    .await;
+    let before = cx.read(|cx| terminal.read(cx).screen_text(cx));
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, cx| {
+        settings.update(cx, |store, cx| {
+            store.update(
+                |prefs| prefs.wide_terminal.columns = shellrs::terminal::WideColumns::Col320,
+                cx,
+            )
+        });
+        window.click(("terminal-tab", 1_u64), cx);
+    });
+    cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+        window.render_frame(cx);
+        terminal.read(cx).status(cx).columns() == 320
+    })
+    .await;
+    in_frame(cx, handle, |_, cx| {
+        assert_eq!(terminal.read(cx).screen_text(cx), before);
+    });
+    scroll(cx, -100.);
+    cx.wait_for(handle.into(), Duration::from_secs(2), |window, cx| {
+        window.render_frame(cx);
+        terminal
+            .read(cx)
+            .screen_text(cx)
+            .contains("history line 149")
+    })
+    .await;
+}
+
+#[gpui_kit::test]
+async fn wide_serial_changes_wrap_width_when_returning_from_settings(cx: &mut TestAppContext) {
+    use shellrs::terminal::WideColumns;
+
+    let (handle, workspace, terminal, factory, sender) = open_redraw(cx, true, "ready").await;
+    in_frame(cx, handle, |window, cx| {
+        window.click(("terminal", 1_u64), cx);
+        window.dispatch_action(Box::new(shellrs::app::ToggleWideTerminal), cx);
+    });
+    let settings = cx.read(|cx| workspace.read(cx).settings().clone());
+    let mut visible = None;
+    let row = format!("{:<276}TAIL", "CPU0");
+    for (choice, columns) in [(WideColumns::Col240, 240), (WideColumns::Col320, 320)] {
+        in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+        in_frame(cx, handle, |window, cx| {
+            settings.update(cx, |store, cx| {
+                store.update(
+                    |prefs| {
+                        prefs.terminal_font.size = 19.;
+                        prefs.wide_terminal.columns = choice;
+                        prefs.wide_terminal.auto_fit = false;
+                    },
+                    cx,
+                )
+            });
+            window.click(("terminal-tab", 1_u64), cx);
+        });
+        cx.wait_for(handle.into(), Duration::from_secs(3), |window, cx| {
+            window.render_frame(cx);
+            terminal.read(cx).status(cx).columns() == columns
+                && factory
+                    .resizes
+                    .lock()
+                    .unwrap()
+                    .last()
+                    .is_some_and(|size| size.columns() == columns)
+        })
+        .await;
+        output(
+            cx,
+            handle,
+            &terminal,
+            &sender,
+            &format!("\x1b[?7h\x1b[2J\x1b[H{row}"),
+            columns as u64,
+        )
+        .await;
+        in_frame(cx, handle, |window, cx| {
+            let view = terminal.read(cx);
+            assert_eq!(view.font_size(cx), px(19.));
+            let capacity = view.status(cx).wide_visible_columns().unwrap();
+            assert!((1..240).contains(&capacity));
+            assert_eq!(*visible.get_or_insert(capacity), capacity);
+            assert_eq!(view.screen_text(cx).contains(&row), columns == 320);
+            assert!(
+                window
+                    .find("status-terminal-size")
+                    .label()
+                    .unwrap()
+                    .starts_with(&format!("宽屏 {columns}×"))
+            );
+        });
+    }
+    // Resizing the window can change only the visible count.
+    cx.simulate_window_resize(handle.into(), size(px(900.), px(600.)));
+    in_frame(cx, handle, |window, cx| {
+        let status = terminal.read(cx).status(cx);
+        assert_eq!(status.columns(), 320);
+        assert!(status.wide_visible_columns().unwrap() < visible.unwrap());
+        window.dispatch_action(Box::new(shellrs::app::ToggleWideTerminal), cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert_eq!(terminal.read(cx).status(cx).wide_visible_columns(), None);
+        assert!(
+            !window
+                .find("status-terminal-size")
+                .label()
+                .unwrap()
+                .contains("宽屏")
+        );
+    });
+}
+
+#[gpui_kit::test]
 async fn wide_terminal_serial_default_and_live_layout(cx: &mut TestAppContext) {
     use shellrs::terminal::{WideColumns, WideScope};
 

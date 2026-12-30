@@ -313,6 +313,83 @@ async fn cmder_settings_choose_a_directory_and_return_to_auto_detection(cx: &mut
 }
 
 #[gpui_kit::test]
+fn terminal_settings_keep_scroll_position_across_tab_switches(cx: &mut TestAppContext) {
+    let (handle, _) = open_workspace(cx);
+    in_frame(cx, handle, |window, cx| window.click("open-settings", cx));
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-1", cx)
+    });
+    let position = in_frame(cx, handle, |window, _| {
+        window.find("terminal-font-preview").bounds().center()
+    });
+    let anchor =
+        |window: &mut gpui_kit::Window| window.find("terminal-font-preview").bounds().top();
+    let scroll = |window: &mut gpui_kit::Window, cx: &mut App, delta| {
+        window.dispatch_event(
+            gpui_kit::ScrollEvent {
+                position,
+                delta: gpui_kit::ScrollDelta::Pixels(point(px(0.), px(delta))),
+                modifiers: gpui_kit::Modifiers::default(),
+                touch_phase: gpui_kit::TouchPhase::Moved,
+                source: gpui_kit::ScrollSource::Pointer,
+            }
+            .to_platform_input(),
+            cx,
+        );
+    };
+    let top = in_frame(cx, handle, |window, _| anchor(window));
+    in_frame(cx, handle, |window, cx| scroll(window, cx, -140.));
+    let before = in_frame(cx, handle, |window, _| anchor(window));
+    assert!(before < top);
+    let switch_back = |cx: &mut TestAppContext| {
+        in_frame(cx, handle, |window, cx| {
+            window.click(("terminal-tab", INITIAL_WEB_TERMINAL), cx)
+        });
+        in_frame(cx, handle, |window, cx| {
+            assert!(window.try_find("settings").is_none());
+            window.click("settings-tab", cx);
+        });
+    };
+    switch_back(cx);
+    in_frame(cx, handle, |window, _| assert_eq!(anchor(window), before));
+
+    // Jump directly to a group outside the first screen. Its preceding
+    // groups may never have been measured, even before the tab switch.
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-1", cx);
+    });
+    in_frame(cx, handle, |window, cx| {
+        window.within("settings").click("0-1-4", cx);
+    });
+    let wide_top = |window: &mut gpui_kit::Window| {
+        window
+            .within("settings")
+            .within("group-4")
+            .within("item-2")
+            .find("btn")
+            .bounds()
+            .top()
+    };
+    let mut wide = in_frame(cx, handle, |window, _| wide_top(window));
+    for round in 0..2 {
+        if round == 1 {
+            // The second visit must remember the new offset between groups.
+            in_frame(cx, handle, |window, cx| scroll(window, cx, 93.));
+            let moved = in_frame(cx, handle, |window, _| wide_top(window));
+            assert!(moved > wide);
+            wide = moved;
+        }
+        switch_back(cx);
+        for _ in 0..5 {
+            in_frame(cx, handle, |window, cx| {
+                window.simulate_next_frame(cx);
+            });
+        }
+        in_frame(cx, handle, |window, _| assert_eq!(wide_top(window), wide));
+    }
+}
+
+#[gpui_kit::test]
 fn wide_terminal_settings_can_be_enabled_and_reset(cx: &mut TestAppContext) {
     use shellrs::terminal::WideTerminalSettings;
 

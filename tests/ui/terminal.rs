@@ -3145,6 +3145,25 @@ async fn take_written(
 }
 
 #[gpui_kit::test]
+async fn terminal_history_stays_put_when_switching_tabs(cx: &mut TestAppContext) {
+    let text: String = (1..=200).map(|line| format!("line {line}\r\n")).collect();
+    let (handle, workspace, _) = terminal_printing(cx, String::leak(text + "end"), "end").await;
+    in_frame(cx, handle, |window, cx| window.press("shift-pageup", cx));
+    let scrolled = cx.read(|cx| local_screen(&workspace, cx));
+    assert!(!scrolled.contains("end"));
+    in_frame(cx, handle, |window, cx| {
+        window.click("new-local-terminal", cx)
+    });
+    in_frame(cx, handle, |window, cx| {
+        assert!(window.try_find(("local-terminal", 1_u64)).is_none());
+        window.click(("local-terminal-tab", 1_u64), cx)
+    });
+    in_frame(cx, handle, |_, cx| {
+        assert_eq!(local_screen(&workspace, cx), scrolled)
+    });
+}
+
+#[gpui_kit::test]
 async fn programs_that_ask_for_the_mouse_hear_clicks_and_the_wheel(cx: &mut TestAppContext) {
     // 1000: clicks, 1006: SGR encoding.
     let (handle, _, factory) =

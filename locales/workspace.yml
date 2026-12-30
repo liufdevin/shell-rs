@@ -271,6 +271,12 @@ workspace.status.terminal_type:
 workspace.status.terminal_size:
   zh-CN: 终端尺寸：%{columns} 列，%{rows} 行
   en: "Terminal size: %{columns} columns, %{rows} rows"
+workspace.status.wide_size:
+  zh-CN: 宽屏 %{size}
+  en: Wide %{size}
+workspace.status.wide_size_tooltip:
+  zh-CN: 共 %{columns} 列，窗口可显示 %{visible} 列。按住 Shift 滚动滚轮可横向查看。
+  en: The window shows %{visible} of %{columns} columns. Hold Shift and use the mouse wheel to scroll horizontally.
 
 # 最近连接, the start page.
 workspace.recent.title:

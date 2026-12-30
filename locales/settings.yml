@@ -304,8 +304,8 @@ settings.wide.columns:
   zh-CN: 最小列数
   en: Minimum columns
 settings.wide.columns_description:
-  zh-CN: 自动模式按窗口可见列数向上取整到 40 的倍数，至少 160 列。
-  en: Automatic rounds the visible column count up to a multiple of 40, with a minimum of 160.
+  zh-CN: 增大列数可减少换行。窗口放不下时，横向滚动查看或开启自动适应。
+  en: More columns reduce wrapping. Scroll horizontally or enable Fit to window width to see more.
 settings.wide.auto:
   zh-CN: 自动
   en: Automatic

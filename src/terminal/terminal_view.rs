@@ -339,6 +339,10 @@ struct HeldColumns {
 }
 
 impl TerminalViewport {
+    fn visible_columns(&self) -> usize {
+        (self.clip_bounds.size.width / self.geometry.cell_width).floor() as usize
+    }
+
     /// The cell on screen under `position`, if it is over the grid.
     fn cell_at(&self, position: gpui_kit::Point<Pixels>) -> Option<(usize, usize)> {
         screen_cell(&self.geometry, self.columns, self.rows, position)
@@ -1315,7 +1319,14 @@ impl TerminalView {
     }
 
     pub fn status(&self, cx: &App) -> TerminalStatus {
-        self.engine.read(cx).status()
+        let status = self.engine.read(cx).status();
+        if self.wide_scroll.is_some()
+            && let Some(viewport) = self.viewport
+        {
+            status.with_wide_viewport(viewport.visible_columns())
+        } else {
+            status
+        }
     }
 
     pub(super) fn presentation(&self, cx: &App) -> TerminalPresentation {
@@ -4200,7 +4211,15 @@ impl Element for TerminalElement {
         let view = self.view.clone();
         let viewport = state.viewport;
         let ime_cursor_bounds = state.ime_cursor_bounds;
-        view.update(cx, |view, _| {
+        view.update(cx, |view, cx| {
+            // The window can change width without resizing a wide grid.
+            if view.wide_scroll.is_some()
+                && view
+                    .viewport
+                    .is_none_or(|old| old.visible_columns() != viewport.visible_columns())
+            {
+                cx.notify();
+            }
             view.set_viewport(viewport, ime_cursor_bounds);
         });
 

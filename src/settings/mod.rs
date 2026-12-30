@@ -9,6 +9,7 @@ mod highlight_rules;
 mod local_shell_editor;
 mod model;
 mod settings_panel;
+mod settings_scroll;
 mod shortcuts_editor;
 mod sidebar_tools;
 mod store;

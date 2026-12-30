@@ -352,11 +352,20 @@ impl WorkspaceStatus {
             .when_some(terminal, |bar, terminal| {
                 let (columns, rows) = (terminal.columns(), terminal.rows());
                 let size = format!("{columns}×{rows}");
-                let explained = t!(
-                    "workspace.status.terminal_size",
-                    columns = columns,
-                    rows = rows
-                );
+                let visible = terminal.wide_visible_columns();
+                let size = if visible.is_some() {
+                    t!("workspace.status.wide_size", size = size)
+                } else {
+                    size.into()
+                };
+                let explained = match visible {
+                    Some(visible) if visible < columns => t!(
+                        "workspace.status.wide_size_tooltip",
+                        columns = columns,
+                        visible = visible
+                    ),
+                    _ => t!("workspace.status.terminal_size", columns = columns, rows = rows),
+                };
                 bar.right(Separator::vertical()).right(
                     div()
                         .id("status-terminal-size")
